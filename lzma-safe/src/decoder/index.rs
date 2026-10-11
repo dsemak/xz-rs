@@ -10,8 +10,10 @@ use crate::{Action, Index, Result, Stream};
 pub struct IndexDecoder {
     /// The underlying stream
     stream: Option<Stream>,
-    /// Pointer to the index being decoded (owned by liblzma until decoding completes)
-    index_ptr: *mut liblzma_sys::lzma_index,
+    /// Heap slot that liblzma fills with the decoded index when decoding completes.
+    ///
+    /// liblzma keeps the address of this slot, so it must stay stable for the decoder's lifetime.
+    index_ptr: Box<*mut liblzma_sys::lzma_index>,
     /// The extracted index (available only after decoding completes)
     index: Option<Index>,
     /// Allocator from the stream, kept for cleanup
@@ -33,9 +35,9 @@ impl IndexDecoder {
     /// Returns [`crate::Error::MemError`] if memory allocation fails.
     /// Returns [`crate::Error::ProgError`] if the decoder is misused.
     pub fn new(memlimit: u64, mut stream: Stream) -> Result<Self> {
-        let mut index_ptr: *mut liblzma_sys::lzma_index = std::ptr::null_mut();
+        let mut index_ptr = Box::new(std::ptr::null_mut());
         let allocator = stream.allocator();
-        crate::ffi::lzma_index_decoder(&mut stream, std::ptr::from_mut(&mut index_ptr), memlimit)?;
+        crate::ffi::lzma_index_decoder(&mut stream, std::ptr::from_mut(&mut *index_ptr), memlimit)?;
         Ok(Self {
             stream: Some(stream),
             index_ptr,
@@ -107,13 +109,13 @@ impl IndexDecoder {
             Err(crate::Error::StreamEnd) => {
                 // Decoding is finished; extract the index if it's valid.
                 self.total_in = stream.total_in();
-                if !self.index_ptr.is_null() {
+                if !(*self.index_ptr).is_null() {
                     // SAFETY: index_ptr is valid and was populated by liblzma
                     // Pass the stream's allocator to the index
                     let allocator = stream.allocator();
-                    self.index = unsafe { Index::from_raw(self.index_ptr, allocator) };
+                    self.index = unsafe { Index::from_raw(*self.index_ptr, allocator) };
                     // Clear the pointer since we've taken ownership
-                    self.index_ptr = std::ptr::null_mut();
+                    *self.index_ptr = std::ptr::null_mut();
                 }
                 stream.finish();
                 Ok(bytes_read)
@@ -158,8 +160,8 @@ impl IndexDecoder {
 impl Drop for IndexDecoder {
     fn drop(&mut self) {
         // Free the index if it wasn't wrapped in Index yet
-        if !self.index_ptr.is_null() {
-            crate::ffi::lzma_index_end(self.index_ptr, self.allocator.as_ref());
+        if !(*self.index_ptr).is_null() {
+            crate::ffi::lzma_index_end(*self.index_ptr, self.allocator.as_ref());
         }
 
         // Finalize the stream
@@ -351,6 +353,20 @@ mod tests {
 
         assert!(decoder.is_finished());
         assert_eq!(decoder.total_in(), index_field.len() as u64);
+    }
+
+    /// Test `IndexDecoder` exposes the decoded index after a successful finish.
+    #[test]
+    fn index_decoder_returns_index_after_finish() {
+        let data = b"metadata decoder index availability";
+        let index_field = extract_index_field(data);
+        let decoder = finish_index_decoder(&index_field);
+
+        let index = decoder.index().expect("decoded index must be available");
+        assert_eq!(index.stream_count(), 1);
+        assert_eq!(index.block_count(), 1);
+        assert_eq!(index.uncompressed_size(), data.len() as u64);
+        assert_eq!(index.encode_xz_index_field().unwrap(), index_field);
     }
 
     /// Test `IndexDecoder` round-trip with `Encoder`.
