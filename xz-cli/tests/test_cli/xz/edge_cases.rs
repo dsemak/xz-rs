@@ -4,7 +4,7 @@ use xz_core::options::DecompressionOptions;
 use xz_core::pipeline::decompress;
 
 use crate::add_test;
-use crate::common::{generate_random_data, BinaryType, Fixture};
+use crate::common::{generate_random_data, BinaryType, Fixture, SAMPLE_TEXT};
 use crate::MB;
 
 #[cfg(unix)]
@@ -389,4 +389,41 @@ add_test!(exit_codes_ok_warning_error, async {
     // Warning file is skipped (already has .xz suffix), so no .xz.xz is created.
     assert!(fixture.file_exists(WARNING_FILE));
     assert!(!fixture.file_exists(&format!("{WARNING_FILE}.xz")));
+});
+
+// Test that `xz -f` does not write through a symlink at the destination path.
+#[cfg(unix)]
+add_test!(force_does_not_overwrite_symlink_target, async {
+    let mut fixture = Fixture::with_files(&["a", "victim"], &[b"input data", b"victim data"]);
+    std::os::unix::fs::symlink(fixture.path("victim"), fixture.path("a.xz")).unwrap();
+
+    let output = fixture.run_cargo("xz", &["-f", &fixture.path("a")]).await;
+    assert!(output.status.success(), "xz -f failed: {}", output.stderr);
+
+    fixture.assert_files(&["victim"], &[b"victim data"]);
+    let meta = std::fs::symlink_metadata(fixture.path("a.xz")).unwrap();
+    assert!(meta.is_file(), "a.xz should be replaced by a regular file");
+
+    let output = fixture
+        .run_cargo("xz", &["-d", &fixture.compressed_path("a")])
+        .await;
+    assert!(output.status.success(), "xz -d failed: {}", output.stderr);
+    fixture.assert_files(&["a"], &[b"input data"]);
+});
+
+// Test that `xz -f` does not destroy the input when the destination is a hard link to it.
+add_test!(force_with_destination_hard_linked_to_input, async {
+    let data = SAMPLE_TEXT.as_bytes();
+    let mut fixture = Fixture::with_file("b", data);
+    std::fs::hard_link(fixture.path("b"), fixture.path("b.xz")).unwrap();
+
+    let output = fixture.run_cargo("xz", &["-f", &fixture.path("b")]).await;
+    assert!(output.status.success(), "xz -f failed: {}", output.stderr);
+    assert!(!fixture.file_exists("b"));
+
+    let output = fixture
+        .run_cargo("xz", &["-d", &fixture.compressed_path("b")])
+        .await;
+    assert!(output.status.success(), "xz -d failed: {}", output.stderr);
+    fixture.assert_files(&["b"], &[data]);
 });

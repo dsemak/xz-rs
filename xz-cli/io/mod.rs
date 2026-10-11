@@ -228,24 +228,9 @@ pub fn open_output(path: Option<&Path>, config: &CliConfig) -> Result<Box<dyn io
             io::stdout(),
         )))
     } else if let Some(path) = path {
-        let file = match open_output_file_with_options(path, config.force) {
-            Ok(file) => file,
-            Err(source) if source.kind() == io::ErrorKind::AlreadyExists && !config.force => {
-                return Err(DiagnosticCause::from(Error::OutputExists {
-                    path: path.to_path_buf(),
-                }));
-            }
-            Err(source) => {
-                return Err(DiagnosticCause::from(Error::CreateOutput {
-                    path: path.to_path_buf(),
-                    source: IoErrorNoCode::new(source),
-                }));
-            }
-        };
-
         Ok(Box::new(io::BufWriter::with_capacity(
             DEFAULT_BUFFER_SIZE,
-            file,
+            open_output_file(path, config)?,
         )))
     } else {
         // Fallback to stdout if no path is provided
@@ -261,13 +246,32 @@ pub fn open_output(path: Option<&Path>, config: &CliConfig) -> Result<Box<dyn io
 /// This is a lower-level helper used when the caller needs to keep the output as a [`File`]
 /// (e.g. to implement sparse output with `Seek`).
 ///
+/// Like upstream xz, `--force` first unlinks an existing destination and the file is then
+/// always created exclusively (`O_CREAT | O_EXCL`). An existing destination is therefore never
+/// opened: a symlink is not followed and a hard link to another file (possibly the input) is
+/// not truncated.
+///
 /// # Errors
 ///
-/// Returns an error if the file exists and overwrite isn't forced, or if creation fails.
+/// Returns an error if the file exists and overwrite isn't forced, if an existing file cannot
+/// be removed, or if creation fails.
 pub fn open_output_file(path: &Path, config: &CliConfig) -> Result<File> {
-    match open_output_file_with_options(path, config.force) {
+    if config.force {
+        match std::fs::remove_file(path) {
+            Ok(()) => {}
+            Err(source) if source.kind() == io::ErrorKind::NotFound => {}
+            Err(source) => {
+                return Err(DiagnosticCause::from(Error::RemoveOutput {
+                    path: path.to_path_buf(),
+                    source: IoErrorNoCode::new(source),
+                }));
+            }
+        }
+    }
+
+    match OpenOptions::new().write(true).create_new(true).open(path) {
         Ok(file) => Ok(file),
-        Err(source) if source.kind() == io::ErrorKind::AlreadyExists && !config.force => {
+        Err(source) if source.kind() == io::ErrorKind::AlreadyExists => {
             Err(DiagnosticCause::from(Error::OutputExists {
                 path: path.to_path_buf(),
             }))
@@ -277,25 +281,4 @@ pub fn open_output_file(path: &Path, config: &CliConfig) -> Result<File> {
             source: IoErrorNoCode::new(source),
         })),
     }
-}
-
-/// Opens an output file for writing, applying `--force` overwrite semantics.
-///
-/// This is a lower-level helper used when the caller needs to keep the output as a [`File`]
-/// (e.g. to implement sparse output with `Seek`).
-///
-/// # Errors
-///
-/// Returns an error if the file exists and overwrite isn't forced, or if creation fails.
-fn open_output_file_with_options(path: &Path, force: bool) -> io::Result<File> {
-    let mut options = OpenOptions::new();
-    options.write(true);
-
-    if force {
-        options.create(true).truncate(true);
-    } else {
-        options.create_new(true);
-    }
-
-    options.open(path)
 }

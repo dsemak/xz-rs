@@ -235,6 +235,16 @@ pub enum Error {
         source: IoErrorNoCode,
     },
 
+    /// Existing output file could not be removed for `--force`
+    #[error("{}: Cannot remove: {source}", path.display())]
+    RemoveOutput {
+        /// Path to the output file
+        path: PathBuf,
+        /// Underlying I/O error
+        #[source]
+        source: IoErrorNoCode,
+    },
+
     /// Output file already exists
     #[error("{}: Output file already exists", path.display())]
     OutputExists {

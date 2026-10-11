@@ -157,3 +157,45 @@ fn open_output_file_rejects_existing_file_atomically_without_force() {
         DiagnosticCause::Error(Error::OutputExists { .. })
     ));
 }
+
+/// Test that `--force` replaces a symlinked destination instead of writing through it.
+#[cfg(unix)]
+#[test]
+fn open_output_file_force_does_not_follow_symlink() {
+    let (dir, path) = temp_file("link.xz").unwrap();
+    let victim = dir.path().join("victim");
+    std::fs::write(&victim, b"victim data").unwrap();
+    std::os::unix::fs::symlink(&victim, &path).unwrap();
+
+    let config = CliConfig {
+        force: true,
+        ..CliConfig::default()
+    };
+    let mut file = open_output_file(&path, &config).unwrap();
+    file.write_all(b"new").unwrap();
+    drop(file);
+
+    assert_eq!(std::fs::read(&victim).unwrap(), b"victim data");
+    assert!(std::fs::symlink_metadata(&path).unwrap().is_file());
+    assert_eq!(std::fs::read(&path).unwrap(), b"new");
+}
+
+/// Test that `--force` replaces a hard-linked destination instead of truncating the shared inode.
+#[test]
+fn open_output_file_force_does_not_truncate_hard_link() {
+    let (dir, path) = temp_file("hard.xz").unwrap();
+    let other = dir.path().join("other");
+    std::fs::write(&other, b"other data").unwrap();
+    std::fs::hard_link(&other, &path).unwrap();
+
+    let config = CliConfig {
+        force: true,
+        ..CliConfig::default()
+    };
+    let mut file = open_output_file(&path, &config).unwrap();
+    file.write_all(b"new").unwrap();
+    drop(file);
+
+    assert_eq!(std::fs::read(&other).unwrap(), b"other data");
+    assert_eq!(std::fs::read(&path).unwrap(), b"new");
+}
