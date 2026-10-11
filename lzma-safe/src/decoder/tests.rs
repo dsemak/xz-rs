@@ -416,3 +416,63 @@ fn decoder_partial_processing() {
     assert_eq!(output, TEST_DATA_PRIMARY);
     assert_eq!(total_written, TEST_DATA_PRIMARY.len());
 }
+
+/// Deterministic incompressible test data.
+fn pseudo_random(len: usize) -> Vec<u8> {
+    let mut state = 0x2545_F491_4F6C_DD1Du64;
+    (0..len)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state as u8
+        })
+        .collect()
+}
+
+/// Test that a call with empty input never reads the input slice of a previous call.
+///
+/// The previous slice is only borrowed for that call; afterwards the caller may reuse or free
+/// it, so any unconsumed bytes must be passed again explicitly.
+#[test]
+fn decoder_does_not_retain_previous_input() {
+    let data = pseudo_random(256 * 1024);
+    let mut encoder = Stream::default()
+        .easy_encoder(Compression::Level0, IntegrityCheck::Crc64)
+        .unwrap();
+    let mut compressed = vec![0u8; data.len() + 4096];
+    let (read, written) = encoder
+        .process(&data, &mut compressed, Action::Finish)
+        .unwrap();
+    assert_eq!(read, data.len());
+    assert!(encoder.is_finished());
+    compressed.truncate(written);
+
+    let mut decoder = Stream::default().decoder(u64::MAX, Flags::empty()).unwrap();
+    let mut chunk = vec![0u8; 1024];
+    let mut input = compressed.clone();
+    let (consumed, first_written) = decoder.process(&input, &mut chunk, Action::Run).unwrap();
+    assert!(consumed < input.len(), "test needs partial consumption");
+    let mut output = chunk[..first_written].to_vec();
+
+    // Reuse the caller's buffer; the decoder must not look at it any more.
+    input.fill(0xFF);
+    let (read_empty, written_empty) = decoder
+        .process(&input[..0], &mut chunk, Action::Run)
+        .unwrap();
+    assert_eq!(read_empty, 0);
+    output.extend_from_slice(&chunk[..written_empty]);
+    drop(input);
+
+    let mut pos = consumed;
+    while !decoder.is_finished() {
+        let (used, out) = decoder
+            .process(&compressed[pos..], &mut chunk, Action::Finish)
+            .unwrap();
+        assert!(used != 0 || out != 0, "decoder made no progress");
+        pos += used;
+        output.extend_from_slice(&chunk[..out]);
+    }
+
+    assert_eq!(output, data);
+}

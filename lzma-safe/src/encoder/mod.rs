@@ -117,7 +117,8 @@ impl Encoder {
     ///
     /// Returns a tuple `(bytes_read, bytes_written)` indicating how many bytes were consumed from
     /// the input and how many bytes were written to the output. If the stream is finished, returns
-    /// `(0, 0)` for most actions or an error for `Action::Finish`.
+    /// `(0, 0)` for most actions or an error for `Action::Finish`. Unconsumed input
+    /// (`input[bytes_read..]`) is not retained and must be passed again on the next call.
     pub fn process(
         &mut self,
         input: &[u8],
@@ -134,11 +135,9 @@ impl Encoder {
             return Ok((0, 0));
         };
 
-        // Provide new input only when data is available; otherwise preserve any
-        // buffered bytes that liblzma still needs to consume.
-        if !input.is_empty() {
-            stream.set_next_input(input);
-        }
+        // Always replace the input window: `input` is only borrowed for this call, so a pointer
+        // left over from a previous call may already be dangling.
+        stream.set_next_input(input);
 
         // Set up output buffer pointers and lengths for the FFI call.
         stream.set_next_out(output);

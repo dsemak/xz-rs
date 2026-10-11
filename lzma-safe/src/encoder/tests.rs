@@ -516,3 +516,49 @@ fn encoder_state_consistency() {
     assert_eq!(encoder.total_out(), (written1 + written2 + written3) as u64);
     assert!(encoder.is_finished());
 }
+
+/// Test that finishing with empty input does not consume the leftover of a previous call.
+///
+/// The previous slice is only borrowed for that call; afterwards the caller may reuse or free
+/// it, so the stream must contain exactly the bytes reported as consumed.
+#[test]
+fn encoder_does_not_retain_previous_input() {
+    let mut state = 0x2545_F491_4F6C_DD1Du64;
+    let mut data: Vec<u8> = (0..2 * 1024 * 1024)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state as u8
+        })
+        .collect();
+
+    let mut encoder = Stream::default()
+        .easy_encoder(Compression::Level0, IntegrityCheck::Crc64)
+        .unwrap();
+    let mut output = vec![0u8; 64];
+    let (consumed, written) = encoder.process(&data, &mut output, Action::Run).unwrap();
+    assert!(consumed < data.len(), "test needs partial consumption");
+    let mut compressed = output[..written].to_vec();
+    let expected = data[..consumed].to_vec();
+
+    // Reuse the caller's buffer; the encoder must not look at it any more.
+    data.fill(0xFF);
+    drop(data);
+
+    let mut output = vec![0u8; 64 * 1024];
+    while !encoder.is_finished() {
+        let (read, written) = encoder.process(&[], &mut output, Action::Finish).unwrap();
+        assert_eq!(read, 0);
+        compressed.extend_from_slice(&output[..written]);
+    }
+    assert_eq!(encoder.total_in(), consumed as u64);
+
+    let mut decoder = Stream::default().decoder(u64::MAX, Flags::empty()).unwrap();
+    let mut decoded = vec![0u8; expected.len() + 1];
+    let (_, decoded_len) = decoder
+        .process(&compressed, &mut decoded, Action::Finish)
+        .unwrap();
+    assert!(decoder.is_finished());
+    assert_eq!(&decoded[..decoded_len], expected.as_slice());
+}

@@ -65,7 +65,8 @@ impl FileInfoDecoder {
     ///
     /// # Returns
     ///
-    /// Returns the number of bytes consumed from input.
+    /// Returns the number of bytes consumed from input. Unconsumed input is not retained and
+    /// must be passed again on the next call.
     ///
     /// # Errors
     ///
@@ -79,19 +80,9 @@ impl FileInfoDecoder {
             return Err(crate::Error::ProgError);
         };
 
-        // IMPORTANT: Unlike the regular stream decoder, the file info decoder may be used in
-        // workflows that involve seeking in the underlying file. In such cases, callers must
-        // be able to clear the input window (next_in = NULL, avail_in = 0). That is exposed
-        // via `clear_input()`. Here we only update the input pointer when the caller supplies
-        // a non-empty slice to avoid interfering with any buffered bytes.
-        //
-        // However, when finishing and there are no buffered bytes left, explicitly clear the
-        // input pointer (next_in = NULL). Some liblzma paths rely on next_in being NULL at EOF.
-        if !input.is_empty() {
-            stream.set_next_input(input);
-        } else if action == Action::Finish && stream.avail_in() == 0 {
-            stream.set_next_input(&[]);
-        }
+        // Always replace the input window: `input` is only borrowed for this call, so a pointer
+        // left over from a previous call may already be dangling.
+        stream.set_next_input(input);
 
         let input_before = stream.avail_in();
 

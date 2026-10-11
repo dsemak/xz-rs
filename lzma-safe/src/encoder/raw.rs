@@ -35,6 +35,9 @@ impl RawEncoder {
 
     /// Processes input data through the raw encoder.
     ///
+    /// Unconsumed input (`input[bytes_read..]`) is not retained and must be passed again on the
+    /// next call.
+    ///
     /// # Errors
     ///
     /// Returns [`crate::Error::ProgError`] if unsupported actions are used.
@@ -55,9 +58,9 @@ impl RawEncoder {
             return Ok((0, 0));
         };
 
-        if !input.is_empty() {
-            stream.set_next_input(input);
-        }
+        // Always replace the input window: `input` is only borrowed for this call, so a pointer
+        // left over from a previous call may already be dangling.
+        stream.set_next_input(input);
         stream.set_next_out(output);
 
         let input_before = stream.avail_in();

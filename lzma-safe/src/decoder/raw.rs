@@ -86,7 +86,8 @@ impl RawDecoder {
     ///
     /// Returns a tuple `(bytes_read, bytes_written)` on success, indicating how much input
     /// was consumed and output produced in this call. End-of-stream is reported as `Ok`, not
-    /// as an error.
+    /// as an error. Unconsumed input (`input[bytes_read..]`) is not retained and must be passed
+    /// again on the next call.
     pub fn process(
         &mut self,
         input: &[u8],
@@ -97,11 +98,9 @@ impl RawDecoder {
             return Err(Error::ProgError);
         };
 
-        if !input.is_empty() {
-            stream.set_next_input(input);
-        } else if action == Action::Finish && stream.avail_in() == 0 {
-            stream.set_next_input(&[]);
-        }
+        // Always replace the input window: `input` is only borrowed for this call, so a pointer
+        // left over from a previous call may already be dangling.
+        stream.set_next_input(input);
         stream.set_next_out(output);
 
         let input_before = stream.avail_in();

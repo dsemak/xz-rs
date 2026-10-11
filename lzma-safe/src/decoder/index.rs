@@ -54,7 +54,8 @@ impl IndexDecoder {
     ///
     /// # Returns
     ///
-    /// Returns the number of bytes consumed from input.
+    /// Returns the number of bytes consumed from input. Unconsumed input is not retained and
+    /// must be passed again on the next call.
     ///
     /// # Errors
     ///
@@ -66,9 +67,9 @@ impl IndexDecoder {
             return Err(crate::Error::ProgError);
         };
 
-        if !input.is_empty() {
-            stream.set_next_input(input);
-        }
+        // Always replace the input window: `input` is only borrowed for this call, so a pointer
+        // left over from a previous call may already be dangling.
+        stream.set_next_input(input);
 
         let input_before = stream.avail_in();
 
