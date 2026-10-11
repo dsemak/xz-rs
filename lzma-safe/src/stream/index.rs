@@ -546,7 +546,8 @@ mod tests {
     #[derive(Default)]
     struct DummyAllocator;
 
-    impl Allocator for DummyAllocator {
+    // SAFETY: delegates to `malloc`/`free`.
+    unsafe impl Allocator for DummyAllocator {
         /// Allocate a block of memory for `nmemb` elements of `size` bytes each.
         fn alloc(&self, nmemb: usize, size: usize) -> *mut std::ffi::c_void {
             match nmemb.checked_mul(size) {

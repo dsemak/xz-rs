@@ -8,7 +8,8 @@ use super::*;
 #[derive(Default)]
 struct DummyAllocator;
 
-impl Allocator for DummyAllocator {
+// SAFETY: never hands out memory, and `free` ignores its argument.
+unsafe impl Allocator for DummyAllocator {
     fn alloc(&self, _nmemb: usize, _size: usize) -> *mut c_void {
         std::ptr::null_mut()
     }

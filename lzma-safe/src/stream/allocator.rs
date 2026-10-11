@@ -4,7 +4,19 @@ use std::os::raw::c_void;
 use std::sync::Arc;
 
 /// Trait for custom memory allocators compatible with liblzma.
-pub trait Allocator: Send + Sync + 'static {
+///
+/// # Safety
+///
+/// liblzma writes into the memory returned by [`alloc`](Self::alloc) without further checks,
+/// so implementations must uphold the same contract as C `malloc`/`free`:
+///
+/// - `alloc` returns either null (allocation failure, including `nmemb * size` overflow) or a
+///   pointer to at least `nmemb * size` writable bytes, aligned for any fundamental type (as
+///   `malloc` guarantees), that does not overlap any other live allocation.
+/// - The returned block stays valid until it is passed to [`free`](Self::free).
+/// - `free` accepts null as a no-op and every non-null pointer previously returned by `alloc`.
+/// - Both methods may be called concurrently from liblzma worker threads.
+pub unsafe trait Allocator: Send + Sync + 'static {
     /// Allocate a block of memory for `nmemb` elements of `size` bytes each.
     ///
     /// Returns a pointer to the allocated memory, or null on failure or overflow.
@@ -14,7 +26,7 @@ pub trait Allocator: Send + Sync + 'static {
     ///
     /// # Safety
     ///
-    /// The pointer must have been returned by `alloc` and not already freed.
+    /// The pointer must be null or have been returned by `alloc` and not already freed.
     unsafe fn free(&self, ptr: *mut c_void);
 }
 
@@ -22,7 +34,8 @@ pub trait Allocator: Send + Sync + 'static {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct StdAllocator;
 
-impl Allocator for StdAllocator {
+// SAFETY: `malloc`/`free` satisfy the `Allocator` contract by definition.
+unsafe impl Allocator for StdAllocator {
     fn alloc(&self, nmemb: usize, size: usize) -> *mut c_void {
         // Return null if multiplication overflows or allocation fails.
         match nmemb.checked_mul(size) {
@@ -180,7 +193,8 @@ mod tests {
         }
     }
 
-    impl Allocator for CountingAllocator {
+    // SAFETY: delegates to `malloc`/`free`.
+    unsafe impl Allocator for CountingAllocator {
         fn alloc(&self, nmemb: usize, size: usize) -> *mut c_void {
             self.alloc_count.fetch_add(1, Ordering::Relaxed);
             match nmemb.checked_mul(size) {

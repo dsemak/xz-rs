@@ -52,7 +52,8 @@ fn roundtrip(data: &[u8]) -> Result<Vec<u8>, lzma_safe::Error> {
   liblzma supports it.
 - Configure presets, filter chains, and integrity checks through `encoder::options`.
 - Fine-tune decoder behaviour and memory limits via `decoder::options`.
-- Implement `stream::Allocator` and pass it to `Stream::with_allocator` to track or customise allocations.
+- Implement `stream::Allocator` (an `unsafe` trait: allocations must follow the `malloc`/`free` contract)
+  and pass it to `Stream::with_allocator` to track or customise allocations.
 
 ## License
 
