@@ -21,7 +21,9 @@ pub use error::{
     format_diagnostic_for_stderr, Diagnostic, DiagnosticCause, Error, ExitStatus, IoErrorNoCode,
     Report, Result, Severity, Warning,
 };
-pub use io::{generate_output_filename, has_compression_extension, open_input, open_output};
+pub use io::{
+    generate_output_filename, has_compression_extension, open_input, open_output, validate_suffix,
+};
 pub use operations::{compress_file, decompress_file};
 pub use process::{cleanup_input_file, parse_memory_limit, process_file, run_cli};
 pub use utils::argfiles;

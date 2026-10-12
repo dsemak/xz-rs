@@ -48,6 +48,26 @@ fn format_compression_suffixes(default_extension: &str) -> &'static [&'static st
     }
 }
 
+/// Validates a `--suffix` value.
+///
+/// Like upstream xz, an empty suffix (output name equal to the input name) and a suffix
+/// containing a directory separator (output in another directory) are rejected.
+///
+/// # Errors
+///
+/// Returns [`Error::InvalidSuffix`] if the suffix is rejected.
+pub fn validate_suffix(suffix: &str) -> std::result::Result<(), Error> {
+    let has_separator = suffix
+        .chars()
+        .any(|c| std::path::is_separator(c) || (cfg!(windows) && c == ':'));
+    if suffix.is_empty() || has_separator {
+        return Err(Error::InvalidSuffix {
+            suffix: suffix.to_string(),
+        });
+    }
+    Ok(())
+}
+
 /// Generates an output filename based on input path and operation mode.
 ///
 /// # Parameters

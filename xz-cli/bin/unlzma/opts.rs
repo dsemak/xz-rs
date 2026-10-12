@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use clap::Parser;
 
-use xz_cli::{parse_memory_limit, CliConfig, OperationMode};
+use xz_cli::{parse_memory_limit, validate_suffix, CliConfig, Error, OperationMode};
 
 /// LZMA decompression utility.
 ///
@@ -77,14 +77,22 @@ impl UnlzmaOpts {
     }
 
     /// Build CLI configuration from the parsed options.
-    pub fn config(&self) -> CliConfig {
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `--suffix` is invalid.
+    pub fn config(&self) -> Result<CliConfig, Error> {
+        if let Some(suffix) = self.suffix.as_deref() {
+            validate_suffix(suffix)?;
+        }
+
         let mode = if self.test {
             OperationMode::Test
         } else {
             OperationMode::Decompress
         };
 
-        CliConfig {
+        Ok(CliConfig {
             mode,
             force: self.force,
             keep: self.keep,
@@ -108,7 +116,7 @@ impl UnlzmaOpts {
             ignore_check: false,
             no_adjust: false,
             sparse: !self.no_sparse,
-        }
+        })
     }
 
     /// Files supplied on the command line.

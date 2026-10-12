@@ -1,7 +1,7 @@
 use crate::add_test;
 use crate::common::{
     assert_generated_roundtrip, generate_random_data, generated_abc, generated_random,
-    generated_text, BinaryType, Fixture,
+    generated_text, BinaryType, Fixture, SAMPLE_TEXT,
 };
 use crate::{KB, MB};
 
@@ -738,5 +738,35 @@ add_test!(no_sparse_option_affects_output_allocation, async {
             blocks_sparse <= blocks_dense,
             "expected sparse output to allocate <= blocks (sparse={blocks_sparse}, dense={blocks_dense})"
         );
+    }
+});
+
+// Test that invalid --suffix values are rejected before any file is touched.
+add_test!(invalid_suffix_is_rejected, async {
+    const FILE_NAME: &str = "invalid_suffix.txt";
+
+    let data = SAMPLE_TEXT.as_bytes();
+    let mut fixture = Fixture::with_file(FILE_NAME, data);
+    let file_path = fixture.path(FILE_NAME);
+
+    for (binary, suffix) in [
+        ("xz", ""),
+        ("xz", "/x"),
+        ("xz", "dir/.xz"),
+        ("lzma", ""),
+        ("unlzma", ""),
+    ] {
+        let output = fixture
+            .run_cargo(binary, &["-f", "-S", suffix, &file_path])
+            .await;
+        assert_eq!(output.status.code(), Some(1), "{binary} -S {suffix:?}");
+        assert!(
+            output
+                .stderr
+                .contains(&format!("{binary}: {suffix}: Invalid filename suffix")),
+            "{binary} -S {suffix:?}: unexpected stderr: {}",
+            output.stderr
+        );
+        fixture.assert_files(&[FILE_NAME], &[data]);
     }
 });

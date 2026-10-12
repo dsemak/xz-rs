@@ -235,6 +235,13 @@ pub enum Error {
         source: IoErrorNoCode,
     },
 
+    /// `--suffix` value is empty or contains a directory separator
+    #[error("{suffix}: Invalid filename suffix")]
+    InvalidSuffix {
+        /// The rejected suffix
+        suffix: String,
+    },
+
     /// Existing output file could not be removed for `--force`
     #[error("{}: Cannot remove: {source}", path.display())]
     RemoveOutput {

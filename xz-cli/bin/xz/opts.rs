@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use clap::Parser;
 
-use xz_cli::{parse_memory_limit, CliConfig, OperationMode};
+use xz_cli::{parse_memory_limit, validate_suffix, CliConfig, OperationMode};
 use xz_core::{config::DecodeMode, options::IntegrityCheck};
 
 /// Modern XZ compression utility
@@ -302,6 +302,9 @@ impl XzOpts {
     /// Build CLI configuration from the parsed options
     pub fn config(&self) -> Result<CliConfig, Box<dyn std::error::Error>> {
         let format = self.file_format()?;
+        if let Some(suffix) = self.suffix.as_deref() {
+            validate_suffix(suffix)?;
+        }
         let memory_limit = self.memlimit_decompress.or(self.memory);
         let compression_memory_limit = self.memlimit_compress.or(self.memory);
         Ok(CliConfig {
