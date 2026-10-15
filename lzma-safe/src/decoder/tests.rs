@@ -306,17 +306,52 @@ fn decoder_standard_vs_auto() {
     assert_eq!(&std_output[..std_written], TEST_DATA_PRIMARY);
 }
 
-/// Test decoder with empty input data.
+/// Test that finishing without any input fails like truncated input in every decoder.
 #[test]
-fn decoder_empty_input() {
-    let mut decoder = Stream::default().decoder(u64::MAX, Flags::empty()).unwrap();
+fn decoder_empty_input_is_truncated() {
+    let decoders = [
+        Stream::default().decoder(u64::MAX, Flags::empty()).unwrap(),
+        Stream::default()
+            .mt_decoder(u64::MAX, Flags::empty(), 2)
+            .unwrap(),
+        Stream::default()
+            .auto_decoder(u64::MAX, Flags::empty())
+            .unwrap(),
+        Stream::default().alone_decoder(u64::MAX).unwrap(),
+    ];
     let mut output = vec![0u8; 1024];
 
-    let (bytes_read, bytes_written) = decoder.process(&[], &mut output, Action::Finish).unwrap();
+    for mut decoder in decoders {
+        let err = decoder
+            .process(&[], &mut output, Action::Finish)
+            .unwrap_err();
 
-    assert_eq!(bytes_read, 0);
-    assert_eq!(bytes_written, 0);
-    assert!(decoder.is_finished());
+        assert_eq!(err, Error::BufError);
+        assert!(!decoder.is_finished());
+        assert_eq!(decoder.total_in(), 0);
+        assert_eq!(decoder.total_out(), 0);
+    }
+}
+
+/// Test that finishing a stream cut short after the decoder consumed some of it fails with
+/// [`crate::Error::BufError`].
+#[test]
+fn decoder_truncated_input_errors() {
+    let compressed = compress_xz(TEST_DATA_PRIMARY);
+    let truncated = &compressed[..compressed.len() - 1];
+    let mut decoder = Stream::default().decoder(u64::MAX, Flags::empty()).unwrap();
+    let mut output = vec![0u8; TEST_DATA_PRIMARY.len() * 2];
+
+    let (bytes_read, _) = decoder
+        .process(truncated, &mut output, Action::Run)
+        .unwrap();
+    assert_eq!(bytes_read, truncated.len());
+
+    let err = decoder
+        .process(&[], &mut output, Action::Finish)
+        .unwrap_err();
+    assert_eq!(err, Error::BufError);
+    assert!(!decoder.is_finished());
 }
 
 /// Test decoder with zero-sized output buffer.
@@ -603,6 +638,26 @@ fn raw_decoder_enforces_memlimit() {
     let decoder =
         RawDecoder::new_lzma1(required, Flags::empty(), lzma1, Stream::default()).unwrap();
     assert_eq!(decoder.memlimit(), required);
+}
+
+/// Test that finishing the raw decoder without any input fails like truncated input.
+#[test]
+fn raw_decoder_empty_input_is_truncated() {
+    use crate::encoder::options::Lzma1Options;
+
+    let lzma1 = Lzma1Options::from_preset(Compression::Level1).unwrap();
+    let mut decoder =
+        RawDecoder::new_lzma1(u64::MAX, Flags::empty(), lzma1, Stream::default()).unwrap();
+    let mut output = vec![0u8; 1024];
+
+    let err = decoder
+        .process(&[], &mut output, Action::Finish)
+        .unwrap_err();
+
+    assert_eq!(err, Error::BufError);
+    assert!(!decoder.is_finished());
+    assert_eq!(decoder.total_in(), 0);
+    assert_eq!(decoder.total_out(), 0);
 }
 
 /// `.xz` file of the upstream test suite whose Check ID 0x02 isn't supported by liblzma.

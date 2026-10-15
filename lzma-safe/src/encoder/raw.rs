@@ -40,7 +40,8 @@ impl RawEncoder {
     ///
     /// # Errors
     ///
-    /// Returns [`crate::Error::ProgError`] if unsupported actions are used.
+    /// Returns [`crate::Error::ProgError`] if unsupported actions are used or the stream has
+    /// already finished.
     pub fn process(
         &mut self,
         input: &[u8],
@@ -52,10 +53,7 @@ impl RawEncoder {
         }
 
         let Some(mut stream) = self.stream.take() else {
-            if action == Action::Finish {
-                return Err(Error::ProgError);
-            }
-            return Ok((0, 0));
+            return Err(Error::ProgError);
         };
 
         // Always replace the input window: `input` is only borrowed for this call, so a pointer
@@ -66,15 +64,9 @@ impl RawEncoder {
         let input_before = stream.avail_in();
         let output_before = stream.avail_out();
 
-        let mut result = crate::ffi::lzma_code(&mut stream, action);
+        let result = crate::ffi::lzma_code(&mut stream, action);
         let bytes_read = input_before - stream.avail_in();
         let bytes_written = output_before - stream.avail_out();
-
-        // liblzma can return `LZMA_BUF_ERROR` even after making progress (e.g. output buffer is
-        // full). Treat that as a successful partial write so the caller can retry.
-        if matches!(result, Err(Error::BufError)) && (bytes_read != 0 || bytes_written != 0) {
-            result = Ok(());
-        }
 
         self.total_in = stream.total_in();
         self.total_out = stream.total_out();

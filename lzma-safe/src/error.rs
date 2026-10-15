@@ -26,7 +26,8 @@ pub enum Error {
     /// Corrupted input (`LZMA_DATA_ERROR`).
     DataError,
 
-    /// Not enough output space to make progress (`LZMA_BUF_ERROR`).
+    /// No progress possible: output space exhausted or, when decoding with `Action::Finish`,
+    /// the input is empty or truncated (`LZMA_BUF_ERROR`).
     BufError,
 
     /// Misuse of the liblzma API (`LZMA_PROG_ERROR`).

@@ -153,11 +153,45 @@ fn encoder_tracks_totals_and_finish_behavior() {
         .unwrap_err();
     assert_eq!(err, Error::ProgError);
 
-    let (post_read, post_written) = encoder
-        .process(TEST_DATA, &mut buffer, Action::Run)
+    for action in [Action::Run, Action::SyncFlush, Action::FullFlush] {
+        let err = encoder.process(TEST_DATA, &mut buffer, action).unwrap_err();
+        assert_eq!(err, Error::ProgError, "{action:?}");
+    }
+}
+
+/// Test that the `.lzma` encoder rejects every call once the stream has finished.
+#[test]
+fn alone_encoder_process_after_finish_errors() {
+    let options = Lzma1Options::from_preset(Compression::Level1).unwrap();
+    let mut encoder = Stream::default().alone_encoder(options).unwrap();
+
+    encode_all_alone(&mut encoder, TEST_DATA);
+    assert!(encoder.is_finished());
+
+    let mut output = vec![0u8; 128];
+    for action in [Action::Run, Action::Finish] {
+        let err = encoder.process(TEST_DATA, &mut output, action).unwrap_err();
+        assert_eq!(err, Error::ProgError, "{action:?}");
+    }
+}
+
+/// Test that the raw encoder rejects every call once the stream has finished.
+#[test]
+fn raw_encoder_process_after_finish_errors() {
+    let options = Lzma1Options::from_preset(Compression::Level1).unwrap();
+    let mut encoder = RawEncoder::new_lzma1(options, Stream::default()).unwrap();
+
+    let mut output = vec![0u8; 4096];
+    let (read, _) = encoder
+        .process(TEST_DATA, &mut output, Action::Finish)
         .unwrap();
-    assert_eq!(post_read, 0);
-    assert_eq!(post_written, 0);
+    assert_eq!(read, TEST_DATA.len());
+    assert!(encoder.is_finished());
+
+    for action in [Action::Run, Action::Finish] {
+        let err = encoder.process(TEST_DATA, &mut output, action).unwrap_err();
+        assert_eq!(err, Error::ProgError, "{action:?}");
+    }
 }
 
 /// Test multithreaded encoder produces valid compressed stream.
@@ -293,7 +327,7 @@ fn encoder_handles_insufficient_output_buffer() {
     assert!(bytes_written <= small_buffer.len());
 }
 
-/// Test encoder works with small output buffers, including `LZMA_BUF_ERROR` after progress.
+/// Test encoder works with output buffers smaller than the compressed stream.
 #[test]
 fn encoder_small_output_buffer_progress() {
     let mut encoder = Stream::default()

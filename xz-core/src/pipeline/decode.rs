@@ -444,9 +444,6 @@ impl DecoderSession {
         read: usize,
     ) -> Result<()> {
         if read == 0 {
-            if mode == ReadMode::Replace && self.total_in == 0 {
-                return Err(BackendError::DataError.into());
-            }
             self.finishing = true;
             return self.bootstrap_if_needed(options);
         }

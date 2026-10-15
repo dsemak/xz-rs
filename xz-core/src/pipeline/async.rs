@@ -155,7 +155,8 @@ mod tests {
     use crate::config::{DecodeMode, DecompressionStatus, UnknownInputPolicy};
     use crate::error::BackendError;
     use crate::options::{
-        Compression, CompressionOptions, DecompressionOptions, Flags, IntegrityCheck,
+        lzma1::Lzma1Options, Compression, CompressionOptions, DecompressionOptions, Flags,
+        IntegrityCheck,
     };
     use crate::pipeline::tests::{
         pseudo_random_text, FailingReader, SlowReader, CRC32_CHECK_XZ, EMPTY_SAMPLE, HELLO_WORLD,
@@ -813,6 +814,27 @@ mod tests {
             ));
             assert!(output.is_empty());
         }
+    });
+
+    // Test that empty raw input fails like upstream `xz`, with `BackendError::BufError`
+    // ("Unexpected end of input").
+    async_test!(raw_empty_input_errors, {
+        let lzma1 = Lzma1Options::from_preset(Compression::Level6).unwrap();
+        let options = DecompressionOptions::default()
+            .with_mode(DecodeMode::Raw)
+            .with_raw_lzma1_options(Some(lzma1));
+
+        let mut output = Vec::new();
+        let result = decompress_async(EMPTY_SAMPLE, &mut output, &options).await;
+
+        assert!(
+            matches!(
+                result,
+                Err(crate::error::Error::Backend(BackendError::BufError))
+            ),
+            "{result:?}"
+        );
+        assert!(output.is_empty());
     });
 
     // Test that unknown input too short for an `.xz` stream header is reported as truncated

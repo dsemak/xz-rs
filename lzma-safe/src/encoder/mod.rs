@@ -150,13 +150,13 @@ impl Encoder {
     /// Returns [`crate::Error::BufError`] if no progress is possible (e.g., output buffer too small).
     /// Returns [`crate::Error::DataError`] if input data is corrupted.
     /// Returns [`crate::Error::MemError`] if memory allocation fails.
-    /// Returns [`crate::Error::ProgError`] if the encoder is misused (e.g., trying to finish twice).
+    /// Returns [`crate::Error::ProgError`] if the encoder is misused (e.g., called again after
+    /// the stream has finished).
     ///
     /// # Returns
     ///
     /// Returns a tuple `(bytes_read, bytes_written)` indicating how many bytes were consumed from
-    /// the input and how many bytes were written to the output. If the stream is finished, returns
-    /// `(0, 0)` for most actions or an error for `Action::Finish`. Unconsumed input
+    /// the input and how many bytes were written to the output. Unconsumed input
     /// (`input[bytes_read..]`) is not retained and must be passed again on the next call.
     pub fn process(
         &mut self,
@@ -164,14 +164,9 @@ impl Encoder {
         output: &mut [u8],
         action: Action,
     ) -> Result<(usize, usize)> {
-        // If the stream is already finished, prevent further processing.
         let Some(mut stream) = self.stream.take() else {
-            if action == Action::Finish {
-                // Cannot finish an already finished stream.
-                return Err(crate::Error::ProgError);
-            }
-            // For other actions, allow querying but no more data will be processed.
-            return Ok((0, 0));
+            // Stream is already finished; this is a logic error.
+            return Err(crate::Error::ProgError);
         };
 
         // Always replace the input window: `input` is only borrowed for this call, so a pointer
@@ -184,17 +179,9 @@ impl Encoder {
         let input_before = stream.avail_in();
         let output_before = stream.avail_out();
 
-        let mut result = crate::ffi::lzma_code(&mut stream, action);
+        let result = crate::ffi::lzma_code(&mut stream, action);
         let bytes_read = input_before - stream.avail_in();
         let bytes_written = output_before - stream.avail_out();
-
-        // liblzma can return `LZMA_BUF_ERROR` even after making progress (e.g. output buffer is
-        // full). In that case, treat it as "encoding continues" and let the caller retry with a
-        // fresh output buffer (or more input).
-        if matches!(result, Err(crate::Error::BufError)) && (bytes_read != 0 || bytes_written != 0)
-        {
-            result = Ok(());
-        }
 
         // Update total bytes processed.
         self.total_in = stream.total_in();

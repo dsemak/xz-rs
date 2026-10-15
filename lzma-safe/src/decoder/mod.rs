@@ -200,7 +200,9 @@ impl Decoder {
     ///
     /// # Errors
     ///
-    /// Returns [`crate::Error::BufError`] if no progress is possible (e.g., output buffer too small).
+    /// Returns [`crate::Error::BufError`] if no progress is possible (e.g., output buffer too small)
+    /// or, with [`Action::Finish`], if the input is empty or truncated. The stream is left
+    /// unfinished in that case.
     /// Returns [`crate::Error::DataError`] if input data is corrupted.
     /// Returns [`crate::Error::MemError`] if memory allocation fails.
     /// Returns [`crate::Error::ProgError`] if the decoder is misused (e.g., trying to finish twice).
@@ -266,55 +268,30 @@ impl Decoder {
         let mut bytes_read = input_before - stream.avail_in();
         let mut bytes_written = output_before - stream.avail_out();
 
-        // liblzma can return `LZMA_BUF_ERROR` even after making progress (e.g. output buffer is
-        // full). In that case, treat it as "decoding continues" and let the caller retry with a
-        // fresh output buffer (or more input).
-        if matches!(result, Err(crate::Error::BufError)) && (bytes_read != 0 || bytes_written != 0)
-        {
-            result = Ok(Status::Ok);
-        }
-
         // Handle a subtle corner case for Action::Finish with no progress: liblzma may require one
-        // or more additional calls to transition to `LZMA_STREAM_END`.
-        //
-        // IMPORTANT: we never "force" StreamEnd for non-empty inputs. If liblzma cannot reach
-        // StreamEnd, the caller should treat this as truncated/corrupt input.
+        // or more additional calls to transition to `LZMA_STREAM_END`. If it cannot get there,
+        // the second call without progress fails with `LZMA_BUF_ERROR`, which means that the
+        // input is empty or truncated.
         if action == Action::Finish && bytes_read == 0 && bytes_written == 0 {
             const MAX_RETRIES: usize = 2;
 
             for _ in 0..MAX_RETRIES {
-                if !matches!(result, Ok(Status::Ok) | Err(crate::Error::BufError)) {
+                if !matches!(result, Ok(Status::Ok)) {
                     break;
                 }
 
                 let in_before = stream.avail_in();
                 let out_before = stream.avail_out();
-                let next = crate::ffi::lzma_code_decoder(&mut stream, action);
+                result = crate::ffi::lzma_code_decoder(&mut stream, action);
                 let read_delta = in_before - stream.avail_in();
                 let written_delta = out_before - stream.avail_out();
                 bytes_read += read_delta;
                 bytes_written += written_delta;
 
-                match next {
-                    Ok(Status::StreamEnd) => {
-                        result = next;
-                        break;
-                    }
-                    // Treat a never-fed decoder as a successful empty stream.
-                    Ok(Status::Ok) | Err(crate::Error::BufError) if stream.total_in() == 0 => {
-                        if read_delta == 0 && written_delta == 0 {
-                            result = Ok(Status::StreamEnd);
-                            break;
-                        }
-                        result = next;
-                    }
-                    _ => {
-                        result = next;
-                        // If we made progress, stop retrying.
-                        if read_delta != 0 || written_delta != 0 {
-                            break;
-                        }
-                    }
+                // Stop retrying once the stream has ended or progress was made.
+                if matches!(result, Ok(Status::StreamEnd)) || read_delta != 0 || written_delta != 0
+                {
+                    break;
                 }
             }
         }

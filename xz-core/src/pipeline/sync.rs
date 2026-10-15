@@ -1074,6 +1074,28 @@ mod tests {
             .is_ok());
     }
 
+    /// Test that empty and truncated raw input fail like upstream `xz`, with
+    /// [`BackendError::BufError`] ("Unexpected end of input").
+    #[test]
+    fn sync_raw_empty_or_truncated_input_errors() {
+        let compressed = compress_sample(EncodeFormat::Raw);
+        let options = sample_decompression_options(DecodeMode::Raw);
+
+        for input in [&[][..], &compressed[..compressed.len() / 2]] {
+            let mut decompressed = Vec::new();
+            let result = decompress(input, &mut decompressed, &options);
+
+            assert!(
+                matches!(
+                    result,
+                    Err(crate::error::Error::Backend(BackendError::BufError))
+                ),
+                "{} input bytes: {result:?}",
+                input.len()
+            );
+        }
+    }
+
     /// Test that lzip members are decoded with the hard memory limit.
     #[test]
     fn sync_lzip_uses_hard_memlimit() {

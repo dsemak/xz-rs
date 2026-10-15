@@ -335,6 +335,38 @@ add_test!(raw_format_stdin_writes_to_stdout, async {
     assert!(!output.stdout_raw.is_empty());
 });
 
+// Test raw mode reports empty input as truncated, from stdin and from files, like upstream.
+add_test!(raw_format_empty_input_is_unexpected_end, async {
+    const FILE_NAME: &str = "empty.raw";
+
+    let mut fixture = Fixture::with_file(FILE_NAME, b"");
+    let file_path = fixture.path(FILE_NAME);
+
+    let output = fixture
+        .run_cargo(
+            "xz",
+            &["-dc", "--format=raw", "--lzma1=preset=0", &file_path],
+        )
+        .await;
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(
+        output.stderr,
+        format!("xz: {file_path}: Unexpected end of input\n")
+    );
+    assert!(output.stdout_raw.is_empty());
+
+    let output = fixture
+        .run_with_stdin_raw(
+            BinaryType::cargo("xz"),
+            &["-dc", "--format=raw", "--lzma1=preset=0"],
+            b"",
+        )
+        .await;
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(output.stderr, "xz: (stdin): Unexpected end of input\n");
+    assert!(output.stdout_raw.is_empty());
+});
+
 // Test `-dc` rejects input that isn't compressed, from stdin and from files, like upstream.
 add_test!(
     decompress_stdout_rejects_unknown_input_without_force,
