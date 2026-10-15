@@ -291,7 +291,7 @@ pub(crate) fn aborted_io_error() -> io::Error {
 ///
 /// Like upstream, the error that this makes the operation fail with is not reported, unlike
 /// an error that happens to occur after a signal has been caught.
-pub(crate) fn io_aborted() -> bool {
+pub fn io_aborted() -> bool {
     IO_ABORTED.load(Ordering::Relaxed)
 }
 
@@ -400,13 +400,13 @@ impl Drop for BlockedSignals {
 /// writing that was interrupted by a signal is retried, unless the signal is one that aborts
 /// the operation. Since the handlers don't use `SA_RESTART`, a read or write that blocks (e.g.
 /// on a pipe or a terminal) is interrupted when such a signal is caught.
-pub(crate) struct AbortOnSignal<T> {
+pub struct AbortOnSignal<T> {
     inner: T,
 }
 
 impl<T> AbortOnSignal<T> {
     /// Wraps `inner`.
-    pub(crate) fn new(inner: T) -> Self {
+    pub fn new(inner: T) -> Self {
         Self { inner }
     }
 

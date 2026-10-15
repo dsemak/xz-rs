@@ -1,5 +1,7 @@
+use super::write_xz;
 use crate::add_test;
-use crate::common::{BinaryType, Fixture};
+use crate::common::{generate_random_data, BinaryType, Fixture};
+use crate::MB;
 
 // Test xzdiff exit codes for equal and different contents.
 add_test!(exit_codes_equal_and_different, async {
@@ -74,4 +76,64 @@ add_test!(stdin_plain_passes_through_to_diff, async {
         .await;
     assert_eq!(out.status.code(), Some(1), "{}", out.stderr);
     assert!(out.stdout.contains("hello there"));
+});
+
+// Like upstream, diff reads a compressed file from standard input, and the first of two
+// compressed files from /dev/fd/5, so that it names them `-` and `/dev/fd/5` instead of the
+// paths of temporary files.
+#[cfg(unix)]
+add_test!(decompressed_files_are_named_like_upstream, async {
+    let mut fixture = Fixture::with_files(&["a", "b"], &[b"a\n", b"b\n"]);
+    let (a, b) = (fixture.path("a"), fixture.path("b"));
+    let (a_xz, b_xz) = (fixture.path("a.xz"), fixture.path("b.xz"));
+    write_xz(&mut fixture, &a_xz, b"a\n").await;
+    write_xz(&mut fixture, &b_xz, b"b\n").await;
+
+    for (args, expected) in [
+        ([&a_xz, &b], format!("-- - {b}\n")),
+        ([&a, &b_xz], format!("-- {a} -\n")),
+        ([&a_xz, &b_xz], "-- /dev/fd/5 -\n".to_string()),
+        ([&a, &b], format!("-- {a} {b}\n")),
+    ] {
+        let args = [args[0].as_str(), args[1].as_str()];
+        let out = fixture
+            .run_cargo_like_upstream_with_env("xzdiff", &args, b"", &[("DIFF", "echo")])
+            .await;
+        assert_eq!(out.status.code(), Some(0), "{args:?}: {}", out.stderr);
+        assert_eq!(out.stdout, expected, "{args:?}");
+        assert!(out.stderr.is_empty(), "{args:?}: {}", out.stderr);
+    }
+});
+
+// The decompressed contents are compared like upstream, with one or both files compressed.
+add_test!(compares_decompressed_contents_like_upstream, async {
+    let mut fixture = Fixture::with_files(&["a", "b"], &[b"a\nb\nc\n", b"a\nX\nc\n"]);
+    let (a, b) = (fixture.path("a"), fixture.path("b"));
+    let (a_xz, b_xz) = (fixture.path("a.xz"), fixture.path("b.xz"));
+    write_xz(&mut fixture, &a_xz, b"a\nb\nc\n").await;
+    write_xz(&mut fixture, &b_xz, b"a\nX\nc\n").await;
+
+    for args in [[&a_xz, &b], [&a, &b_xz], [&a_xz, &b_xz]] {
+        let args = [args[0].as_str(), args[1].as_str()];
+        let out = fixture.run_cargo_like_upstream("xzdiff", &args, b"").await;
+        assert_eq!(out.status.code(), Some(1), "{args:?}: {}", out.stderr);
+        assert_eq!(out.stdout, "2c2\n< b\n---\n> X\n");
+        assert!(out.stderr.is_empty(), "{args:?}: {}", out.stderr);
+    }
+});
+
+// diff may exit before it has read all of the decompressed data. Like upstream, where xz is
+// then terminated by SIGPIPE, that is not an error.
+add_test!(early_exit_of_diff_is_not_an_error, async {
+    let mut first = generate_random_data(4 * MB);
+    let mut fixture = Fixture::with_file("dummy", b"");
+    let (a_xz, b_xz) = (fixture.path("a.xz"), fixture.path("b.xz"));
+    write_xz(&mut fixture, &a_xz, &first).await;
+    first[0] ^= 1;
+    write_xz(&mut fixture, &b_xz, &first).await;
+
+    let args = ["-q", a_xz.as_str(), b_xz.as_str()];
+    let out = fixture.run_cargo("xzdiff", &args).await;
+    assert_eq!(out.status.code(), Some(1), "{}", out.stderr);
+    assert!(out.stderr.is_empty(), "{}", out.stderr);
 });

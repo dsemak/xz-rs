@@ -217,10 +217,10 @@ fn signal_aborts_blocked_io() {
 /// Files used to test the helper tools.
 ///
 /// The tools are run with `sh` as diff, cmp or pager, so that the first decompressed file, a
-/// script, is run by `sh` while the temporary files exist. The script creates `marker` once it
-/// runs and then waits until `gate` has been removed, which the tests do only after sending
-/// the signal. Using `sh` avoids executing a script that the test has just written, which may
-/// fail with ETXTBSY.
+/// script, is run by `sh` while the tool waits for it and its temporary files, if any, exist.
+/// The script creates `marker` once it runs and then waits until `gate` has been removed,
+/// which the tests do only after sending the signal. Using `sh` avoids executing a script
+/// that the test has just written, which may fail with ETXTBSY.
 struct HelperFixture {
     _dir: tempfile::TempDir,
     /// Compressed script
@@ -308,10 +308,10 @@ impl HelperFixture {
     }
 }
 
-/// Like the trap in upstream xzdiff, a signal makes xzdiff and xzcmp exit with status 2 after
-/// the child has exited and the temporary files have been removed.
+/// A signal makes xzdiff and xzcmp exit with status 2 once the child has exited, like the
+/// trap that upstream xzdiff sets where it decompresses into temporary files.
 #[test]
-fn signal_removes_temporary_files_of_xzdiff_and_xzcmp() {
+fn signal_makes_xzdiff_and_xzcmp_exit_with_status_2() {
     let fixture = HelperFixture::new();
 
     for (name, program_var) in [("xzdiff", "DIFF"), ("xzcmp", "CMP")] {
@@ -327,39 +327,38 @@ fn signal_removes_temporary_files_of_xzdiff_and_xzcmp() {
                 let what = format!("{name}, signal {sig}, group {group}");
                 assert_eq!(status.code(), Some(2), "{what}: {status:?}: {stderr}");
                 assert_eq!(stderr, "", "{what}");
-                assert_eq!(entry_count(&fixture.tmp), 0, "{what}");
             }
         }
     }
 }
 
-/// A signal while xzdiff and xzcmp decompress makes them exit with status 2 without running
-/// the child, after the temporary files have been removed.
+/// A signal makes xzdiff and xzcmp exit with status 2 also while they decompress standard
+/// input for the child and no data arrives, without waiting for the end of the input.
 #[test]
-fn signal_while_decompressing_removes_temporary_files_of_xzdiff_and_xzcmp() {
+fn signal_while_decompressing_makes_xzdiff_and_xzcmp_exit_with_status_2() {
     let fixture = HelperFixture::new();
 
     for (name, program_var) in [("xzdiff", "DIFF"), ("xzcmp", "CMP")] {
         for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
-            let what = format!("{name}, signal {sig}");
-            // The second file is standard input, which is kept open without data, so that
-            // decompressing it blocks once the temporary files of both have been created.
-            let mut command =
-                fixture.command(name, &[&fixture.script, Path::new("-")], program_var, sig);
-            command.stdin(Stdio::piped());
-            let mut child = ChildGuard::spawn(&mut command);
-            wait_until("the temporary files to be created", || {
-                entry_count(&fixture.tmp) == 2
-            });
-            child.kill(sig, false);
-            drop(child.0.stdin.take());
-            std::fs::remove_file(&fixture.gate).unwrap();
+            for group in [false, true] {
+                let what = format!("{name}, signal {sig}, group {group}");
+                // The second file is standard input, which is kept open without data until
+                // the tool has exited, so that the thread that decompresses it is blocked
+                // reading it when the signal is sent.
+                let mut command =
+                    fixture.command(name, &[&fixture.script, Path::new("-")], program_var, sig);
+                command.stdin(Stdio::piped());
+                let mut child = ChildGuard::spawn(&mut command);
+                let stdin = child.0.stdin.take();
+                wait_until("the script to run", || fixture.marker.exists());
+                child.kill(sig, group);
+                std::fs::remove_file(&fixture.gate).unwrap();
 
-            let (status, stderr) = child.wait();
-            assert_eq!(status.code(), Some(2), "{what}: {status:?}: {stderr}");
-            assert_eq!(stderr, "", "{what}");
-            assert_eq!(entry_count(&fixture.tmp), 0, "{what}");
-            assert!(!fixture.marker.exists(), "{what}: the child was run");
+                let (status, stderr) = child.wait();
+                drop(stdin);
+                assert_eq!(status.code(), Some(2), "{what}: {status:?}: {stderr}");
+                assert_eq!(stderr, "", "{what}");
+            }
         }
     }
 }
@@ -387,6 +386,87 @@ fn signal_removes_temporary_files_of_xzless_and_xzmore() {
                 assert_eq!(entry_count(&fixture.tmp), 0, "{what}");
             }
         }
+    }
+}
+
+/// A signal makes xzdiff and xzcmp exit with status 2 also while an operand is a FIFO
+/// without a writer, whether it is decompressed or read by diff or cmp, and diff or cmp
+/// doesn't keep running. Upstream is terminated by the signal in these cases.
+#[test]
+fn signal_while_opening_fifo_makes_xzdiff_and_xzcmp_exit_with_status_2() {
+    let dir = tempfile::tempdir().unwrap();
+    let plain = dir.path().join("plain");
+    let compressed = dir.path().join("compressed.xz");
+    let fifo = dir.path().join("fifo");
+    let compressed_fifo = dir.path().join("fifo.xz");
+    std::fs::write(&plain, b"plain\n").unwrap();
+    write_xz(&compressed, b"compressed\n");
+    for path in [&fifo, &compressed_fifo] {
+        let c_path = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: `c_path` is a valid NUL-terminated string.
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+    }
+
+    let cases: [&[&Path]; 4] = [
+        &[&compressed_fifo, &plain],
+        &[&compressed, &compressed_fifo],
+        &[&compressed, &fifo],
+        &[&fifo, &compressed],
+    ];
+    for name in ["xzdiff", "xzcmp"] {
+        // Starting a binary for the first time can take long (e.g. while macOS checks it), so
+        // do that before relying on the delay below.
+        let status = Command::new(BinaryType::cargo(name).get_path())
+            .arg("--version")
+            .stdout(Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success(), "{name} --version: {status:?}");
+
+        for args in cases {
+            for sig in [libc::SIGINT, libc::SIGTERM] {
+                let what = format!("{name} {args:?}, signal {sig}");
+                let mut command = ChildGuard::command(name, args, &[], sig, libc::SIG_DFL);
+                command.process_group(0);
+                let mut child = ChildGuard::spawn(&mut command);
+                // Nothing shows when the FIFO is being opened, so give the tool time to get
+                // there; the signal handlers are installed first.
+                std::thread::sleep(Duration::from_millis(500));
+                child.kill(sig, false);
+
+                let (status, stderr) = child.wait();
+                assert_eq!(status.code(), Some(2), "{what}: {status:?}: {stderr}");
+                assert_eq!(stderr, "", "{what}");
+                let pgid = libc::pid_t::try_from(child.0.id()).unwrap();
+                // SAFETY: kill() has no memory safety requirements.
+                let group_exists = unsafe { libc::kill(-pgid, 0) } == 0;
+                assert!(!group_exists, "{what}: a child process is still running");
+            }
+        }
+    }
+}
+
+/// xzdiff and xzcmp report the exit status of diff or cmp also if the parent process has left
+/// `SIGCHLD` ignored, which would make the kernel reap their child processes on its own.
+#[test]
+fn xzdiff_and_xzcmp_with_sigchld_ignored() {
+    let dir = tempfile::tempdir().unwrap();
+    let plain = dir.path().join("plain");
+    let compressed = dir.path().join("compressed.xz");
+    std::fs::write(&plain, b"plain\n").unwrap();
+    write_xz(&compressed, b"compressed\n");
+
+    for name in ["xzdiff", "xzcmp"] {
+        let mut command = ChildGuard::command(
+            name,
+            &[&compressed, &plain],
+            &[],
+            libc::SIGCHLD,
+            libc::SIG_IGN,
+        );
+        let (status, stderr) = ChildGuard::spawn(&mut command).wait();
+        assert_eq!(status.code(), Some(1), "{name}: {status:?}: {stderr}");
+        assert_eq!(stderr, "", "{name}");
     }
 }
 

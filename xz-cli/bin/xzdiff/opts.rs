@@ -2,9 +2,7 @@
 
 use std::env;
 use std::ffi::{OsStr, OsString};
-use std::path::{Path, PathBuf};
-
-use xz_cli::has_compression_extension;
+use std::path::PathBuf;
 
 /// Parsed command-line arguments for `xzdiff`.
 #[derive(Debug, Clone)]
@@ -76,60 +74,6 @@ pub fn parse_args(args: &[OsString]) -> ParsedArgs {
     }
 }
 
-/// Resolve input operands into a `(file1, file2)` pair.
-///
-/// If only a single operand is provided, the second operand is inferred by stripping
-/// a supported compression suffix from `file1` (e.g. `foo.xz -> foo`).
-pub fn resolve_operands(operands: &[PathBuf]) -> Result<(PathBuf, PathBuf), String> {
-    match operands.len() {
-        1 => {
-            let file1 = operands[0].clone();
-            let file2 = infer_second_operand(&file1)?;
-            Ok((file1, file2))
-        }
-        2 => Ok((operands[0].clone(), operands[1].clone())),
-        _ => Err("Invalid number of operands; try 'xzdiff --help' for help".to_string()),
-    }
-}
-
-/// Infer the second operand when only FILE1 was provided.
-///
-/// This follows upstream `xzdiff` behavior:
-/// - `.xz`/`.lzma` suffix is stripped (case-insensitive).
-/// - `.txz`/`.tlz` is mapped to `.tar` (case-insensitive).
-fn infer_second_operand(file1: &Path) -> Result<PathBuf, String> {
-    let display = file1.display().to_string();
-    let file1_text = file1.as_os_str().to_string_lossy();
-
-    if ends_with_ignore_ascii_case(&file1_text, ".txz")
-        || ends_with_ignore_ascii_case(&file1_text, ".tlz")
-    {
-        // Map `.t{x,l}z` -> `.tar` like upstream `xzdiff`.
-        //
-        // Example: `foo.txz` -> `foo.tar`
-        let replaced = file1_text[..file1_text.len().saturating_sub(2)].to_string() + "ar";
-        return Ok(PathBuf::from(replaced));
-    }
-
-    if !has_compression_extension(file1) {
-        return Err(format!("{display}: Unknown compressed file name suffix"));
-    }
-
-    let stem = file1
-        .file_stem()
-        .ok_or_else(|| format!("{display}: Unknown compressed file name suffix"))?;
-    let parent = file1.parent().unwrap_or_else(|| Path::new("."));
-    Ok(parent.join(stem))
-}
-
-/// Returns `true` if `haystack` ends with `needle`, comparing ASCII case-insensitively.
-fn ends_with_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
-    if needle.len() > haystack.len() {
-        return false;
-    }
-    haystack[haystack.len() - needle.len()..].eq_ignore_ascii_case(needle)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -157,25 +101,5 @@ mod tests {
 
         assert!(parsed.diff_args == vec![OsString::from("-u")]);
         assert!(parsed.operands == vec![PathBuf::from("a"), PathBuf::from("b")]);
-    }
-
-    /// `.xz` suffix should be stripped when inferring the second operand.
-    #[test]
-    fn infer_second_operand_strips_xz_extension() {
-        let out = match infer_second_operand(Path::new("foo.txt.xz")) {
-            Ok(v) => v,
-            Err(err) => panic!("infer_second_operand failed: {err}"),
-        };
-        assert_eq!(out, PathBuf::from("foo.txt"));
-    }
-
-    /// `.txz` should map to `.tar` like upstream `xzdiff`.
-    #[test]
-    fn infer_second_operand_maps_txz_to_tar() {
-        let out = match infer_second_operand(Path::new("foo.txz")) {
-            Ok(v) => v,
-            Err(err) => panic!("infer_second_operand failed: {err}"),
-        };
-        assert_eq!(out, PathBuf::from("foo.tar"));
     }
 }
