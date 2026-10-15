@@ -303,6 +303,9 @@ pub struct DecoderSession {
     lzip_decoder_options: Option<DecompressionOptions>,
     bootstrapped: bool,
     finishing: bool,
+    /// The decoder has reached the end of a stream or member, and the input that follows
+    /// hasn't been classified yet.
+    stream_ended: bool,
 }
 
 impl DecoderSession {
@@ -320,6 +323,7 @@ impl DecoderSession {
             lzip_decoder_options: None,
             bootstrapped: false,
             finishing: false,
+            stream_ended: false,
         })
     }
 
@@ -335,12 +339,27 @@ impl DecoderSession {
     /// the second consecutive call without progress. While decoding, that means the decoder
     /// needs more input than is pending, so the pending input is kept and more is appended
     /// to it. Once the input has ended, it is reported as an error.
+    ///
+    /// Reads are also requested before decoding the first bytes while they could still be
+    /// the start of the lzip magic bytes, and after the end of a stream or member while the
+    /// pending input is too short to tell what follows (see [`Self::stream_end_action`]).
     pub fn run(&mut self, options: &DecompressionOptions) -> Result<RunOutcome> {
         if self.finishing {
             return self.finish(options);
         }
 
         loop {
+            if self.stream_ended {
+                match self.stream_end_action(options) {
+                    StreamEndAction::NextMember => self.rebuild_for_next_member(options)?,
+                    StreamEndAction::Stop => return Ok(self.stop(0)),
+                    StreamEndAction::NeedInput => {
+                        self.prepare_append_window();
+                        return Ok(RunOutcome::new(0, RunAction::Read(ReadMode::Append)));
+                    }
+                }
+            }
+
             if self.pending_len == 0 {
                 self.consumed = 0;
                 return Ok(RunOutcome::new(0, RunAction::Read(ReadMode::Replace)));
@@ -350,6 +369,13 @@ impl DecoderSession {
                 self.pending_len = 0;
                 self.consumed = 0;
                 return Ok(RunOutcome::new(0, RunAction::Read(ReadMode::Replace)));
+            }
+
+            // `commit_read` bootstraps as soon as input is pending, unless the pending bytes
+            // are an incomplete lzip magic prefix that more input must complete or rule out.
+            if !self.bootstrapped {
+                self.prepare_append_window();
+                return Ok(RunOutcome::new(0, RunAction::Read(ReadMode::Append)));
             }
 
             let consumed = self.consumed;
@@ -379,21 +405,9 @@ impl DecoderSession {
                 None => unreachable!("decoder session always retains a decoder"),
             };
             if is_finished {
-                let next_bytes = &self.input[self.consumed..self.pending_len];
-                if should_stop_after_stream_end(options, self.detected_lzip_input, next_bytes) {
-                    self.pending_len = 0;
-                    self.consumed = 0;
-                    return Ok(RunOutcome::new(written, RunAction::Finished));
-                }
-
-                self.rebuild_for_next_member(options)?;
-                let action = if self.pending_len == 0 {
-                    RunAction::Read(ReadMode::Replace)
-                } else {
-                    RunAction::Continue
-                };
+                self.stream_ended = true;
                 if written > 0 {
-                    return Ok(RunOutcome::new(written, action));
+                    return Ok(RunOutcome::new(written, RunAction::Continue));
                 }
                 continue;
             }
@@ -432,22 +446,15 @@ impl DecoderSession {
                 return Err(BackendError::DataError.into());
             }
             self.finishing = true;
-            return Ok(());
+            return self.bootstrap_if_needed(options);
         }
 
         match mode {
-            ReadMode::Replace => {
-                self.pending_len = read;
-                self.consumed = 0;
-                self.bootstrap_if_needed(options)?;
-            }
-            ReadMode::Append => {
-                self.pending_len += read;
-                self.consumed = 0;
-            }
+            ReadMode::Replace => self.pending_len = read,
+            ReadMode::Append => self.pending_len += read,
         }
-
-        Ok(())
+        self.consumed = 0;
+        self.bootstrap_if_needed(options)
     }
 
     /// Returns the output bytes produced by the last decoder step.
@@ -472,37 +479,87 @@ impl DecoderSession {
     /// can't reach the end of the stream (truncated or corrupt input) is reported by liblzma
     /// as an error rather than by an endless series of calls without progress.
     ///
-    /// When the decoder reaches the end of a stream while input is still pending, that input
-    /// is handled like in [`Self::run`]: it either ends decoding or is fed to a new decoder
-    /// for the next concatenated stream or member.
+    /// When the decoder reaches the end of a stream, the input that is still pending is
+    /// handled like in [`Self::run`]: it either ends decoding or is fed to a new decoder for
+    /// the next concatenated stream or member.
     fn finish(&mut self, options: &DecompressionOptions) -> Result<RunOutcome> {
-        let Some(decoder) = self.decoder.as_mut() else {
-            unreachable!("decoder session always retains a decoder")
-        };
-        let input = &self.input[self.consumed..self.pending_len];
-        let (used, written) = decoder.process(input, &mut self.output, Action::Finish)?;
-        self.consumed += used;
-        self.total_in += used as u64;
+        let mut written = 0;
+        if !self.stream_ended {
+            let Some(decoder) = self.decoder.as_mut() else {
+                unreachable!("decoder session always retains a decoder")
+            };
+            let input = &self.input[self.consumed..self.pending_len];
+            let (used, step_written) = decoder.process(input, &mut self.output, Action::Finish)?;
+            self.consumed += used;
+            self.total_in += used as u64;
+            written = step_written;
 
-        if !decoder.is_finished() {
-            return Ok(RunOutcome::new(written, RunAction::Continue));
+            if !decoder.is_finished() {
+                return Ok(RunOutcome::new(written, RunAction::Continue));
+            }
+            self.stream_ended = true;
+        }
+
+        match self.stream_end_action(options) {
+            StreamEndAction::NextMember => {
+                self.rebuild_for_next_member(options)?;
+                Ok(RunOutcome::new(written, RunAction::Continue))
+            }
+            // More input is never needed once the input has ended.
+            StreamEndAction::Stop | StreamEndAction::NeedInput => Ok(self.stop(written)),
+        }
+    }
+
+    /// Decides how to go on after the decoder has reached the end of a stream or member.
+    ///
+    /// Without [`Flags::CONCATENATED`], decoding stops and any remaining input is ignored.
+    /// Otherwise, pending input after an lzip member is handled like liblzma's lzip decoder
+    /// does in concatenated mode: another member follows only if the input starts with the
+    /// complete lzip magic bytes, and any other data (including the first 1-3 magic bytes
+    /// at the end of the input) is ignored as trailing data. After any other stream, a new
+    /// decoder is started for whatever input follows. Decoding stops at the end of the input.
+    fn stream_end_action(&self, options: &DecompressionOptions) -> StreamEndAction {
+        if !options.flags().is_concatenated() {
+            return StreamEndAction::Stop;
         }
 
         let next_bytes = &self.input[self.consumed..self.pending_len];
-        if next_bytes.is_empty()
-            || should_stop_after_stream_end(options, self.detected_lzip_input, next_bytes)
-        {
-            self.pending_len = 0;
-            self.consumed = 0;
-            return Ok(RunOutcome::new(written, RunAction::Finished));
+        if self.detected_lzip_input {
+            match LzipMagic::of(next_bytes) {
+                LzipMagic::Present => return StreamEndAction::NextMember,
+                LzipMagic::Absent => return StreamEndAction::Stop,
+                LzipMagic::Incomplete => {}
+            }
+        } else if !next_bytes.is_empty() {
+            return StreamEndAction::NextMember;
         }
 
-        self.rebuild_for_next_member(options)?;
-        Ok(RunOutcome::new(written, RunAction::Continue))
+        if self.finishing {
+            StreamEndAction::Stop
+        } else {
+            StreamEndAction::NeedInput
+        }
     }
 
+    /// Ends decoding, discarding any input that is still pending.
+    fn stop(&mut self, written: usize) -> RunOutcome {
+        self.pending_len = 0;
+        self.consumed = 0;
+        RunOutcome::new(written, RunAction::Finished)
+    }
+
+    /// Creates the decoder for the first stream or member once the pending input shows
+    /// whether it is lzip input.
+    ///
+    /// In [`DecodeMode::Auto`], the only mode that decodes lzip input, this waits until the
+    /// input has ended while the pending input could still be the start of the lzip magic
+    /// bytes, so that detection doesn't depend on how the first reads are split.
     fn bootstrap_if_needed(&mut self, options: &DecompressionOptions) -> Result<()> {
-        if self.bootstrapped {
+        if self.bootstrapped
+            || (!self.finishing
+                && options.mode() == DecodeMode::Auto
+                && LzipMagic::of(&self.input[..self.pending_len]) == LzipMagic::Incomplete)
+        {
             return Ok(());
         }
 
@@ -543,6 +600,7 @@ impl DecoderSession {
             options,
             self.lzip_decoder_options.as_ref(),
         )?);
+        self.stream_ended = false;
         if self.pending_len > self.consumed {
             self.pending_len =
                 shift_unconsumed_to_front(&mut self.input, self.consumed, self.pending_len);
@@ -568,7 +626,8 @@ impl DecoderBootstrap {
         options: &DecompressionOptions,
         first_chunk: &[u8],
     ) -> Result<Self> {
-        let detected_lzip_input = first_chunk.starts_with(&LZIP_HEADER_MAGIC);
+        let detected_lzip_input =
+            options.mode() == DecodeMode::Auto && LzipMagic::of(first_chunk) == LzipMagic::Present;
         if detected_lzip_input && options.flags().is_concatenated() {
             let mut lzip_flags = options.flags();
             lzip_flags.remove(Flags::CONCATENATED);
@@ -608,17 +667,39 @@ fn shift_unconsumed_to_front(input: &mut [u8], consumed: usize, pending_len: usi
     remaining
 }
 
-/// Returns `true` when stream decoding should stop successfully after `StreamEnd`.
-pub fn should_stop_after_stream_end(
-    options: &DecompressionOptions,
-    detected_lzip_input: bool,
-    next_bytes: &[u8],
-) -> bool {
-    if !options.flags().is_concatenated() {
-        return true;
-    }
+/// How decoding goes on after the decoder has reached the end of a stream or member.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum StreamEndAction {
+    /// Decode the pending input with a new decoder.
+    NextMember,
+    /// End decoding successfully, ignoring any remaining input.
+    Stop,
+    /// Read more input before deciding.
+    NeedInput,
+}
 
-    detected_lzip_input && !next_bytes.is_empty() && !next_bytes.starts_with(&LZIP_HEADER_MAGIC)
+/// How the start of some input matches the lzip magic bytes.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum LzipMagic {
+    /// The input starts with the complete magic bytes.
+    Present,
+    /// The input is a proper prefix of the magic bytes, possibly empty.
+    Incomplete,
+    /// The input differs from the magic bytes.
+    Absent,
+}
+
+impl LzipMagic {
+    fn of(input: &[u8]) -> Self {
+        let len = input.len().min(LZIP_HEADER_MAGIC.len());
+        if input[..len] != LZIP_HEADER_MAGIC[..len] {
+            Self::Absent
+        } else if len == LZIP_HEADER_MAGIC.len() {
+            Self::Present
+        } else {
+            Self::Incomplete
+        }
+    }
 }
 
 #[cfg(test)]
@@ -631,13 +712,146 @@ mod tests {
     const TWO_LZIP_MEMBERS: &[u8] =
         include_bytes!("../../../lzma-safe/liblzma-sys/xz/tests/files/good-2-v1-v1.lz");
 
+    /// A version 1 lzip member decompressing to `"Hello\nWorld!\n"`.
+    const LZIP_V1_MEMBER: &[u8] =
+        include_bytes!("../../../lzma-safe/liblzma-sys/xz/tests/files/good-1-v1.lz");
+
+    /// A version 0 lzip member decompressing to `"Hello\nWorld!\n"`.
+    const LZIP_V0_MEMBER: &[u8] =
+        include_bytes!("../../../lzma-safe/liblzma-sys/xz/tests/files/good-1-v0.lz");
+
+    /// An lzip member followed by trailing data that starts with `"LZI"`.
+    const LZIP_TRAILING_PARTIAL_MAGIC: &[u8] =
+        include_bytes!("../../../lzma-safe/liblzma-sys/xz/tests/files/good-1-v1-trailing-2.lz");
+
+    /// An lzip member followed by the complete lzip magic bytes and nothing else.
+    const LZIP_TRAILING_MAGIC: &[u8] =
+        include_bytes!("../../../lzma-safe/liblzma-sys/xz/tests/files/bad-1-v1-trailing-magic.lz");
+
+    /// Output of one [`LZIP_V1_MEMBER`] or of [`TWO_LZIP_MEMBERS`].
+    const HELLO_WORLD: &[u8] = b"Hello\nWorld!\n";
+
+    fn concatenated_options() -> DecompressionOptions {
+        DecompressionOptions::default()
+            .with_mode(DecodeMode::Auto)
+            .with_flags(Flags::CONCATENATED)
+            .with_threads(Threading::Exact(1))
+    }
+
+    /// Drives a session like the pipelines do, reading `input` up to `read_end(position)`
+    /// with each read.
+    fn decode_with_reads(input: &[u8], read_end: impl Fn(usize) -> usize) -> Result<Vec<u8>> {
+        let options = concatenated_options();
+        let mut session = DecoderSession::new(&options)?;
+        let mut position = 0;
+        let mut decompressed = Vec::new();
+
+        loop {
+            let outcome = session.run(&options)?;
+            decompressed.extend_from_slice(session.output_chunk(outcome.written));
+            match outcome.action {
+                RunAction::Continue => {}
+                RunAction::Finished => return Ok(decompressed),
+                RunAction::Read(mode) => {
+                    let buffer = session.read_buffer_mut(&options, mode)?;
+                    let end = read_end(position).min(input.len());
+                    let read = (end - position).min(buffer.len());
+                    buffer[..read].copy_from_slice(&input[position..position + read]);
+                    position += read;
+                    session.commit_read(&options, mode, read)?;
+                }
+            }
+        }
+    }
+
+    /// Decodes `input` with reads that end at `split` and at the end of the input.
+    fn decode_split_at(input: &[u8], split: usize) -> Result<Vec<u8>> {
+        let read_end = |position| if position < split { split } else { input.len() };
+        decode_with_reads(input, read_end)
+    }
+
+    /// Asserts that `input` decodes to `expected` however its reads are split.
+    fn assert_decodes_with_any_reads(input: &[u8], expected: &[u8]) {
+        for split in 1..=input.len() {
+            let decompressed = decode_split_at(input, split);
+            assert_eq!(
+                decompressed.as_deref().ok(),
+                Some(expected),
+                "split at {split}: {decompressed:?}"
+            );
+        }
+
+        let decompressed = decode_with_reads(input, |position| position + 1);
+        assert_eq!(
+            decompressed.as_deref().ok(),
+            Some(expected),
+            "one-byte reads: {decompressed:?}"
+        );
+    }
+
+    /// Test that every concatenated lzip member is decoded wherever the reads end.
+    #[test]
+    fn lzip_members_are_decoded_across_read_boundaries() {
+        assert_decodes_with_any_reads(TWO_LZIP_MEMBERS, HELLO_WORLD);
+
+        let three_members = [LZIP_V1_MEMBER, LZIP_V0_MEMBER, TWO_LZIP_MEMBERS].concat();
+        assert_decodes_with_any_reads(&three_members, &HELLO_WORLD.repeat(3));
+    }
+
+    /// Test that data after the last lzip member is ignored wherever the reads end.
+    #[test]
+    fn lzip_trailing_data_is_ignored_across_read_boundaries() {
+        let garbage = [TWO_LZIP_MEMBERS, b"Trailing garbage\n"].concat();
+        assert_decodes_with_any_reads(&garbage, HELLO_WORLD);
+
+        assert_decodes_with_any_reads(LZIP_TRAILING_PARTIAL_MAGIC, HELLO_WORLD);
+
+        for partial_magic in [&b"L"[..], b"LZ", b"LZI"] {
+            let input = [TWO_LZIP_MEMBERS, partial_magic].concat();
+            assert_decodes_with_any_reads(&input, HELLO_WORLD);
+        }
+    }
+
+    /// Test that complete lzip magic bytes after a member start a member that must be valid,
+    /// wherever the reads end.
+    #[test]
+    fn lzip_trailing_magic_is_rejected_across_read_boundaries() {
+        for split in 1..=LZIP_TRAILING_MAGIC.len() {
+            let result = decode_split_at(LZIP_TRAILING_MAGIC, split);
+            assert!(
+                matches!(result, Err(Error::Backend(BackendError::BufError))),
+                "split at {split}: {result:?}"
+            );
+        }
+    }
+
+    /// Test that only automatic format detection waits for input that could still be the
+    /// lzip magic bytes before creating the first decoder.
+    #[test]
+    fn only_auto_mode_waits_for_incomplete_lzip_magic() {
+        for (mode, waits) in [
+            (DecodeMode::Auto, true),
+            (DecodeMode::Xz, false),
+            (DecodeMode::Lzma, false),
+        ] {
+            let options = concatenated_options().with_mode(mode);
+            let mut session = DecoderSession::new(&options).unwrap();
+
+            let buffer = session
+                .read_buffer_mut(&options, ReadMode::Replace)
+                .unwrap();
+            buffer[0] = LZIP_HEADER_MAGIC[0];
+            session.commit_read(&options, ReadMode::Replace, 1).unwrap();
+
+            assert_eq!(session.bootstrapped, !waits, "{mode:?}");
+            assert!(!session.detected_lzip_input, "{mode:?}");
+        }
+    }
+
     /// Test that finishing decodes every member still pending when the input ends.
     #[test]
     fn finish_decodes_members_pending_at_end_of_input() {
-        let options = DecompressionOptions::default()
-            .with_mode(DecodeMode::Auto)
-            .with_flags(Flags::CONCATENATED)
-            .with_threads(Threading::Exact(1));
+        let options = concatenated_options();
         let mut session = DecoderSession::new(&options).unwrap();
 
         let buffer = session

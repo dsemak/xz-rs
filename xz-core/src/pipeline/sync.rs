@@ -868,4 +868,26 @@ mod tests {
         expected.extend_from_slice(LARGE_SAMPLE);
         assert_eq!(decompressed_all, expected);
     }
+
+    /// Test that concatenated lzip members followed by trailing data decode the same
+    /// whatever the size of the reads.
+    #[test]
+    fn sync_concatenated_lzip_members_decode_with_any_read_size() {
+        let two_members: &[u8] =
+            include_bytes!("../../../lzma-safe/liblzma-sys/xz/tests/files/good-2-v1-v1.lz");
+        let input = [two_members, two_members, b"Trailing garbage\n"].concat();
+        let expected = b"Hello\nWorld!\nHello\nWorld!\n";
+        let options = DecompressionOptions::default().with_flags(Flags::CONCATENATED);
+
+        for chunk_size in 1..=input.len() {
+            let mut decompressed = Vec::new();
+            let result = decompress(
+                SlowReader::new(&input, chunk_size),
+                &mut decompressed,
+                &options,
+            );
+            assert!(result.is_ok(), "chunk size {chunk_size}: {result:?}");
+            assert_eq!(decompressed, expected, "chunk size {chunk_size}");
+        }
+    }
 }
