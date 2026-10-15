@@ -249,6 +249,22 @@ pub fn shell_exit_status(status: std::process::ExitStatus) -> Option<i32> {
     status.code()
 }
 
+/// Returns the exit status that a shell reports for a command of a script that wrote to a
+/// closed pipe: 128 plus `SIGPIPE`, since the command is terminated by it.
+///
+/// The wrappers use this when they write to standard output themselves, where the upstream
+/// scripts run `printf`, because the Rust runtime ignores `SIGPIPE`. Returns `None` if the
+/// parent process has left `SIGPIPE` ignored, in which case writing just fails, and on
+/// non-Unix platforms.
+pub fn sigpipe_exit_status() -> Option<i32> {
+    #[cfg(unix)]
+    {
+        (!is_ignored(libc::SIGPIPE)).then_some(128 + libc::SIGPIPE)
+    }
+    #[cfg(not(unix))]
+    None
+}
+
 /// Returns the signal that has been caught by a handler of [`install_signal_handlers`], if
 /// any.
 pub fn caught_signal() -> Option<i32> {

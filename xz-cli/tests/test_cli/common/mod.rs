@@ -588,13 +588,31 @@ impl Fixture {
         args: &[&str],
         stdin: &[u8],
     ) -> Output {
+        self.run_cargo_like_upstream_with_env(name, args, stdin, &[])
+            .await
+    }
+
+    /// Like [`Fixture::run_cargo_like_upstream`], but runs both binaries with the
+    /// environment variables `env_vars` added.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a binary cannot be run, or if the exit status, standard output or
+    /// diagnostics of our binary differ from upstream.
+    pub async fn run_cargo_like_upstream_with_env(
+        &mut self,
+        name: &str,
+        args: &[&str],
+        stdin: &[u8],
+        env_vars: &[(&str, &str)],
+    ) -> Output {
         let ours = self
-            .run_with_stdin_raw(BinaryType::cargo(name), args, stdin)
+            .run_with_stdin_raw_env(BinaryType::cargo(name), args, stdin, env_vars)
             .await;
 
         if let Some(upstream_path) = find_upstream_binary(name).await {
             let upstream = self
-                .run_with_stdin_raw(BinaryType::system(name), args, stdin)
+                .run_with_stdin_raw_env(BinaryType::system(name), args, stdin, env_vars)
                 .await;
             let programs = [name, upstream_path.as_str()];
             assert_eq!(

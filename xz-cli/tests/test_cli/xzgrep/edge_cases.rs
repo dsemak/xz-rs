@@ -1,14 +1,15 @@
 use crate::add_test;
 use crate::common::Fixture;
 
+use super::sample_fixture;
+
 // Missing pattern should yield exit code 2.
 add_test!(missing_pattern_yields_exit_2, async {
     let mut fixture = Fixture::with_file("file.txt", b"hello\n");
 
-    let out = fixture
-        .run_cargo("xzgrep", &[&fixture.path("file.txt")])
-        .await;
+    let out = fixture.run_cargo("xzgrep", &["-n"]).await;
     assert!(out.status.code() == Some(2));
+    assert!(out.stderr.contains("Missing pattern"));
 });
 
 // Missing compressed file should yield exit code 2.
@@ -35,4 +36,123 @@ add_test!(dash_with_other_files_is_error, async {
     let a_xz = fixture.compressed_path("a.txt");
     let out = fixture.run_cargo("xzgrep", &["foo", "-", &a_xz]).await;
     assert!(out.status.code() == Some(2));
+});
+
+// An error with one file is reported with the file name, and the remaining files are still
+// searched.
+add_test!(decompression_errors_are_reported_per_file, async {
+    let (mut fixture, _, xz) = sample_fixture().await;
+    let missing = fixture.path("missing.xz");
+    let truncated = fixture.path("truncated.xz");
+    let compressed = std::fs::read(&xz).unwrap();
+    // The Stream Header and a part of the Block Header but no compressed data.
+    std::fs::write(&truncated, &compressed[..16]).unwrap();
+
+    let out = fixture
+        .run_cargo_like_upstream("xzgrep", &["two", &missing, &truncated, &xz], b"")
+        .await;
+    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(out.stdout, format!("{xz}:two\n"));
+    assert_eq!(
+        out.stderr,
+        format!(
+            "xz: {missing}: No such file or directory\n\
+             xz: {truncated}: Unexpected end of input\n"
+        )
+    );
+
+    let out = fixture
+        .run_cargo_like_upstream("xzgrep", &["-q", "two", &missing, &xz], b"")
+        .await;
+    assert_eq!(out.status.code(), Some(2));
+});
+
+// Like `xz -cdf`, uncompressed files are searched as they are and directories are skipped
+// silently.
+add_test!(uncompressed_files_and_directories_match_upstream, async {
+    let (mut fixture, plain, _) = sample_fixture().await;
+    let dir = fixture.path("dir");
+    std::fs::create_dir(&dir).unwrap();
+    let plain_xz = fixture.path("plain.xz");
+    std::fs::write(&plain_xz, b"two\n").unwrap();
+
+    let out = fixture
+        .run_cargo_like_upstream("xzgrep", &["two", &plain], b"")
+        .await;
+    assert_eq!(out.status.code(), Some(0), "{}", out.stderr);
+    assert_eq!(out.stdout, "two\n");
+
+    let out = fixture
+        .run_cargo_like_upstream("xzgrep", &["two", &plain_xz], b"")
+        .await;
+    assert_eq!(out.status.code(), Some(0), "{}", out.stderr);
+    assert_eq!(out.stdout, "two\n");
+
+    let out = fixture
+        .run_cargo_like_upstream("xzgrep", &["two", &dir], b"")
+        .await;
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    assert!(out.stderr.is_empty(), "{}", out.stderr);
+});
+
+// Files in formats that xz doesn't support are decompressed with their own tools.
+add_test!(gzip_files_use_gzip_like_upstream, async {
+    let (mut fixture, plain, xz) = sample_fixture().await;
+    let Some(out) = fixture.run_system("gzip", &["-k", &plain]).await else {
+        return;
+    };
+    assert!(out.status.success(), "{}", out.stderr);
+    let gz = format!("{plain}.gz");
+
+    let out = fixture
+        .run_cargo_like_upstream("xzgrep", &["-n", "two", &gz, &xz], b"")
+        .await;
+    assert_eq!(out.status.code(), Some(0), "{}", out.stderr);
+    assert_eq!(out.stdout, format!("{gz}:2:two\n{xz}:2:two\n"));
+});
+
+// When grep is terminated by a signal, xzgrep exits with 128 plus the signal number like a
+// shell does and doesn't search the remaining files.
+#[cfg(unix)]
+add_test!(grep_killed_by_signal_stops_processing, async {
+    let (mut fixture, plain, xz) = sample_fixture().await;
+    // Run by `sh`, so that the script doesn't need to be executable.
+    let script = fixture.path("killed-grep");
+    std::fs::write(&script, "echo started >&2\nkill -TERM $$\n").unwrap();
+    let grep = format!("sh {script}");
+
+    let out = fixture
+        .run_cargo_with_env("xzgrep", &["two", &xz, &plain], &[("GREP", &grep)])
+        .await;
+    assert_eq!(out.status.code(), Some(128 + libc::SIGTERM));
+    assert_eq!(out.stderr, "started\n");
+});
+
+// When an external decompressor is terminated by a signal other than `SIGPIPE`, xzgrep
+// exits with 128 plus the signal number like upstream and doesn't search the remaining
+// files.
+#[cfg(unix)]
+add_test!(decompressor_killed_by_signal_stops_processing, async {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (mut fixture, _, xz) = sample_fixture().await;
+    let bin = fixture.path("bin");
+    std::fs::create_dir(&bin).unwrap();
+    let gzip = format!("{bin}/gzip");
+    std::fs::write(&gzip, "#!/bin/sh\nkill -TERM $$\n").unwrap();
+    std::fs::set_permissions(&gzip, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = match std::env::var("PATH") {
+        Ok(path) => format!("{bin}:{path}"),
+        Err(_) => bin,
+    };
+    let gz = fixture.path("sample.gz");
+    std::fs::write(&gz, b"").unwrap();
+
+    // Not compared with upstream, whose shell reports the terminated decompressor on stderr.
+    let out = fixture
+        .run_cargo_with_env("xzgrep", &["two", &gz, &xz], &[("PATH", &path)])
+        .await;
+    assert_eq!(out.status.code(), Some(128 + libc::SIGTERM));
+    assert!(out.stdout.is_empty(), "{}", out.stdout);
 });

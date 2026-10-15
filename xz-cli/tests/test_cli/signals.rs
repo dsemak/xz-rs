@@ -555,6 +555,35 @@ fn closed_stdout_of_wrapper_children() {
     }
 }
 
+/// Like upstream, whose `printf` is terminated by `SIGPIPE`, `xzgrep -l` and `-L` exit with
+/// 128 plus `SIGPIPE` when writing a file name to a closed pipe, without searching the
+/// further files, and `--help` and `--version` are terminated by `SIGPIPE` like the shell
+/// running the upstream script.
+#[test]
+fn closed_stdout_of_xzgrep_file_names() {
+    let fixture = BrokenPipeFixture::new();
+
+    for args in [
+        &["-l", "a", "a.xz", "missing", "b.xz"][..],
+        &["-L", "b", "a.xz", "missing", "b.xz"],
+    ] {
+        let (status, stderr) = fixture.run("xzgrep", args, libc::SIG_DFL);
+        let what = format!("{args:?}");
+        assert_eq!(
+            status.code(),
+            Some(128 + libc::SIGPIPE),
+            "{what}: {status:?}: {stderr}"
+        );
+        assert_eq!(stderr, "", "{what}");
+    }
+
+    for option in ["--help", "--version"] {
+        let (status, stderr) = fixture.run("xzgrep", &[option], libc::SIG_DFL);
+        assert_eq!(status.signal(), Some(libc::SIGPIPE), "{option}: {status:?}");
+        assert_eq!(stderr, "", "{option}");
+    }
+}
+
 /// Like the upstream scripts, the programs that xzgrep, xzdiff, xzcmp, xzless and xzmore run
 /// keep `SIGPIPE` ignored if the parent has left it ignored, and otherwise get its default
 /// action. Like upstream, which executes the pager in its place, xzless and xzmore are
