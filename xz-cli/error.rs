@@ -206,6 +206,30 @@ pub enum Warning {
         suffix: String,
     },
 
+    /// Input is a symbolic link and neither `--stdout`, `--force` nor `--keep` was given
+    #[error("Is a symbolic link, skipping")]
+    SymbolicLink,
+
+    /// Input is a directory
+    #[error("Is a directory, skipping")]
+    Directory,
+
+    /// Input is not a regular file and the output is written to a file
+    #[error("Not a regular file, skipping")]
+    NotRegularFile,
+
+    /// Input has the setuid or setgid bit set
+    #[error("File has setuid or setgid bit set, skipping")]
+    SetuidOrSetgid,
+
+    /// Input has the sticky bit set
+    #[error("File has sticky bit set, skipping")]
+    StickyBit,
+
+    /// Input has more than one hard link
+    #[error("Input file has more than one hard link, skipping")]
+    MultipleHardLinks,
+
     /// The input uses an integrity check type that isn't supported by the linked liblzma.
     #[error("Unsupported type of integrity check (Check ID {check_id})")]
     UnsupportedCheck {

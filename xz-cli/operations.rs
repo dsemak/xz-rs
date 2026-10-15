@@ -1,6 +1,5 @@
 //! Compression and decompression operations for XZ CLI.
 
-use std::fs::File;
 use std::io;
 use std::path::Path;
 
@@ -671,11 +670,7 @@ pub fn list_file_with_context(
         return Err(DiagnosticCause::from(Error::ListModeStdinUnsupported));
     }
 
-    let mut file = File::open(input_path).map_err(|source| {
-        DiagnosticCause::from(Error::OpenInput {
-            source: IoErrorNoCode::new(source),
-        })
-    })?;
+    let mut file = crate::io::open_input_file(input_path, config)?;
 
     // Extract file info
     let memlimit = config.memory_limit.and_then(std::num::NonZeroU64::new);

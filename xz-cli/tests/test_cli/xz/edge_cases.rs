@@ -427,3 +427,167 @@ add_test!(force_with_destination_hard_linked_to_input, async {
     assert!(output.status.success(), "xz -d failed: {}", output.stderr);
     fixture.assert_files(&["b"], &[data]);
 });
+
+/// Creates a FIFO at `path` with the system `mkfifo` utility.
+#[cfg(unix)]
+fn mkfifo(path: &str) {
+    let status = std::process::Command::new("mkfifo")
+        .arg(path)
+        .status()
+        .unwrap();
+    assert!(status.success(), "mkfifo failed");
+}
+
+// Test that a symlinked input is skipped unless --keep/--force/--stdout is given.
+#[cfg(unix)]
+add_test!(input_symlink_is_skipped, async {
+    let data = SAMPLE_TEXT.as_bytes();
+    let mut fixture = Fixture::with_file("target", data);
+    std::os::unix::fs::symlink(fixture.path("target"), fixture.path("link")).unwrap();
+
+    let output = fixture.run_cargo("xz", &[&fixture.path("link")]).await;
+    assert_eq!(output.status.code(), Some(2));
+    assert!(
+        output.stderr.contains("Is a symbolic link, skipping"),
+        "unexpected stderr: {}",
+        output.stderr
+    );
+    assert!(std::fs::symlink_metadata(fixture.path("link"))
+        .unwrap()
+        .file_type()
+        .is_symlink());
+    assert!(!fixture.file_exists("link.xz"));
+
+    let output = fixture
+        .run_cargo("xz", &["-k", &fixture.path("link")])
+        .await;
+    assert!(output.status.success(), "xz -k failed: {}", output.stderr);
+    assert!(fixture.file_exists("link.xz"));
+    fixture.assert_files(&["target"], &[data]);
+});
+
+// Test that an input with more than one hard link is skipped unless --keep/--force is given.
+add_test!(input_with_hard_links_is_skipped, async {
+    let data = SAMPLE_TEXT.as_bytes();
+    let mut fixture = Fixture::with_file("linked", data);
+    std::fs::hard_link(fixture.path("linked"), fixture.path("other")).unwrap();
+
+    let output = fixture.run_cargo("xz", &[&fixture.path("linked")]).await;
+    assert_eq!(output.status.code(), Some(2));
+    assert!(
+        output
+            .stderr
+            .contains("Input file has more than one hard link, skipping"),
+        "unexpected stderr: {}",
+        output.stderr
+    );
+    assert!(!fixture.file_exists("linked.xz"));
+    fixture.assert_files(&["linked", "other"], &[data, data]);
+
+    let output = fixture
+        .run_cargo("xz", &["-f", &fixture.path("linked")])
+        .await;
+    assert!(output.status.success(), "xz -f failed: {}", output.stderr);
+    assert!(fixture.file_exists("linked.xz"));
+    fixture.assert_files(&["other"], &[data]);
+});
+
+// Test that a directory is skipped without creating an output file.
+add_test!(input_directory_is_skipped, async {
+    let mut fixture = Fixture::with_file("placeholder", b"");
+    std::fs::create_dir(fixture.path("dir")).unwrap();
+
+    for args in [&["-f"][..], &["-c"][..]] {
+        let mut args = args.to_vec();
+        let dir = fixture.path("dir");
+        args.push(&dir);
+        let output = fixture.run_cargo("xz", &args).await;
+        assert_eq!(output.status.code(), Some(2), "xz {args:?}");
+        assert!(
+            output.stderr.contains("Is a directory, skipping"),
+            "unexpected stderr: {}",
+            output.stderr
+        );
+        assert!(output.stdout_raw.is_empty());
+    }
+    assert!(!fixture.file_exists("dir.xz"));
+});
+
+// Test that a setuid input is skipped unless --keep/--force is given.
+#[cfg(unix)]
+add_test!(input_setuid_is_skipped, async {
+    use std::os::unix::fs::PermissionsExt;
+
+    let data = SAMPLE_TEXT.as_bytes();
+    let mut fixture = Fixture::with_file("setuid", data);
+    std::fs::set_permissions(
+        fixture.path("setuid"),
+        std::fs::Permissions::from_mode(0o4644),
+    )
+    .unwrap();
+
+    let output = fixture.run_cargo("xz", &[&fixture.path("setuid")]).await;
+    assert_eq!(output.status.code(), Some(2));
+    assert!(
+        output
+            .stderr
+            .contains("File has setuid or setgid bit set, skipping"),
+        "unexpected stderr: {}",
+        output.stderr
+    );
+    assert!(!fixture.file_exists("setuid.xz"));
+
+    let output = fixture
+        .run_cargo("xz", &["-k", &fixture.path("setuid")])
+        .await;
+    assert!(output.status.success(), "xz -k failed: {}", output.stderr);
+    assert!(fixture.file_exists("setuid.xz"));
+});
+
+// Test that a FIFO is skipped without blocking when the output goes to a file or --list.
+#[cfg(unix)]
+add_test!(input_fifo_is_skipped_without_blocking, async {
+    let mut fixture = Fixture::with_file("placeholder", b"");
+    let fifo = fixture.path("fifo");
+    mkfifo(&fifo);
+
+    for args in [&[][..], &["-l"][..]] {
+        let mut args = args.to_vec();
+        args.push(&fifo);
+        let output = fixture.run_cargo("xz", &args).await;
+        assert_eq!(output.status.code(), Some(2), "xz {args:?}");
+        assert!(
+            output.stderr.contains("Not a regular file, skipping"),
+            "unexpected stderr: {}",
+            output.stderr
+        );
+    }
+    assert!(!fixture.file_exists("fifo.xz"));
+});
+
+// Test that a FIFO is read to the end with --stdout, waiting for a slow writer.
+#[cfg(unix)]
+add_test!(stdout_reads_fifo_from_slow_writer, async {
+    let data = generate_random_data(256 * 1024);
+    let mut fixture = Fixture::with_file("placeholder", b"");
+    let fifo = fixture.path("fifo");
+    mkfifo(&fifo);
+
+    let writer = {
+        let fifo = fifo.clone();
+        let data = data.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            std::fs::write(fifo, data).unwrap();
+        })
+    };
+
+    let output = fixture.run_cargo("xz", &["-c", &fifo]).await;
+    writer.join().unwrap();
+    assert!(output.status.success(), "xz -c failed: {}", output.stderr);
+
+    let mut decoded = Vec::new();
+    let mut reader = Cursor::new(output.stdout_raw);
+    decompress(&mut reader, &mut decoded, &DecompressionOptions::default()).unwrap();
+    assert!(decoded == data);
+});

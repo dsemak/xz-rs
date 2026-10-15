@@ -3,11 +3,12 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
-use crate::config::{CliConfig, OperationMode};
+use crate::config::{CliConfig, OperationMode, DEFAULT_BUFFER_SIZE};
 use crate::error::{DiagnosticCause, Error, ExitStatus, IoErrorNoCode, Report, Result};
 use crate::format::list::{print_list_totals, ListOutputContext, ListSummary};
 use crate::io::{
-    generate_output_filename, open_input, open_output, open_output_file, SparseFileWriter,
+    generate_output_filename, open_input, open_input_file, open_output, open_output_file,
+    SparseFileWriter,
 };
 use crate::operations::{compress_file, decompress_file, list_file, list_file_with_context};
 
@@ -109,14 +110,14 @@ pub fn process_file(input_path: &Path, config: &CliConfig) -> Result<()> {
         }));
     }
 
-    // Use empty PathBuf for stdin, otherwise use the provided path
-    let input_path_buf = if is_stdin {
-        PathBuf::new()
+    let input: Box<dyn io::Read> = if is_stdin {
+        open_input(input_path)?
     } else {
-        input_path.to_path_buf()
+        Box::new(io::BufReader::with_capacity(
+            DEFAULT_BUFFER_SIZE,
+            open_input_file(input_path, config)?,
+        ))
     };
-
-    let input = open_input(input_path)?;
 
     // Determine output path
     let output_path = if is_stdin
@@ -133,7 +134,7 @@ pub fn process_file(input_path: &Path, config: &CliConfig) -> Result<()> {
             _ => crate::config::XZ_EXTENSION,
         };
         Some(generate_output_filename(
-            &input_path_buf,
+            input_path,
             config.mode,
             config.suffix.as_deref(),
             default_extension,

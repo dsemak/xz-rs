@@ -218,6 +218,137 @@ pub fn open_input(path: &Path) -> Result<Box<dyn io::Read>> {
     )))
 }
 
+/// Opens a named input file, rejecting inputs that upstream xz skips.
+///
+/// Mirrors `io_open_src_real()` from upstream xz:
+///
+/// - Symlinks are followed only when writing to stdout or with `--force`/`--keep`.
+/// - Directories are always skipped.
+/// - When the output goes to a file (not stdout, `--test` or `cat`) and in `--list` mode, only
+///   regular files are accepted. Without `--force`/`--keep` files with the setuid, setgid or
+///   sticky bit or more than one hard link are skipped as well.
+/// - `--list` behaves as if `--force` was given.
+///
+/// The file is first opened non-blocking so that a FIFO without a writer is rejected instead of
+/// blocking forever, and the checks use the metadata of the opened file to avoid races. A
+/// special file that is accepted (e.g. a FIFO with `--stdout`) is then reopened blocking, so
+/// that reading waits for a writer like upstream does instead of seeing an immediate EOF.
+///
+/// # Errors
+///
+/// Returns a [`Warning`] for skipped inputs and an error if the file cannot be opened.
+pub fn open_input_file(path: &Path, config: &CliConfig) -> Result<File> {
+    // Upstream treats --test as writing to stdout. --list never does, but behaves as if
+    // --force was given.
+    let list = config.mode == OperationMode::List;
+    let to_stdout =
+        !list && (config.stdout || matches!(config.mode, OperationMode::Test | OperationMode::Cat));
+    let force = list || config.force;
+    let follow_symlinks = to_stdout || force || config.keep;
+    let regular_files_only = !to_stdout;
+
+    let file = open_input_nofollow(path, follow_symlinks, true)?;
+    let metadata = file.metadata().map_err(|source| {
+        DiagnosticCause::from(Error::OpenInput {
+            source: IoErrorNoCode::new(source),
+        })
+    })?;
+
+    if metadata.is_dir() {
+        return Err(DiagnosticCause::from(Warning::Directory));
+    }
+    if regular_files_only && !metadata.is_file() {
+        return Err(DiagnosticCause::from(Warning::NotRegularFile));
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+
+        if regular_files_only && !force && !config.keep {
+            let mode = metadata.mode();
+            if mode & u32::from(libc::S_ISUID | libc::S_ISGID) != 0 {
+                return Err(DiagnosticCause::from(Warning::SetuidOrSetgid));
+            }
+            if mode & u32::from(libc::S_ISVTX) != 0 {
+                return Err(DiagnosticCause::from(Warning::StickyBit));
+            }
+            if metadata.nlink() > 1 {
+                return Err(DiagnosticCause::from(Warning::MultipleHardLinks));
+            }
+        }
+
+        if !metadata.is_file() {
+            let reopened = open_input_nofollow(path, follow_symlinks, false)?;
+            let same_file = reopened
+                .metadata()
+                .is_ok_and(|m| m.dev() == metadata.dev() && m.ino() == metadata.ino());
+            if !same_file {
+                return Err(DiagnosticCause::from(Error::OpenInput {
+                    source: IoErrorNoCode::new(io::Error::other(
+                        "File was replaced while it was being opened",
+                    )),
+                }));
+            }
+            return Ok(reopened);
+        }
+    }
+
+    Ok(file)
+}
+
+/// Opens `path` for reading, refusing to follow a final symlink unless `follow_symlinks` is set.
+#[cfg(unix)]
+fn open_input_nofollow(path: &Path, follow_symlinks: bool, nonblocking: bool) -> Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let mut flags = libc::O_NOCTTY;
+    if nonblocking {
+        flags |= libc::O_NONBLOCK;
+    }
+    if !follow_symlinks {
+        flags |= libc::O_NOFOLLOW;
+    }
+
+    match OpenOptions::new().read(true).custom_flags(flags).open(path) {
+        Ok(file) => Ok(file),
+        Err(source) => {
+            // O_NOFOLLOW reports a symlink as ELOOP (EMLINK on FreeBSD/DragonFly), but the same
+            // errno may also come from a loop in the directory part, so confirm it with lstat().
+            let nofollow_errno = if cfg!(any(target_os = "freebsd", target_os = "dragonfly")) {
+                libc::EMLINK
+            } else {
+                libc::ELOOP
+            };
+            let is_symlink = !follow_symlinks
+                && source.raw_os_error() == Some(nofollow_errno)
+                && std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink());
+            if is_symlink {
+                Err(DiagnosticCause::from(Warning::SymbolicLink))
+            } else {
+                Err(DiagnosticCause::from(Error::OpenInput {
+                    source: IoErrorNoCode::new(source),
+                }))
+            }
+        }
+    }
+}
+
+/// Opens `path` for reading, refusing to follow a final symlink unless `follow_symlinks` is set.
+#[cfg(not(unix))]
+fn open_input_nofollow(path: &Path, follow_symlinks: bool, _nonblocking: bool) -> Result<File> {
+    if !follow_symlinks && std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
+    {
+        return Err(DiagnosticCause::from(Warning::SymbolicLink));
+    }
+
+    File::open(path).map_err(|source| {
+        DiagnosticCause::from(Error::OpenInput {
+            source: IoErrorNoCode::new(source),
+        })
+    })
+}
+
 /// Opens an output writer for the given path or stdout.
 ///
 /// # Parameters
