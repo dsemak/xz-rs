@@ -100,19 +100,19 @@ where
     let probe = probe_async(&mut reader, options).await?;
     if probe.is_passthrough() {
         let summary = passthrough_async(probe.prefix(), &mut reader, &mut writer).await?;
-        return Ok(probe.build_outcome(summary));
+        return Ok(probe.build_outcome(summary, Vec::new()));
     }
 
-    let session = DecoderSession::new(options)?;
+    let mut session = DecoderSession::new(options)?;
     probe.check_format()?;
 
     let mut reader = PrefixedAsyncReader::new(probe.prefix().to_vec(), reader);
-    let summary = decompress_stream_async(session, &mut reader, &mut writer, options).await?;
-    Ok(probe.build_outcome(summary))
+    let summary = decompress_stream_async(&mut session, &mut reader, &mut writer, options).await?;
+    Ok(probe.build_outcome(summary, session.into_unsupported_check_ids()))
 }
 
 async fn decompress_stream_async<R, W>(
-    mut session: DecoderSession,
+    session: &mut DecoderSession,
     mut reader: R,
     mut writer: W,
     options: &DecompressionOptions,
@@ -158,8 +158,8 @@ mod tests {
         Compression, CompressionOptions, DecompressionOptions, Flags, IntegrityCheck,
     };
     use crate::pipeline::tests::{
-        pseudo_random_text, FailingReader, SlowReader, EMPTY_SAMPLE, LARGE_SAMPLE, SAMPLE,
-        TIMEOUT_BLOCK_SIZE, TIMEOUT_SAMPLE_SIZE,
+        pseudo_random_text, FailingReader, SlowReader, CRC32_CHECK_XZ, EMPTY_SAMPLE, HELLO_WORLD,
+        LARGE_SAMPLE, SAMPLE, TIMEOUT_BLOCK_SIZE, TIMEOUT_SAMPLE_SIZE, UNSUPPORTED_CHECK_XZ,
     };
     use crate::threading::Threading;
 
@@ -796,7 +796,7 @@ mod tests {
         assert_eq!(outcome.status, DecompressionStatus::Passthrough);
         assert_eq!(outcome.bytes_read, input.len() as u64);
         assert_eq!(outcome.bytes_written, input.len() as u64);
-        assert_eq!(outcome.unsupported_check_id, None);
+        assert!(outcome.unsupported_check_ids.is_empty());
         assert_eq!(output, input);
     });
 
@@ -1078,6 +1078,37 @@ mod tests {
             .await;
             assert!(result.is_ok(), "chunk size {chunk_size}: {result:?}");
             assert_eq!(decompressed, expected, "chunk size {chunk_size}");
+        }
+    });
+
+    // Test that the unsupported integrity check of every concatenated Stream is reported
+    // with `Flags::UNSUPPORTED_CHECK` and doesn't stop decoding, whatever the size of the
+    // reads.
+    async_test!(reports_unsupported_check_of_every_stream, {
+        let input = [UNSUPPORTED_CHECK_XZ, CRC32_CHECK_XZ, UNSUPPORTED_CHECK_XZ].concat();
+        let options = DecompressionOptions::default()
+            .with_flags(Flags::CONCATENATED | Flags::UNSUPPORTED_CHECK);
+
+        for chunk_size in [1, 7, input.len()] {
+            let mut decompressed = Vec::new();
+            let outcome = decompress_async(
+                SlowReader::new(&input, chunk_size),
+                &mut decompressed,
+                &options,
+            )
+            .await
+            .unwrap();
+
+            assert_eq!(
+                outcome.unsupported_check_ids,
+                [2, 2],
+                "chunk size {chunk_size}"
+            );
+            assert_eq!(
+                decompressed,
+                HELLO_WORLD.repeat(3),
+                "chunk size {chunk_size}"
+            );
         }
     });
 }

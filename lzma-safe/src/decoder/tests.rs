@@ -604,3 +604,195 @@ fn raw_decoder_enforces_memlimit() {
         RawDecoder::new_lzma1(required, Flags::empty(), lzma1, Stream::default()).unwrap();
     assert_eq!(decoder.memlimit(), required);
 }
+
+/// `.xz` file of the upstream test suite whose Check ID 0x02 isn't supported by liblzma.
+const UNSUPPORTED_CHECK_XZ: &[u8] =
+    include_bytes!("../../liblzma-sys/xz/tests/files/unsupported-check.xz");
+/// Uncompressed contents of [`UNSUPPORTED_CHECK_XZ`].
+const UNSUPPORTED_CHECK_DATA: &[u8] = b"Hello\nWorld!\n";
+
+/// Compresses `data` into a single `.xz` Stream that uses the integrity check `check`.
+fn compress_xz_with_check(data: &[u8], check: IntegrityCheck) -> Vec<u8> {
+    let mut encoder = Stream::default()
+        .easy_encoder(Compression::Level1, check)
+        .unwrap();
+    let mut output = vec![0u8; data.len() + 4096];
+    let (read, written) = encoder.process(data, &mut output, Action::Finish).unwrap();
+    assert_eq!(read, data.len());
+    assert!(encoder.is_finished());
+    output.truncate(written);
+    output
+}
+
+/// Feeds `input` to `decoder` with [`Action::Finish`] in small output chunks until it
+/// finishes, returning the output and the informational statuses reported meanwhile.
+fn decode_collecting_statuses(decoder: &mut Decoder, mut input: &[u8]) -> (Vec<u8>, Vec<Status>) {
+    let mut output = Vec::new();
+    let mut statuses = Vec::new();
+    let mut chunk = [0u8; 7];
+    while !decoder.is_finished() {
+        let progress = decoder
+            .process_with_status(input, &mut chunk, Action::Finish)
+            .unwrap();
+        input = &input[progress.bytes_read..];
+        output.extend_from_slice(&chunk[..progress.bytes_written]);
+        if progress.status.check_id().is_some() {
+            statuses.push(progress.status);
+        }
+    }
+    assert!(
+        input.is_empty(),
+        "decoder left {} bytes unconsumed",
+        input.len()
+    );
+    (output, statuses)
+}
+
+/// Test that [`Flags::NO_CHECK`] reports [`Status::NoCheck`] once per Stream without a check
+/// and that decoding continues to the end of the input.
+#[test]
+fn decoder_tell_no_check_continues_to_stream_end() {
+    let mut input = compress_xz_with_check(TEST_DATA_PRIMARY, IntegrityCheck::None);
+    input.extend_from_slice(&compress_xz_with_check(
+        TEST_DATA_SECONDARY,
+        IntegrityCheck::Crc64,
+    ));
+    input.extend_from_slice(&compress_xz_with_check(
+        TEST_DATA_PRIMARY,
+        IntegrityCheck::None,
+    ));
+    let mut decoder = Stream::default()
+        .decoder(u64::MAX, Flags::NO_CHECK | Flags::CONCATENATED)
+        .unwrap();
+
+    let (output, statuses) = decode_collecting_statuses(&mut decoder, &input);
+
+    assert_eq!(
+        output,
+        [TEST_DATA_PRIMARY, TEST_DATA_SECONDARY, TEST_DATA_PRIMARY].concat()
+    );
+    assert_eq!(statuses, [Status::NoCheck, Status::NoCheck]);
+    assert_eq!(decoder.check_id(), Some(0));
+    assert_eq!(decoder.total_in(), input.len() as u64);
+}
+
+/// Test that [`Flags::UNSUPPORTED_CHECK`] reports the unsupported Check ID and that decoding
+/// continues to the end of every Stream.
+#[test]
+fn decoder_tell_unsupported_check_continues_to_stream_end() {
+    let input = [UNSUPPORTED_CHECK_XZ, UNSUPPORTED_CHECK_XZ].concat();
+    let mut decoder = Stream::default()
+        .decoder(u64::MAX, Flags::UNSUPPORTED_CHECK | Flags::CONCATENATED)
+        .unwrap();
+
+    let (output, statuses) = decode_collecting_statuses(&mut decoder, &input);
+
+    assert_eq!(
+        output,
+        [UNSUPPORTED_CHECK_DATA, UNSUPPORTED_CHECK_DATA].concat()
+    );
+    assert_eq!(
+        statuses,
+        [Status::UnsupportedCheck { check_id: 2 }; 2],
+        "expected one status per Stream"
+    );
+    assert_eq!(decoder.check_id(), Some(2));
+}
+
+/// Test that [`Flags::ANY_CHECK`] reports the Check ID of every Stream and that decoding
+/// continues to the end of the input, also with the multithreaded decoder.
+#[test]
+fn decoder_tell_any_check_continues_to_stream_end() {
+    let mut input = compress_xz_with_check(TEST_DATA_PRIMARY, IntegrityCheck::Crc32);
+    input.extend_from_slice(&compress_xz_with_check(
+        TEST_DATA_SECONDARY,
+        IntegrityCheck::Sha256,
+    ));
+    let flags = Flags::ANY_CHECK | Flags::CONCATENATED;
+    let expected_statuses = [
+        Status::GetCheck {
+            check_id: liblzma_sys::lzma_check_LZMA_CHECK_CRC32,
+        },
+        Status::GetCheck {
+            check_id: liblzma_sys::lzma_check_LZMA_CHECK_SHA256,
+        },
+    ];
+
+    let decoders = [
+        Stream::default().decoder(u64::MAX, flags).unwrap(),
+        Stream::default().auto_decoder(u64::MAX, flags).unwrap(),
+        Stream::default().mt_decoder(u64::MAX, flags, 2).unwrap(),
+    ];
+    for mut decoder in decoders {
+        let (output, statuses) = decode_collecting_statuses(&mut decoder, &input);
+
+        assert_eq!(output, [TEST_DATA_PRIMARY, TEST_DATA_SECONDARY].concat());
+        assert_eq!(statuses, expected_statuses);
+        assert_eq!(
+            decoder.check_id(),
+            Some(liblzma_sys::lzma_check_LZMA_CHECK_SHA256)
+        );
+    }
+}
+
+/// Test that the auto decoder reports legacy `.lzma` input as having no integrity check,
+/// although it doesn't consume any input when doing so, and then decodes it.
+#[test]
+fn auto_decoder_tell_no_check_for_lzma_alone() {
+    let mut decoder = Stream::default()
+        .auto_decoder(u64::MAX, Flags::NO_CHECK)
+        .unwrap();
+    let mut output = vec![0u8; LZMA_ALONE_DATA.len() + 8];
+
+    let progress = decoder
+        .process_with_status(LZMA_ALONE_STREAM, &mut output, Action::Finish)
+        .unwrap();
+    assert_eq!(
+        progress,
+        Progress {
+            bytes_read: 0,
+            bytes_written: 0,
+            status: Status::NoCheck,
+        }
+    );
+    assert!(!decoder.is_finished());
+
+    let progress = decoder
+        .process_with_status(LZMA_ALONE_STREAM, &mut output, Action::Finish)
+        .unwrap();
+    assert_eq!(progress.status, Status::StreamEnd);
+    assert_eq!(progress.bytes_read, LZMA_ALONE_STREAM.len());
+    assert_eq!(&output[..progress.bytes_written], LZMA_ALONE_DATA);
+    assert_eq!(decoder.check_id(), Some(0));
+}
+
+/// Test that [`Decoder::process`] treats the statuses requested by all `TELL_*` flags as
+/// success and decodes to the end of the input.
+#[test]
+fn decoder_process_continues_after_informational_statuses() {
+    let mut input = compress_xz_with_check(TEST_DATA_PRIMARY, IntegrityCheck::None);
+    input.extend_from_slice(UNSUPPORTED_CHECK_XZ);
+    let flags = Flags::NO_CHECK | Flags::UNSUPPORTED_CHECK | Flags::ANY_CHECK;
+    let mut decoder = Stream::default()
+        .decoder(u64::MAX, flags | Flags::CONCATENATED)
+        .unwrap();
+
+    let output = finish_decoding(&mut decoder, &input).unwrap();
+
+    assert_eq!(output, [TEST_DATA_PRIMARY, UNSUPPORTED_CHECK_DATA].concat());
+    assert_eq!(decoder.check_id(), Some(2));
+}
+
+/// Test that a decoder without the `TELL_*` flags reports no check-related status.
+#[test]
+fn decoder_without_tell_flags_reports_no_check() {
+    let mut decoder = Stream::default()
+        .decoder(u64::MAX, Flags::CONCATENATED)
+        .unwrap();
+
+    let (output, statuses) = decode_collecting_statuses(&mut decoder, UNSUPPORTED_CHECK_XZ);
+
+    assert_eq!(output, UNSUPPORTED_CHECK_DATA);
+    assert!(statuses.is_empty(), "{statuses:?}");
+    assert_eq!(decoder.check_id(), None);
+}

@@ -38,7 +38,8 @@ pub enum Error {
     /// Application must seek to a new position (`LZMA_SEEK_NEEDED`).
     SeekNeeded,
 
-    /// Fallback for error codes not known to this wrapper.
+    /// Fallback for codes that aren't errors known to this wrapper, including `LZMA_OK` and
+    /// the informational codes that [`crate::decoder::Status`] represents.
     Unknown(liblzma_sys::lzma_ret),
 }
 
@@ -65,7 +66,6 @@ impl std::error::Error for Error {}
 impl From<liblzma_sys::lzma_ret> for Error {
     fn from(ret: liblzma_sys::lzma_ret) -> Error {
         match ret {
-            liblzma_sys::lzma_ret_LZMA_OK => unreachable!("LZMA_OK is treated as success"),
             liblzma_sys::lzma_ret_LZMA_STREAM_END => Error::StreamEnd,
             liblzma_sys::lzma_ret_LZMA_MEM_ERROR => Error::MemError,
             liblzma_sys::lzma_ret_LZMA_MEMLIMIT_ERROR => Error::MemLimitError,
@@ -171,11 +171,21 @@ mod test {
         }
     }
 
-    /// Test that [`crate::Error::from`] panics on `LZMA_OK`.
+    /// Test that [`crate::Error::from`] maps the non-error codes to
+    /// [`crate::Error::Unknown`] instead of panicking.
     #[test]
-    #[should_panic(expected = "LZMA_OK is treated as success")]
-    fn test_lzma_error_from_ok_panics() {
-        let _ = Error::from(liblzma_sys::lzma_ret_LZMA_OK);
+    fn test_lzma_error_from_non_error_codes() {
+        let codes = [
+            liblzma_sys::lzma_ret_LZMA_OK,
+            liblzma_sys::lzma_ret_LZMA_NO_CHECK,
+            liblzma_sys::lzma_ret_LZMA_GET_CHECK,
+        ];
+
+        for code in codes {
+            let err = Error::from(code);
+            assert_eq!(err, Error::Unknown(code), "Failed for code: {code}");
+            assert_eq!(err.to_raw(), code, "Roundtrip failed for code: {code}");
+        }
     }
 
     /// Test that [`crate::Error::to_raw`] returns the correct `lzma_ret` code for each Error variant.

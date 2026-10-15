@@ -96,20 +96,20 @@ where
     let probe = DecompressionProbe::read_sync(&mut reader, options)?;
     if probe.is_passthrough() {
         let summary = passthrough_sync(probe.prefix(), &mut reader, &mut writer)?;
-        return Ok(probe.build_outcome(summary));
+        return Ok(probe.build_outcome(summary, Vec::new()));
     }
 
-    let session = DecoderSession::new(options)?;
+    let mut session = DecoderSession::new(options)?;
     probe.check_format()?;
 
     let prefix = probe.prefix().to_vec();
     let mut reader = std::io::Cursor::new(prefix).chain(reader);
-    let summary = decompress_stream(session, &mut reader, &mut writer, options)?;
-    Ok(probe.build_outcome(summary))
+    let summary = decompress_stream(&mut session, &mut reader, &mut writer, options)?;
+    Ok(probe.build_outcome(summary, session.into_unsupported_check_ids()))
 }
 
 fn decompress_stream<R, W>(
-    mut session: DecoderSession,
+    session: &mut DecoderSession,
     mut reader: R,
     mut writer: W,
     options: &DecompressionOptions,
@@ -155,8 +155,9 @@ mod tests {
         IntegrityCheck,
     };
     use crate::pipeline::tests::{
-        pseudo_random_text, FailingReader, FailingWriter, SlowReader, EMPTY_SAMPLE, LARGE_SAMPLE,
-        SAMPLE, TIMEOUT_BLOCK_SIZE, TIMEOUT_SAMPLE_SIZE,
+        pseudo_random_text, FailingReader, FailingWriter, SlowReader, CRC32_CHECK_XZ, EMPTY_SAMPLE,
+        HELLO_WORLD, LARGE_SAMPLE, SAMPLE, TIMEOUT_BLOCK_SIZE, TIMEOUT_SAMPLE_SIZE,
+        UNSUPPORTED_CHECK_XZ,
     };
     use crate::threading::Threading;
 
@@ -742,7 +743,7 @@ mod tests {
         assert_eq!(outcome.status, DecompressionStatus::Passthrough);
         assert_eq!(outcome.bytes_read, input.len() as u64);
         assert_eq!(outcome.bytes_written, input.len() as u64);
-        assert_eq!(outcome.unsupported_check_id, None);
+        assert!(outcome.unsupported_check_ids.is_empty());
         assert_eq!(output, input);
     }
 
@@ -895,6 +896,48 @@ mod tests {
             assert!(result.is_ok(), "chunk size {chunk_size}: {result:?}");
             assert_eq!(decompressed, expected, "chunk size {chunk_size}");
         }
+    }
+
+    /// Test that the unsupported integrity check of every concatenated Stream is reported
+    /// with [`Flags::UNSUPPORTED_CHECK`] and doesn't stop decoding, whatever the size of the
+    /// reads and also with the multithreaded decoder.
+    #[test]
+    fn sync_reports_unsupported_check_of_every_stream() {
+        let input = [CRC32_CHECK_XZ, UNSUPPORTED_CHECK_XZ, UNSUPPORTED_CHECK_XZ].concat();
+        let flags = Flags::CONCATENATED | Flags::UNSUPPORTED_CHECK;
+        let single_threaded = DecompressionOptions::default().with_flags(flags);
+        let multithreaded = single_threaded
+            .clone()
+            .with_mode(DecodeMode::Xz)
+            .with_threads(Threading::Exact(2));
+
+        for options in [single_threaded, multithreaded] {
+            for chunk_size in [1, 7, input.len()] {
+                let mut decompressed = Vec::new();
+                let outcome = decompress(
+                    SlowReader::new(&input, chunk_size),
+                    &mut decompressed,
+                    &options,
+                )
+                .unwrap();
+
+                assert_eq!(outcome.unsupported_check_ids, [2, 2], "{options:?}");
+                assert_eq!(decompressed, HELLO_WORLD.repeat(3), "{options:?}");
+            }
+        }
+    }
+
+    /// Test that unsupported integrity checks are reported only with
+    /// [`Flags::UNSUPPORTED_CHECK`].
+    #[test]
+    fn sync_unsupported_check_is_not_reported_without_flag() {
+        let options = DecompressionOptions::default().with_flags(Flags::CONCATENATED);
+        let mut decompressed = Vec::new();
+
+        let outcome = decompress(UNSUPPORTED_CHECK_XZ, &mut decompressed, &options).unwrap();
+
+        assert!(outcome.unsupported_check_ids.is_empty());
+        assert_eq!(decompressed, HELLO_WORLD);
     }
 
     /// Memory usage limit far below what any decoder needs.

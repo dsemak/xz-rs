@@ -2,6 +2,7 @@
 
 use std::io::{self, Read};
 
+use lzma_safe::decoder::{Progress, Status};
 use lzma_safe::Action;
 
 use crate::buffer::Buffer;
@@ -10,8 +11,8 @@ use crate::config::{
 };
 use crate::error::{BackendError, Error, Result};
 use crate::header::{
-    detect_unsupported_xz_check_id, is_decode_format_for_mode, read_decode_format_probe_prefix,
-    LZIP_HEADER_MAGIC, XZ_STREAM_HEADER_SIZE,
+    is_decode_format_for_mode, read_decode_format_probe_prefix, LZIP_HEADER_MAGIC,
+    XZ_STREAM_HEADER_SIZE,
 };
 use crate::options::{BuiltDecoder, DecompressionOptions, Flags};
 
@@ -54,7 +55,6 @@ impl RunOutcome {
 pub struct DecompressionProbe {
     prefix: Vec<u8>,
     status: DecompressionStatus,
-    unsupported_check_id: Option<u32>,
     /// Error to report for input that isn't in a format accepted by the decode mode.
     rejection: Option<BackendError>,
 }
@@ -63,7 +63,7 @@ impl DecompressionProbe {
     /// Probe a synchronous reader before creating the decode stream.
     pub fn read_sync<R: Read>(reader: &mut R, options: &DecompressionOptions) -> io::Result<Self> {
         if options.mode() == DecodeMode::Raw {
-            return Ok(Self::decoded(Vec::new(), None));
+            return Ok(Self::decoded(Vec::new()));
         }
 
         let prefix = read_decode_format_probe_prefix(reader)?;
@@ -100,16 +100,20 @@ impl DecompressionProbe {
         &self.prefix
     }
 
-    /// Builds the final decompression outcome from a stream summary.
-    pub fn build_outcome(&self, summary: StreamSummary) -> DecompressionOutcome {
-        DecompressionOutcome::new(summary, self.status, self.unsupported_check_id)
+    /// Builds the final decompression outcome from a stream summary and the check IDs
+    /// collected by [`DecoderSession::into_unsupported_check_ids`].
+    pub fn build_outcome(
+        &self,
+        summary: StreamSummary,
+        unsupported_check_ids: Vec<u32>,
+    ) -> DecompressionOutcome {
+        DecompressionOutcome::new(summary, self.status, unsupported_check_ids)
     }
 
-    fn decoded(prefix: Vec<u8>, unsupported_check_id: Option<u32>) -> Self {
+    fn decoded(prefix: Vec<u8>) -> Self {
         Self {
             prefix,
             status: DecompressionStatus::Decompressed,
-            unsupported_check_id,
             rejection: None,
         }
     }
@@ -121,15 +125,13 @@ impl DecompressionProbe {
     /// depending on the unknown-input policy.
     fn classify(prefix: Vec<u8>, options: &DecompressionOptions) -> Self {
         if is_decode_format_for_mode(&prefix, options.mode()) {
-            let unsupported_check_id = detect_unsupported_xz_check_id(&prefix);
-            return Self::decoded(prefix, unsupported_check_id);
+            return Self::decoded(prefix);
         }
 
         match options.unknown_input_policy() {
             UnknownInputPolicy::Passthrough => Self {
                 prefix,
                 status: DecompressionStatus::Passthrough,
-                unsupported_check_id: None,
                 rejection: None,
             },
             UnknownInputPolicy::ErrorUnlessTruncated if prefix.len() < XZ_STREAM_HEADER_SIZE => {
@@ -145,7 +147,7 @@ impl DecompressionProbe {
     fn rejected(prefix: Vec<u8>, err: BackendError) -> Self {
         Self {
             rejection: Some(err),
-            ..Self::decoded(prefix, None)
+            ..Self::decoded(prefix)
         }
     }
 }
@@ -235,7 +237,7 @@ where
     R: tokio::io::AsyncRead + Unpin,
 {
     if options.mode() == DecodeMode::Raw {
-        return Ok(DecompressionProbe::decoded(Vec::new(), None));
+        return Ok(DecompressionProbe::decoded(Vec::new()));
     }
 
     let mut prefix = Vec::with_capacity(crate::header::DECODE_FORMAT_PROBE_SIZE);
@@ -306,6 +308,8 @@ pub struct DecoderSession {
     /// The decoder has reached the end of a stream or member, and the input that follows
     /// hasn't been classified yet.
     stream_ended: bool,
+    /// Check IDs of the Streams whose integrity check the decoder reported as unsupported.
+    unsupported_check_ids: Vec<u32>,
 }
 
 impl DecoderSession {
@@ -324,6 +328,7 @@ impl DecoderSession {
             bootstrapped: false,
             finishing: false,
             stream_ended: false,
+            unsupported_check_ids: Vec::new(),
         })
     }
 
@@ -384,7 +389,7 @@ impl DecoderSession {
                 unreachable!("decoder session always retains a decoder")
             };
             let input = &self.input[consumed..pending_len];
-            let (used, written) = match decoder.process(input, &mut self.output, Action::Run) {
+            let progress = match decoder.process(input, &mut self.output, Action::Run) {
                 Ok(progress) => progress,
                 Err(BackendError::BufError) => {
                     self.prepare_append_window();
@@ -392,6 +397,7 @@ impl DecoderSession {
                 }
                 Err(err) => return Err(decoder.error(err)),
             };
+            let (used, written) = self.record_progress(progress);
 
             self.consumed += used;
             self.total_in += used as u64;
@@ -468,6 +474,21 @@ impl DecoderSession {
         StreamSummary::new(self.total_in, self.total_out)
     }
 
+    /// Returns the check IDs of the Streams whose integrity check the decoder reported as
+    /// unsupported, in input order.
+    pub fn into_unsupported_check_ids(self) -> Vec<u32> {
+        self.unsupported_check_ids
+    }
+
+    /// Records the status of a decoder step, returning the input bytes it consumed and the
+    /// output bytes it produced.
+    fn record_progress(&mut self, progress: Progress) -> (usize, usize) {
+        if let Status::UnsupportedCheck { check_id } = progress.status {
+            self.unsupported_check_ids.push(check_id);
+        }
+        (progress.bytes_read, progress.bytes_written)
+    }
+
     /// Advances the decoder by one call once the input has ended, feeding it the input that
     /// is still pending.
     ///
@@ -485,14 +506,15 @@ impl DecoderSession {
                 unreachable!("decoder session always retains a decoder")
             };
             let input = &self.input[self.consumed..self.pending_len];
-            let (used, step_written) = decoder
+            let progress = decoder
                 .process(input, &mut self.output, Action::Finish)
                 .map_err(|err| decoder.error(err))?;
+            let (used, step_written) = self.record_progress(progress);
             self.consumed += used;
             self.total_in += used as u64;
             written = step_written;
 
-            if !decoder.is_finished() {
+            if progress.status != Status::StreamEnd {
                 return Ok(RunOutcome::new(written, RunAction::Continue));
             }
             self.stream_ended = true;

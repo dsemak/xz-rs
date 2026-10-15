@@ -13,6 +13,38 @@ pub(crate) fn lzma_code(stream: &mut Stream, action: Action) -> Result<()> {
     result_from_lzma_ret(ret, ())
 }
 
+/// Call `lzma_code` on a decoder stream, reporting the informational return codes of the
+/// `LZMA_TELL_*` flags as a [`decoder::Status`] rather than as errors.
+pub(crate) fn lzma_code_decoder(stream: &mut Stream, action: Action) -> Result<decoder::Status> {
+    // SAFETY: The stream is assumed to be valid and initialized by liblzma.
+    let ret = unsafe { liblzma_sys::lzma_code(stream.lzma_stream(), action.into()) };
+    match ret {
+        liblzma_sys::lzma_ret_LZMA_OK => Ok(decoder::Status::Ok),
+        liblzma_sys::lzma_ret_LZMA_STREAM_END => Ok(decoder::Status::StreamEnd),
+        liblzma_sys::lzma_ret_LZMA_NO_CHECK => Ok(decoder::Status::NoCheck),
+        liblzma_sys::lzma_ret_LZMA_UNSUPPORTED_CHECK => Ok(decoder::Status::UnsupportedCheck {
+            check_id: lzma_get_check(stream),
+        }),
+        liblzma_sys::lzma_ret_LZMA_GET_CHECK => Ok(decoder::Status::GetCheck {
+            check_id: lzma_get_check(stream),
+        }),
+        err => Err(err.into()),
+    }
+}
+
+/// Query the integrity check type of the Stream being decoded via `lzma_get_check`.
+///
+/// Must be called only right after `lzma_code` has returned `LZMA_UNSUPPORTED_CHECK` or
+/// `LZMA_GET_CHECK` for `stream`; the result isn't meaningful otherwise.
+fn lzma_get_check(stream: &Stream) -> u32 {
+    // SAFETY: This is called only by `lzma_code_decoder` right after `lzma_code` has
+    // returned a check-reporting code for this stream, so the stream is initialized and its
+    // `internal` pointer, which `lzma_get_check` dereferences, is non-NULL. liblzma only
+    // reads the stream and returns `LZMA_CHECK_NONE` if its coder doesn't know about
+    // integrity checks.
+    unsafe { liblzma_sys::lzma_get_check(stream.as_lzma_stream()) }
+}
+
 /// Finalise a stream by calling `lzma_end`.
 pub(crate) fn lzma_end(mut stream: Stream) {
     // SAFETY: The stream is valid and initialized by liblzma.

@@ -295,6 +295,78 @@ add_test!(
     }
 );
 
+/// Warning that upstream `xz` reports for every Stream whose integrity check isn't supported.
+const UNSUPPORTED_CHECK_WARNING: &str =
+    "(stdin): Unsupported type of integrity check; not verifying file integrity";
+
+// Test that `xz -dc` and `xz -t` warn about every concatenated Stream whose integrity check
+// isn't supported, not only about the first Stream, like upstream.
+add_test!(unsupported_check_warns_for_every_stream, async {
+    let supported = Vector::bundled("good-1-check-crc32.xz");
+    let unsupported = Vector::bundled("unsupported-check.xz");
+    let cases = [
+        ([supported.data(), unsupported.data()].concat(), 1),
+        ([unsupported.data(), supported.data()].concat(), 1),
+        ([unsupported.data(), unsupported.data()].concat(), 2),
+    ];
+    let mut fixture = Fixture::with_vectors(&[]);
+
+    for (input, warnings) in &cases {
+        for args in [
+            &["-dc"][..],
+            &["-dc", "-T2"],
+            &["-dc", "--format=xz", "-T2"],
+            &["-t"],
+        ] {
+            let output = fixture.run_cargo_like_upstream("xz", args, input).await;
+            assert_eq!(output.status.code(), Some(2), "{args:?}: {}", output.stderr);
+            assert_eq!(
+                output.stderr.matches(UNSUPPORTED_CHECK_WARNING).count(),
+                *warnings,
+                "{args:?}: {}",
+                output.stderr,
+            );
+            if args[0] == "-dc" {
+                assert_eq!(output.stdout_raw, HELLO_WORLD.repeat(2), "{args:?}");
+            }
+        }
+    }
+});
+
+// Test that `--single-stream` warns only about the first Stream and that `--ignore-check`
+// doesn't warn at all, like upstream.
+add_test!(unsupported_check_warning_follows_decoded_streams, async {
+    let supported = Vector::bundled("good-1-check-crc32.xz");
+    let unsupported = Vector::bundled("unsupported-check.xz");
+    let mut fixture = Fixture::with_vectors(&[]);
+
+    let input = [supported.data(), unsupported.data()].concat();
+    let output = fixture
+        .run_cargo_like_upstream("xz", &["-dc", "--single-stream"], &input)
+        .await;
+    assert_eq!(output.status.code(), Some(0), "{}", output.stderr);
+    assert_eq!(output.stdout_raw.as_slice(), HELLO_WORLD);
+
+    let input = [unsupported.data(), unsupported.data()].concat();
+    let output = fixture
+        .run_cargo_like_upstream("xz", &["-dc", "--single-stream"], &input)
+        .await;
+    assert_eq!(output.status.code(), Some(2));
+    assert_eq!(
+        output.stderr.matches(UNSUPPORTED_CHECK_WARNING).count(),
+        1,
+        "{}",
+        output.stderr,
+    );
+
+    let output = fixture
+        .run_cargo_like_upstream("xz", &["-dc", "--ignore-check"], &input)
+        .await;
+    assert_eq!(output.status.code(), Some(0), "{}", output.stderr);
+    assert!(output.stderr.is_empty(), "{}", output.stderr);
+    assert_eq!(output.stdout_raw, HELLO_WORLD.repeat(2));
+});
+
 // Test bad `.lzma` vectors are rejected by `xz -dc`.
 add_test!(bad_lzma_vectors_are_rejected_by_xz, async {
     let bad_vectors = [

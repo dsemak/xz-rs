@@ -755,7 +755,7 @@ fn default_decodes_concatenated_xz_streams() {
 
     let mut decoded = Vec::new();
     match decompress_file(Cursor::new(concatenated), &mut decoded, &config) {
-        Ok(()) => {}
+        Ok(warnings) => assert!(warnings.is_empty(), "{warnings:?}"),
         Err(err) => panic!("decompress_file(default) failed: {err:?}"),
     }
 
@@ -785,11 +785,59 @@ fn single_stream_ignores_trailing_stream() {
 
     let mut decoded = Vec::new();
     match decompress_file(Cursor::new(concatenated), &mut decoded, &config) {
-        Ok(()) => {}
+        Ok(warnings) => assert!(warnings.is_empty(), "{warnings:?}"),
         Err(err) => panic!("decompress_file(--single-stream) failed: {err:?}"),
     }
 
     assert_eq!(decoded, plain_a);
+}
+
+/// `.xz` file of the upstream test suite whose Check ID 0x02 isn't supported by liblzma.
+const UNSUPPORTED_CHECK_XZ: &[u8] =
+    include_bytes!("../lzma-safe/liblzma-sys/xz/tests/files/unsupported-check.xz");
+
+/// Test that decompressing warns once per Stream whose integrity check isn't supported,
+/// except with `--ignore-check` and `--no-warn`, and only about the decoded Streams.
+#[test]
+fn decompress_warns_once_per_unsupported_check_stream() {
+    let input = [UNSUPPORTED_CHECK_XZ, UNSUPPORTED_CHECK_XZ].concat();
+    let cases = [
+        (CliConfig::default(), 2),
+        (
+            CliConfig {
+                single_stream: true,
+                ..Default::default()
+            },
+            1,
+        ),
+        (
+            CliConfig {
+                ignore_check: true,
+                ..Default::default()
+            },
+            0,
+        ),
+        (
+            CliConfig {
+                no_warn: true,
+                ..Default::default()
+            },
+            0,
+        ),
+    ];
+
+    for (config, count) in cases {
+        let mut output = Vec::new();
+        let warnings = decompress_file(input.as_slice(), &mut output, &config).unwrap();
+
+        assert_eq!(
+            warnings,
+            vec![Warning::UnsupportedCheck; count],
+            "{config:?}"
+        );
+        let streams = if config.single_stream { 1 } else { 2 };
+        assert_eq!(output, b"Hello\nWorld!\n".repeat(streams), "{config:?}");
+    }
 }
 
 /// Test that warnings about the output file are reported for the output path, like upstream.

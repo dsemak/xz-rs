@@ -146,7 +146,7 @@ impl StreamSummary {
 }
 
 /// Result of a completed decompression operation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DecompressionOutcome {
     /// Total number of bytes read from the input source.
     pub bytes_read: u64,
@@ -157,22 +157,26 @@ pub struct DecompressionOutcome {
     /// Whether the pipeline decoded compressed data or passed the input through.
     pub status: DecompressionStatus,
 
-    /// Integrity check ID from the XZ stream header when it isn't supported by liblzma.
-    pub unsupported_check_id: Option<u32>,
+    /// Check IDs of the `.xz` Streams whose integrity check isn't supported by liblzma and
+    /// so wasn't verified, one per Stream in input order.
+    ///
+    /// liblzma reports them only if the decoder flags include
+    /// [`crate::options::Flags::UNSUPPORTED_CHECK`]; this is empty otherwise.
+    pub unsupported_check_ids: Vec<u32>,
 }
 
 impl DecompressionOutcome {
     /// Creates a new decompression outcome from a stream summary and metadata.
-    pub(crate) const fn new(
+    pub(crate) fn new(
         summary: StreamSummary,
         status: DecompressionStatus,
-        unsupported_check_id: Option<u32>,
+        unsupported_check_ids: Vec<u32>,
     ) -> Self {
         Self {
             bytes_read: summary.bytes_read,
             bytes_written: summary.bytes_written,
             status,
-            unsupported_check_id,
+            unsupported_check_ids,
         }
     }
 

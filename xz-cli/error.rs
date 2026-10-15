@@ -264,12 +264,10 @@ pub enum Warning {
     #[error("Input file has more than one hard link, skipping")]
     MultipleHardLinks,
 
-    /// The input uses an integrity check type that isn't supported by the linked liblzma.
-    #[error("Unsupported type of integrity check (Check ID {check_id})")]
-    UnsupportedCheck {
-        /// Integrity check ID from the XZ Stream Header.
-        check_id: u32,
-    },
+    /// A Stream of the input uses an integrity check type that isn't supported by the linked
+    /// liblzma, so its integrity isn't verified.
+    #[error("Unsupported type of integrity check; not verifying file integrity")]
+    UnsupportedCheck,
 
     /// The owner of the input could not be copied to the output file (reported only when
     /// running as root)

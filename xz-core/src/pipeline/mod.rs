@@ -31,6 +31,17 @@ mod tests {
     /// Block size used to split the timeout sample into many independent blocks.
     pub const TIMEOUT_BLOCK_SIZE: u64 = 256 * 1024;
 
+    /// `.xz` file of the upstream test suite that uses the supported CRC32 check.
+    pub const CRC32_CHECK_XZ: &[u8] =
+        include_bytes!("../../../lzma-safe/liblzma-sys/xz/tests/files/good-1-check-crc32.xz");
+
+    /// `.xz` file of the upstream test suite whose Check ID 0x02 isn't supported by liblzma.
+    pub const UNSUPPORTED_CHECK_XZ: &[u8] =
+        include_bytes!("../../../lzma-safe/liblzma-sys/xz/tests/files/unsupported-check.xz");
+
+    /// Uncompressed contents of [`CRC32_CHECK_XZ`] and [`UNSUPPORTED_CHECK_XZ`].
+    pub const HELLO_WORLD: &[u8] = b"Hello\nWorld!\n";
+
     /// Generates `len` bytes of deterministic data that is only moderately compressible.
     ///
     /// Unlike [`LARGE_SAMPLE`], this keeps the worker threads of the multithreaded encoder and

@@ -48,21 +48,6 @@ pub fn read_decode_format_probe_prefix(input: &mut impl io::Read) -> io::Result<
     Ok(prefix)
 }
 
-/// Detects an unsupported XZ integrity check ID from a Stream Header prefix.
-///
-/// Returns `Some(check_id)` when the input begins with a valid XZ Stream Header magic
-/// and the check type is not supported by the linked liblzma.
-pub fn detect_unsupported_xz_check_id(prefix: &[u8]) -> Option<u32> {
-    if prefix.starts_with(&XZ_STREAM_HEADER_MAGIC)
-        && prefix.len() >= lzma_safe::stream::BLOCK_HEADER_SIZE_MIN
-    {
-        let check_id = u32::from(prefix[lzma_safe::stream::BLOCK_HEADER_SIZE_MIN - 1]);
-        (!lzma_safe::lzma_check_is_supported(check_id)).then_some(check_id)
-    } else {
-        None
-    }
-}
-
 /// Returns `true` when the probe prefix looks like `.xz`, legacy `.lzma`, or `.lz`.
 pub fn is_known_decode_format(prefix: &[u8]) -> bool {
     prefix.starts_with(&XZ_STREAM_HEADER_MAGIC)

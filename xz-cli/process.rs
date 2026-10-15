@@ -285,17 +285,11 @@ fn run_operation(
             compress_file(input, output, config)?;
         }
         OperationMode::Decompress | OperationMode::Cat => {
-            match decompress_file(input, output, config) {
-                Ok(()) => (),
-                Err(DiagnosticCause::Warning(w @ Warning::UnsupportedCheck { .. })) => {
-                    warnings.push(w);
-                }
-                Err(other) => return Err(other),
-            }
+            warnings.extend(decompress_file(input, output, config)?);
         }
         OperationMode::Test => {
             // In test mode, decompress but discard output
-            decompress_file(input, io::sink(), config)?;
+            warnings.extend(decompress_file(input, io::sink(), config)?);
 
             if config.verbose || config.robot {
                 if config.robot {

@@ -639,8 +639,12 @@ fn build_decoder_flags(config: &CliConfig) -> Flags {
         Flags::CONCATENATED
     };
 
+    // Like upstream, unsupported integrity checks aren't reported when they wouldn't be
+    // verified anyway.
     if config.ignore_check {
         flags |= Flags::IGNORE_CHECK;
+    } else {
+        flags |= Flags::UNSUPPORTED_CHECK;
     }
 
     flags
@@ -678,16 +682,13 @@ fn decompress_raw(
     Ok(())
 }
 
-/// Emit an unsupported integrity-check warning when applicable.
-fn warn_unsupported_check(unsupported_check_id: Option<u32>, config: &CliConfig) -> Result<()> {
-    if let Some(check_id) = unsupported_check_id {
-        if !config.no_warn {
-            return Err(DiagnosticCause::from(Warning::UnsupportedCheck {
-                check_id,
-            }));
-        }
+/// Returns the warnings about the Streams whose integrity check isn't supported, one per
+/// Stream like upstream, unless `--no-warn` is used.
+fn unsupported_check_warnings(unsupported_check_ids: &[u32], config: &CliConfig) -> Vec<Warning> {
+    if config.no_warn {
+        return Vec::new();
     }
-    Ok(())
+    vec![Warning::UnsupportedCheck; unsupported_check_ids.len()]
 }
 
 /// Decompresses XZ or LZMA data from an input reader to an output writer.
@@ -706,7 +707,9 @@ fn warn_unsupported_check(unsupported_check_id: Option<u32>, config: &CliConfig)
 ///
 /// # Returns
 ///
-/// Returns `Ok(())` on successful decompression.
+/// Returns the non-fatal warnings on successful decompression: one per `.xz` Stream whose
+/// integrity check isn't supported and so isn't verified, unless `--ignore-check` or
+/// `--no-warn` is used.
 ///
 /// # Errors
 ///
@@ -721,9 +724,10 @@ pub fn decompress_file(
     mut input: impl io::Read,
     mut output: impl io::Write,
     config: &CliConfig,
-) -> Result<()> {
+) -> Result<Vec<Warning>> {
     if config.format == xz_core::config::DecodeMode::Raw {
-        return decompress_raw(&mut input, &mut output, config);
+        decompress_raw(&mut input, &mut output, config)?;
+        return Ok(Vec::new());
     }
 
     // Upstream `xz` copies unrecognized input verbatim only with `--decompress --stdout
@@ -754,7 +758,10 @@ pub fn decompress_file(
 
     emit_decompress_summary(config, outcome.bytes_read, outcome.bytes_written);
 
-    warn_unsupported_check(outcome.unsupported_check_id, config)
+    Ok(unsupported_check_warnings(
+        &outcome.unsupported_check_ids,
+        config,
+    ))
 }
 
 /// Lists information about an XZ compressed file.

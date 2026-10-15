@@ -6,6 +6,7 @@ mod file_info;
 mod index;
 pub mod options;
 mod raw;
+mod status;
 #[cfg(test)]
 mod tests;
 
@@ -13,6 +14,7 @@ pub use file_info::FileInfoDecoder;
 pub use index::IndexDecoder;
 pub use options::Options;
 pub use raw::RawDecoder;
+pub use status::{Progress, Status};
 
 /// Safe wrapper around an `lzma_stream` configured for decompression.
 pub struct Decoder {
@@ -26,6 +28,8 @@ pub struct Decoder {
     total_in: u64,
     /// Total number of bytes written to output so far.
     total_out: u64,
+    /// Check ID of the latest Stream whose integrity check type the decoder reported.
+    check_id: Option<u32>,
 }
 
 impl Decoder {
@@ -64,6 +68,7 @@ impl Decoder {
             stream: Some(stream),
             total_in: 0,
             total_out: 0,
+            check_id: None,
         })
     }
 
@@ -103,6 +108,7 @@ impl Decoder {
             stream: Some(stream),
             total_in: 0,
             total_out: 0,
+            check_id: None,
         })
     }
 
@@ -139,6 +145,7 @@ impl Decoder {
             memlimit,
             total_in: 0,
             total_out: 0,
+            check_id: None,
         })
     }
 
@@ -174,10 +181,16 @@ impl Decoder {
             stream: Some(stream),
             total_in: 0,
             total_out: 0,
+            check_id: None,
         })
     }
 
     /// Decompresses input data using the decoder.
+    ///
+    /// The informational statuses that liblzma reports because of the
+    /// [`options::Flags::NO_CHECK`], [`options::Flags::UNSUPPORTED_CHECK`] and
+    /// [`options::Flags::ANY_CHECK`] flags are treated as success: decoding simply continues
+    /// with the next call. Use [`Self::process_with_status`] to observe them.
     ///
     /// # Parameters
     ///
@@ -202,6 +215,38 @@ impl Decoder {
         output: &mut [u8],
         action: Action,
     ) -> Result<(usize, usize)> {
+        self.process_with_status(input, output, action)
+            .map(|progress| (progress.bytes_read, progress.bytes_written))
+    }
+
+    /// Decompresses input data like [`Self::process`], also returning the status of the
+    /// decoder.
+    ///
+    /// Besides [`Status::Ok`] and [`Status::StreamEnd`], the status can be one of the
+    /// informational statuses requested with the decoder flags, which may be returned
+    /// without any progress. Decoding continues normally after them: unconsumed input must
+    /// be passed again on the next call, like after [`Status::Ok`].
+    ///
+    /// # Parameters
+    ///
+    /// * `input` - Buffer containing compressed data to decode.
+    /// * `output` - Buffer to write decompressed data into.
+    /// * `action` - Decoding action (e.g., [`Action::Run`], [`Action::Finish`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Self::process`].
+    ///
+    /// # Returns
+    ///
+    /// Returns the [`Progress`] made by the call: how much input was consumed and output
+    /// produced, and the status of the decoder.
+    pub fn process_with_status(
+        &mut self,
+        input: &[u8],
+        output: &mut [u8],
+        action: Action,
+    ) -> Result<Progress> {
         // Take ownership of the stream for this operation.
         let Some(mut stream) = self.stream.take() else {
             // Stream is already finished or dropped; this is a logic error.
@@ -217,7 +262,7 @@ impl Decoder {
         let output_before = stream.avail_out();
 
         // Perform the decompression step.
-        let mut result = crate::ffi::lzma_code(&mut stream, action);
+        let mut result = crate::ffi::lzma_code_decoder(&mut stream, action);
         let mut bytes_read = input_before - stream.avail_in();
         let mut bytes_written = output_before - stream.avail_out();
 
@@ -226,7 +271,7 @@ impl Decoder {
         // fresh output buffer (or more input).
         if matches!(result, Err(crate::Error::BufError)) && (bytes_read != 0 || bytes_written != 0)
         {
-            result = Ok(());
+            result = Ok(Status::Ok);
         }
 
         // Handle a subtle corner case for Action::Finish with no progress: liblzma may require one
@@ -238,27 +283,27 @@ impl Decoder {
             const MAX_RETRIES: usize = 2;
 
             for _ in 0..MAX_RETRIES {
-                if !matches!(result, Ok(()) | Err(crate::Error::BufError)) {
+                if !matches!(result, Ok(Status::Ok) | Err(crate::Error::BufError)) {
                     break;
                 }
 
                 let in_before = stream.avail_in();
                 let out_before = stream.avail_out();
-                let next = crate::ffi::lzma_code(&mut stream, action);
+                let next = crate::ffi::lzma_code_decoder(&mut stream, action);
                 let read_delta = in_before - stream.avail_in();
                 let written_delta = out_before - stream.avail_out();
                 bytes_read += read_delta;
                 bytes_written += written_delta;
 
                 match next {
-                    Err(crate::Error::StreamEnd) => {
-                        result = Err(crate::Error::StreamEnd);
+                    Ok(Status::StreamEnd) => {
+                        result = next;
                         break;
                     }
                     // Treat a never-fed decoder as a successful empty stream.
-                    Ok(()) | Err(crate::Error::BufError) if stream.total_in() == 0 => {
+                    Ok(Status::Ok) | Err(crate::Error::BufError) if stream.total_in() == 0 => {
                         if read_delta == 0 && written_delta == 0 {
-                            result = Err(crate::Error::StreamEnd);
+                            result = Ok(Status::StreamEnd);
                             break;
                         }
                         result = next;
@@ -279,15 +324,22 @@ impl Decoder {
         self.total_out = stream.total_out();
 
         match result {
-            Ok(()) => {
-                // Decoding continues; put the stream back for further use.
-                self.stream = Some(stream);
-                Ok((bytes_read, bytes_written))
-            }
-            Err(crate::Error::StreamEnd) => {
-                // Decoding is finished; finalize the stream and mark as finished.
-                stream.finish();
-                Ok((bytes_read, bytes_written))
+            Ok(status) => {
+                if let Some(check_id) = status.check_id() {
+                    self.check_id = Some(check_id);
+                }
+                if status == Status::StreamEnd {
+                    // Decoding is finished; finalize the stream and mark as finished.
+                    stream.finish();
+                } else {
+                    // Decoding continues; put the stream back for further use.
+                    self.stream = Some(stream);
+                }
+                Ok(Progress {
+                    bytes_read,
+                    bytes_written,
+                    status,
+                })
             }
             Err(err) => {
                 // On error, retain the stream for possible recovery or inspection.
@@ -349,6 +401,17 @@ impl Decoder {
     /// decoding has finished.
     pub fn memusage(&self) -> u64 {
         self.stream.as_ref().map_or(0, crate::ffi::lzma_memusage)
+    }
+
+    /// Check ID of the integrity check of the latest Stream whose check type the decoder
+    /// reported, also after decoding has finished.
+    ///
+    /// This is the [`Status::check_id`] of the latest [`Status::NoCheck`],
+    /// [`Status::UnsupportedCheck`] or [`Status::GetCheck`] status. Returns `None` if the
+    /// decoder hasn't reported any of them, which it does only when created with the
+    /// corresponding [`options::Flags`].
+    pub fn check_id(&self) -> Option<u32> {
+        self.check_id
     }
 
     /// Flags configured for decoding.
