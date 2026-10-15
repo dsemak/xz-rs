@@ -1,18 +1,34 @@
 //! Asynchronous XZ compression and decompression pipeline.
+//!
+//! liblzma codes synchronously: a coder call can keep the CPU busy for a long time, and the
+//! multithreaded coders block while they wait for their worker threads. So that the
+//! executor isn't stalled, the coder runs on Tokio's blocking thread pool (see
+//! [`tokio::task::spawn_blocking`]), while the reader and the writer stay on the calling
+//! task. The coder sends its reads and writes to that task over bounded channels: it asks
+//! for input only when it needs some, like the synchronous pipeline does, and it waits for
+//! the writer once it is [`OUTPUT_QUEUE_DEPTH`] output chunks ahead. Each operation keeps
+//! one thread of the blocking pool until it ends or its future is dropped.
+
+use std::io;
 
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+use tokio::sync::mpsc;
 
 use crate::config::{DecompressionOutcome, StreamSummary};
 use crate::error::Result;
 use crate::io::read_retrying_async;
 use crate::options::{CompressionOptions, DecompressionOptions};
 
-use super::decode::{
-    passthrough_async, probe_async, DecoderSession, PrefixedAsyncReader, RunAction,
-};
-use super::encode::{EncodeAction, EncoderSession};
+use super::decode::{passthrough_async, probe_async, DecoderSession, PrefixedAsyncReader};
+use super::sync::{compress, decompress_stream};
+
+/// Number of output chunks that the coder can produce before it waits for the writer.
+const OUTPUT_QUEUE_DEPTH: usize = 4;
 
 /// Compresses data asynchronously from a reader into a writer using the provided options.
+///
+/// The encoder runs on Tokio's blocking thread pool, while `reader` and `writer` are used
+/// by the calling task.
 ///
 /// # Parameters
 ///
@@ -25,6 +41,13 @@ use super::encode::{EncodeAction, EncoderSession};
 /// Returns a [`StreamSummary`] containing statistics about bytes read and written,
 /// or an error if compression fails.
 ///
+/// # Cancellation
+///
+/// Dropping the returned future cancels compression. The output written so far is left
+/// in `writer`, which then holds an incomplete stream. The encoder stops at its next read or
+/// write and is released on its blocking thread, so dropping the future doesn't wait for
+/// the threads of the multithreaded encoder to stop.
+///
 /// # Errors
 ///
 /// This function will return an error if:
@@ -33,41 +56,30 @@ use super::encode::{EncodeAction, EncoderSession};
 /// - Async I/O operations on reader or writer fail
 /// - Invalid compression parameters are specified
 /// - Threading limits are exceeded
+///
+/// # Panics
+///
+/// Panics if called outside of a Tokio runtime.
 pub async fn compress_async<R, W>(
-    mut reader: R,
-    mut writer: W,
+    reader: R,
+    writer: W,
     options: &CompressionOptions,
 ) -> Result<StreamSummary>
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    let mut session = EncoderSession::new(options)?;
-
-    loop {
-        let outcome = session.run()?;
-        if outcome.written > 0 {
-            writer
-                .write_all(session.output_chunk(outcome.written))
-                .await?;
-            session.record_output(outcome.written);
-        }
-
-        match outcome.action {
-            EncodeAction::Continue => {}
-            EncodeAction::Read => {
-                let read = read_retrying_async(&mut reader, session.read_buffer_mut()).await?;
-                session.commit_read(read);
-            }
-            EncodeAction::Finished => {
-                writer.flush().await?;
-                return Ok(session.summary());
-            }
-        }
-    }
+    let options = options.clone();
+    run_coder(reader, writer, move |input, output| {
+        compress(input, output, &options)
+    })
+    .await
 }
 
 /// Decompresses data asynchronously from a reader into a writer using the provided options.
+///
+/// The decoder runs on Tokio's blocking thread pool, while `reader` and `writer` are used
+/// by the calling task.
 ///
 /// # Parameters
 ///
@@ -80,6 +92,13 @@ where
 /// Returns a [`StreamSummary`] containing statistics about bytes read and written,
 /// or an error if decompression fails.
 ///
+/// # Cancellation
+///
+/// Dropping the returned future cancels decompression. The output written so far is left
+/// in `writer`, which then holds only part of the decompressed data. The decoder stops at
+/// its next read or write and is released on its blocking thread, so dropping the future
+/// doesn't wait for the threads of the multithreaded decoder to stop.
+///
 /// # Errors
 ///
 /// This function will return an error if:
@@ -89,6 +108,11 @@ where
 /// - The compressed data is corrupted or invalid
 /// - Memory limits are exceeded during decompression
 /// - Threading is requested for unsupported decode modes
+///
+/// # Panics
+///
+/// Panics if called outside of a Tokio runtime, unless the input is passed through
+/// unchanged.
 pub async fn decompress_async<R, W>(
     mut reader: R,
     mut writer: W,
@@ -104,65 +128,172 @@ where
         return Ok(probe.build_outcome(summary, Vec::new()));
     }
 
-    let mut session = DecoderSession::new(options)?;
-    probe.check_format()?;
-
-    let mut reader = PrefixedAsyncReader::new(probe.prefix().to_vec(), reader);
-    let summary = decompress_stream_async(&mut session, &mut reader, &mut writer, options).await?;
-    Ok(probe.build_outcome(summary, session.into_unsupported_check_ids()))
+    let format = probe.check_format();
+    let options = options.clone();
+    let reader = PrefixedAsyncReader::new(probe.prefix().to_vec(), reader);
+    let (summary, unsupported_check_ids) = run_coder(reader, writer, move |input, output| {
+        let mut session = DecoderSession::new(&options)?;
+        format?;
+        let summary = decompress_stream(&mut session, input, output, &options)?;
+        Ok((summary, session.into_unsupported_check_ids()))
+    })
+    .await?;
+    Ok(probe.build_outcome(summary, unsupported_check_ids))
 }
 
-async fn decompress_stream_async<R, W>(
-    session: &mut DecoderSession,
-    mut reader: R,
-    mut writer: W,
-    options: &DecompressionOptions,
-) -> Result<StreamSummary>
+/// Request of the coder to the task that owns the reader and the writer.
+enum Request {
+    /// Write the whole chunk.
+    Write(Vec<u8>),
+    /// Read into the buffer, up to its length, and send it back truncated to the bytes
+    /// read. An empty buffer means the end of the input.
+    Read(Vec<u8>),
+}
+
+/// Runs `coder` on Tokio's blocking thread pool, serving its reads from `reader` and its
+/// writes to `writer`, and flushes `writer` once `coder` has succeeded.
+///
+/// The requests of `coder` are served in order, so the output that it has produced is
+/// written before it gets more input, like in the synchronous pipeline. Serving stops at
+/// the first I/O error, which is returned without waiting for `coder`: its next read or
+/// write then fails, as it does when the returned future is dropped, and `coder` is
+/// dropped on its blocking thread.
+///
+/// # Errors
+///
+/// Returns the I/O errors of `reader` and `writer`, or the error returned by `coder`.
+///
+/// # Panics
+///
+/// Panics if called outside of a Tokio runtime, and resumes the panics of `coder`.
+async fn run_coder<R, W, T, F>(mut reader: R, mut writer: W, coder: F) -> Result<T>
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
+    T: Send + 'static,
+    F: FnOnce(ChannelReader, ChannelWriter) -> Result<T> + Send + 'static,
 {
-    loop {
-        let outcome = session.run(options)?;
-        if outcome.written > 0 {
-            writer
-                .write_all(session.output_chunk(outcome.written))
-                .await?;
-            session.record_output(outcome.written);
-        }
+    let (request_tx, mut request_rx) = mpsc::channel(OUTPUT_QUEUE_DEPTH);
+    let (input_tx, input_rx) = mpsc::channel(1);
+    let input = ChannelReader {
+        requests: request_tx.clone(),
+        input: input_rx,
+        buffer: Vec::new(),
+    };
+    let output = ChannelWriter {
+        requests: request_tx,
+    };
+    let worker = tokio::task::spawn_blocking(move || coder(input, output));
 
-        match outcome.action {
-            RunAction::Continue => {}
-            RunAction::Finished => {
-                writer.flush().await?;
-                return Ok(session.summary());
-            }
-            RunAction::Read(mode) => {
-                let read = {
-                    let buffer = session.read_buffer_mut(options, mode)?;
-                    read_retrying_async(&mut reader, buffer).await?
-                };
-                session.commit_read(options, mode, read)?;
+    // The requests end once `coder` has returned and dropped its senders.
+    while let Some(request) = request_rx.recv().await {
+        match request {
+            Request::Write(chunk) => writer.write_all(&chunk).await?,
+            Request::Read(mut buffer) => {
+                let read = read_retrying_async(&mut reader, &mut buffer).await?;
+                buffer.truncate(read);
+                if input_tx.send(buffer).await.is_err() {
+                    break;
+                }
             }
         }
     }
+
+    // Make the remaining reads and writes of `coder` fail instead of waiting for requests
+    // that are no longer served.
+    drop(request_rx);
+    drop(input_tx);
+
+    let value = match worker.await {
+        Ok(result) => result?,
+        Err(err) => match err.try_into_panic() {
+            Ok(payload) => std::panic::resume_unwind(payload),
+            // The runtime is shutting down and has dropped `coder` before running it.
+            Err(err) => return Err(io::Error::other(err).into()),
+        },
+    };
+    writer.flush().await?;
+    Ok(value)
+}
+
+/// Input of a coder running on the blocking thread pool, read by the task that owns the
+/// reader.
+struct ChannelReader {
+    requests: mpsc::Sender<Request>,
+    input: mpsc::Receiver<Vec<u8>>,
+    /// Buffer of the previous read, reused by the next one.
+    buffer: Vec<u8>,
+}
+
+impl io::Read for ChannelReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        // The previous read has truncated the buffer, so this only zeroes the bytes that
+        // it didn't fill; the rest are overwritten by the next read.
+        let mut buffer = std::mem::take(&mut self.buffer);
+        buffer.resize(buf.len(), 0);
+        self.requests
+            .blocking_send(Request::Read(buffer))
+            .map_err(|_| disconnected())?;
+
+        let buffer = self.input.blocking_recv().ok_or_else(disconnected)?;
+        let read = buffer.len();
+        buf[..read].copy_from_slice(&buffer);
+        self.buffer = buffer;
+        Ok(read)
+    }
+}
+
+/// Output of a coder running on the blocking thread pool, written by the task that owns
+/// the writer.
+struct ChannelWriter {
+    requests: mpsc::Sender<Request>,
+}
+
+impl io::Write for ChannelWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.requests
+            .blocking_send(Request::Write(buf.to_vec()))
+            .map_err(|_| disconnected())?;
+        Ok(buf.len())
+    }
+
+    /// Does nothing: the task that owns the writer flushes it once the coder has succeeded.
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Returns the error of the reads and writes of a coder whose requests are no longer
+/// served, because the future was dropped or has returned an I/O error.
+fn disconnected() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::BrokenPipe,
+        "the async pipeline no longer serves the coder",
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use std::num::{NonZeroU64, NonZeroUsize};
+    use std::pin::Pin;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{mpsc as std_mpsc, Arc};
+    use std::task::{Context, Poll};
     use std::time::Duration;
 
+    use tokio::io::ReadBuf;
+
     use crate::config::{DecodeMode, DecompressionStatus, UnknownInputPolicy};
-    use crate::error::BackendError;
+    use crate::error::{BackendError, Error};
     use crate::io::tests::InterruptingReader;
     use crate::options::{
         lzma1::Lzma1Options, Compression, CompressionOptions, DecompressionOptions, Flags,
         IntegrityCheck,
     };
     use crate::pipeline::tests::{
-        pseudo_random_text, FailingReader, SlowReader, CRC32_CHECK_XZ, EMPTY_SAMPLE, HELLO_WORLD,
-        LARGE_SAMPLE, SAMPLE, TIMEOUT_BLOCK_SIZE, TIMEOUT_SAMPLE_SIZE, UNSUPPORTED_CHECK_XZ,
+        pseudo_random_text, FailingReader, FailingWriter, SlowReader, CRC32_CHECK_XZ, EMPTY_SAMPLE,
+        HELLO_WORLD, LARGE_SAMPLE, SAMPLE, TIMEOUT_BLOCK_SIZE, TIMEOUT_SAMPLE_SIZE,
+        UNSUPPORTED_CHECK_XZ,
     };
     use crate::threading::Threading;
 
@@ -1167,5 +1298,239 @@ mod tests {
                 "chunk size {chunk_size}"
             );
         }
+    });
+
+    /// A reader that repeats its data forever and never waits, so that a pipeline that
+    /// doesn't yield to the executor never lets it run anything else.
+    struct EndlessReader {
+        data: Vec<u8>,
+        pos: usize,
+    }
+
+    impl EndlessReader {
+        fn new(data: Vec<u8>) -> Self {
+            Self { data, pos: 0 }
+        }
+    }
+
+    impl AsyncRead for EndlessReader {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            let start = self.pos;
+            let len = buf.remaining().min(self.data.len() - start);
+            buf.put_slice(&self.data[start..start + len]);
+            self.pos = (start + len) % self.data.len();
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    /// A writer that discards its input and never waits.
+    struct DiscardingWriter;
+
+    impl AsyncWrite for DiscardingWriter {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    /// Runs `operation` on a new current-thread runtime of its own thread, cancels it after
+    /// a short time and drops the runtime, which waits for its blocking threads.
+    ///
+    /// Panics unless the operation was cancelled and its coder has stopped in time.
+    fn assert_cancellation_stops_coder<F>(operation: impl FnOnce() -> F + Send + 'static)
+    where
+        F: std::future::Future,
+    {
+        const CANCEL_AFTER: Duration = Duration::from_millis(200);
+
+        let (done_tx, done_rx) = std_mpsc::channel();
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let cancelled = runtime
+                .block_on(async { tokio::time::timeout(CANCEL_AFTER, operation()).await })
+                .is_err();
+            drop(runtime);
+            let _ = done_tx.send(cancelled);
+        });
+
+        let cancelled = done_rx
+            .recv_timeout(MAX_DURATION)
+            .expect("the cancelled operation didn't stop");
+        assert!(cancelled, "the endless operation finished");
+    }
+
+    // Test that the futures can be spawned on a multi-threaded runtime.
+    #[test]
+    fn futures_are_send() {
+        fn assert_send<T: Send>(_: &T) {}
+
+        let options = CompressionOptions::default();
+        assert_send(&compress_async(SAMPLE, Vec::new(), &options));
+        let options = DecompressionOptions::default();
+        assert_send(&decompress_async(SAMPLE, Vec::new(), &options));
+    }
+
+    // Test that the executor keeps running other tasks while liblzma compresses and
+    // decompresses, even on a current-thread runtime and with I/O that never waits.
+    async_test!(coding_does_not_block_the_executor, {
+        let ticks = Arc::new(AtomicUsize::new(0));
+        let ticker = tokio::spawn({
+            let ticks = Arc::clone(&ticks);
+            async move {
+                loop {
+                    ticks.fetch_add(1, Ordering::Relaxed);
+                    tokio::task::yield_now().await;
+                }
+            }
+        });
+
+        // Without yielding, the coder would let the ticker run 0 times whatever the input
+        // size, so a small input and a fast preset are enough.
+        let input = pseudo_random_text(MB);
+        let mut compressed = Vec::new();
+        let options = CompressionOptions::default().with_level(Compression::Level1);
+        compress_async(input.as_slice(), &mut compressed, &options)
+            .await
+            .unwrap();
+        let ticks_while_compressing = ticks.load(Ordering::Relaxed);
+
+        let mut decompressed = Vec::new();
+        let options = DecompressionOptions::default();
+        decompress_async(compressed.as_slice(), &mut decompressed, &options)
+            .await
+            .unwrap();
+        let ticks_while_decompressing = ticks.load(Ordering::Relaxed) - ticks_while_compressing;
+        ticker.abort();
+
+        assert!(ticks_while_compressing > 0);
+        assert!(ticks_while_decompressing > 0);
+        assert!(decompressed == input);
+    });
+
+    // Test that dropping the future of an endless compression stops the multithreaded
+    // encoder.
+    #[test]
+    fn cancelled_compression_stops_encoder() {
+        assert_cancellation_stops_coder(|| async {
+            let options = CompressionOptions::default()
+                .with_threads(Threading::Exact(2))
+                .with_block_size(NonZeroU64::new(TIMEOUT_BLOCK_SIZE));
+            let input = EndlessReader::new(pseudo_random_text(MB));
+            compress_async(input, DiscardingWriter, &options).await
+        });
+    }
+
+    // Test that dropping the future of an endless decompression stops the multithreaded
+    // decoder.
+    #[test]
+    fn cancelled_decompression_stops_decoder() {
+        let mut compressed = Vec::new();
+        let options = CompressionOptions::default()
+            .with_threads(Threading::Exact(2))
+            .with_block_size(NonZeroU64::new(TIMEOUT_BLOCK_SIZE));
+        crate::pipeline::compress(pseudo_random_text(MB).as_slice(), &mut compressed, &options)
+            .unwrap();
+
+        assert_cancellation_stops_coder(move || async move {
+            let options = DecompressionOptions::default()
+                .with_mode(DecodeMode::Xz)
+                .with_threads(Threading::Exact(2));
+            let input = EndlessReader::new(compressed);
+            decompress_async(input, DiscardingWriter, &options).await
+        });
+    }
+
+    // Test a multithreaded round trip of large input on a multi-threaded runtime.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn multithreaded_round_trip_on_multi_thread_runtime() {
+        let input = pseudo_random_text(TIMEOUT_SAMPLE_SIZE);
+        let mut compressed = Vec::new();
+        let options = CompressionOptions::default()
+            .with_threads(Threading::Exact(4))
+            .with_block_size(NonZeroU64::new(TIMEOUT_BLOCK_SIZE));
+        let compression = tokio::spawn(async move {
+            compress_async(input.as_slice(), &mut compressed, &options)
+                .await
+                .map(|summary| (summary, input, compressed))
+        });
+        let (summary, input, compressed) = tokio::time::timeout(MAX_DURATION, compression)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(summary.bytes_read, input.len() as u64);
+        assert_eq!(summary.bytes_written, compressed.len() as u64);
+
+        let mut decompressed = Vec::new();
+        let options = DecompressionOptions::default()
+            .with_mode(DecodeMode::Xz)
+            .with_threads(Threading::Exact(4));
+        let outcome = tokio::time::timeout(
+            MAX_DURATION,
+            decompress_async(
+                SlowReader::new(&compressed, 4 * KB),
+                &mut decompressed,
+                &options,
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(outcome.bytes_read, compressed.len() as u64);
+        assert_eq!(outcome.bytes_written, input.len() as u64);
+        assert!(decompressed == input);
+    }
+
+    // Test that a write error stops compression and is returned.
+    async_test!(write_errors_are_returned, {
+        let input = pseudo_random_text(MB);
+        let options = CompressionOptions::default();
+        let result = compress_async(input.as_slice(), FailingWriter::new(100), &options).await;
+
+        assert!(
+            matches!(&result, Err(Error::Io(err)) if err.kind() == std::io::ErrorKind::WriteZero),
+            "{result:?}"
+        );
+    });
+
+    // Test that a decoder error is returned once the output decoded before it is written.
+    async_test!(decoder_errors_are_returned_after_partial_output, {
+        let input = pseudo_random_text(MB);
+        let mut compressed = Vec::new();
+        let options = CompressionOptions::default().with_level(Compression::Level1);
+        compress_async(input.as_slice(), &mut compressed, &options)
+            .await
+            .unwrap();
+        let middle = compressed.len() / 2;
+        compressed[middle] ^= 0x55;
+
+        let mut decompressed = Vec::new();
+        let options = DecompressionOptions::default();
+        let result = decompress_async(compressed.as_slice(), &mut decompressed, &options).await;
+
+        assert!(
+            matches!(result, Err(Error::Backend(BackendError::DataError))),
+            "{result:?}"
+        );
+        assert!(!decompressed.is_empty());
+        assert!(decompressed.len() < input.len());
     });
 }

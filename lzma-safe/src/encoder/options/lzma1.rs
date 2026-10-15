@@ -61,6 +61,14 @@ pub struct Lzma1Options {
     raw: liblzma_sys::lzma_options_lzma,
 }
 
+// SAFETY: The only pointers of `lzma_options_lzma` are `preset_dict` and the reserved ones,
+// which are always null here: every constructor zeroes the struct, `lzma_lzma_preset()`
+// only resets `preset_dict` to null, and nothing else sets them. The remaining fields are
+// plain integers, so the options can be moved to and shared with other threads.
+unsafe impl Send for Lzma1Options {}
+// SAFETY: See the `Send` implementation; `&Lzma1Options` only allows reading integers.
+unsafe impl Sync for Lzma1Options {}
+
 impl std::fmt::Debug for Lzma1Options {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Lzma1Options")

@@ -109,7 +109,13 @@ where
     Ok(probe.build_outcome(summary, session.into_unsupported_check_ids()))
 }
 
-fn decompress_stream<R, W>(
+/// Drives `session` over the input of `reader` until the end of the decoded data, writing
+/// the decoded output to `writer`.
+///
+/// # Errors
+///
+/// Returns the decoder errors and the I/O errors of `reader` and `writer`.
+pub(super) fn decompress_stream<R, W>(
     session: &mut DecoderSession,
     mut reader: R,
     mut writer: W,
