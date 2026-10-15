@@ -8,7 +8,12 @@ use std::ffi::OsStr;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+
+#[path = "build/config.rs"]
+mod config;
+
+use config::{Target, Threading};
 
 /// Feature macros required for liblzma functionality
 ///
@@ -116,6 +121,7 @@ impl Version {
     }
 
     /// Parse a version string (e.g., "5.4.1", "5.6.0alpha", "5.4.1-123-g456")
+    #[cfg(feature = "pkg-config")]
     fn parse(raw: &str) -> Result<Self, String> {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
@@ -219,6 +225,9 @@ struct VulnerableCommit {
 }
 
 /// Known vulnerable git commits that should be avoided
+///
+/// The prefixes are commit hashes (`git rev-parse vX.Y.Z^{commit}`), not tag
+/// object hashes, because they are compared against `git rev-parse HEAD`.
 const VULNERABLE_COMMITS: &[VulnerableCommit] = &[
     VulnerableCommit {
         prefix: "2d7d862e3ffa",
@@ -226,7 +235,7 @@ const VULNERABLE_COMMITS: &[VulnerableCommit] = &[
         note: "xz 5.6.0 release tarball shipped with a backdoor; avoid building from this commit",
     },
     VulnerableCommit {
-        prefix: "1b7a78738112",
+        prefix: "fd1b975b7851",
         cve: "CVE-2024-3094",
         note: "xz 5.6.1 release tarball shipped with a backdoor; avoid building from this commit",
     },
@@ -236,7 +245,6 @@ fn main() {
     // Set up cargo rebuild triggers
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=lzma.h");
-    println!("cargo:rerun-if-changed=xz/src/liblzma/api/lzma/version.h");
     println!("cargo:rerun-if-env-changed=LIBLZMA_SYS_ALLOW_UNSAFE");
     println!("cargo:rerun-if-env-changed=LIBLZMA_SYS_FORCE_LOCAL");
 
@@ -250,41 +258,60 @@ fn run() -> Result<(), String> {
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR not set by Cargo"));
     let manifest_dir =
         PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR not set by Cargo"));
-    let allow_unsafe = env::var_os("LIBLZMA_SYS_ALLOW_UNSAFE").is_some();
-    let force_local = env::var_os("LIBLZMA_SYS_FORCE_LOCAL").is_some();
+    let allow_unsafe = env_flag("LIBLZMA_SYS_ALLOW_UNSAFE");
+    let force_local = env_flag("LIBLZMA_SYS_FORCE_LOCAL");
 
-    let patches = PatchSet::discover(Path::new("patches"))?;
+    // Cargo treats a missing path as permanently stale, so only watch the
+    // directories that exist. Directories are scanned recursively. The
+    // `patches` directory ships with the crate; if it is deleted, patches
+    // added to a recreated directory are not noticed until the build script
+    // reruns for another reason.
+    for watched in ["patches", "xz/src"] {
+        if manifest_dir.join(watched).exists() {
+            println!("cargo:rerun-if-changed={watched}");
+        }
+    }
 
-    let mut include_paths = Vec::new();
-    let mut use_system_headers = false;
+    let patches = PatchSet::discover(&manifest_dir.join("patches"))?;
 
     // Try system liblzma first, unless patches are present or forced local build
-    if patches.is_empty() && !force_local {
-        match try_system_liblzma(allow_unsafe)? {
-            Some(system) => {
-                include_paths = system.include_paths;
-                use_system_headers = true;
-            }
-            None => {
-                println!("cargo:warning=pkg-config did not yield a safe liblzma; trying vendored sources");
-            }
-        }
-    } else if !patches.is_empty() {
+    let system = if !patches.is_empty() {
         println!("cargo:warning=patches detected; forcing vendored liblzma build");
-    }
+        None
+    } else if force_local {
+        None
+    } else {
+        let system = try_system_liblzma(allow_unsafe)?;
+        if system.is_none() {
+            println!(
+                "cargo:warning=pkg-config did not yield a safe liblzma; trying vendored sources"
+            );
+        }
+        system
+    };
 
-    // Fall back to vendored build if system library wasn't suitable
-    if include_paths.is_empty() {
-        let vendored = build_vendored_liblzma(&out_dir, &manifest_dir, &patches, allow_unsafe)?;
-        include_paths = vendored.include_paths;
-        use_system_headers = false;
-    }
+    // Fall back to vendored build if system library wasn't suitable. The
+    // system include path list may legitimately be empty (e.g. headers in
+    // /usr/include), so it cannot be used to detect a missing library.
+    #[cfg_attr(not(feature = "bindgen"), allow(unused_variables))]
+    let (include_paths, use_system_headers) = match system {
+        Some(system) => (system.include_paths, true),
+        None => {
+            let vendored = build_vendored_liblzma(&out_dir, &manifest_dir, &patches, allow_unsafe)?;
+            (vendored.include_paths, false)
+        }
+    };
 
     // Generate bindings if the feature is enabled
     #[cfg(feature = "bindgen")]
     generate_bindings(&out_dir, &include_paths, use_system_headers);
 
     Ok(())
+}
+
+/// Read a boolean switch from the environment (see [`config::flag_enabled`])
+fn env_flag(name: &str) -> bool {
+    config::flag_enabled(env::var_os(name).as_deref())
 }
 
 /// Attempt to use system-installed liblzma via pkg-config
@@ -334,22 +361,73 @@ fn try_system_liblzma(_allow_unsafe: bool) -> Result<Option<SystemLibrary>, Stri
 }
 
 /// Apply patches and validate version information
+///
+/// Returns the root of the XZ Utils tree to build from. Without patches this
+/// is the vendored checkout itself. With patches, the checkout's `src/`
+/// directory (the only part that is compiled) is copied to `OUT_DIR` and
+/// patched there, so the source tree is never modified and every build
+/// starts from pristine sources.
 fn prepare_vendored_sources(
+    out_dir: &Path,
     manifest_dir: &Path,
     patches: &PatchSet,
     allow_unsafe: bool,
-) -> Result<VersionInfo, String> {
-    // Apply patches if any are present
-    if !patches.is_empty() {
-        patches.apply(manifest_dir)?;
+) -> Result<(PathBuf, VersionInfo), String> {
+    let vendored_dir = manifest_dir.join("xz");
+    let staged_dir = out_dir.join("xz");
+
+    // Drop the copy left by an earlier build, patched or not.
+    if staged_dir.exists() {
+        fs::remove_dir_all(&staged_dir).map_err(|err| {
+            format!(
+                "unable to remove stale patched sources at {}: {err}",
+                staged_dir.display()
+            )
+        })?;
     }
 
+    let xz_root = if patches.is_empty() {
+        vendored_dir.clone()
+    } else {
+        copy_source_tree(&vendored_dir.join("src"), &staged_dir.join("src"))?;
+        patches.apply(&staged_dir)?;
+        staged_dir
+    };
+
     // Read and validate version information
-    let version_info = read_vendored_version(manifest_dir)?;
+    let version_info = read_vendored_version(&xz_root, &vendored_dir)?;
     ensure_version_safe(&version_info.version, allow_unsafe, "vendored liblzma")?;
     ensure_commit_safe(version_info.git_commit.as_deref(), allow_unsafe)?;
 
-    Ok(version_info)
+    Ok((xz_root, version_info))
+}
+
+/// Recursively copy a directory of the XZ Utils source tree
+fn copy_source_tree(from: &Path, to: &Path) -> Result<(), String> {
+    fs::create_dir_all(to)
+        .map_err(|err| format!("unable to create directory {}: {err}", to.display()))?;
+
+    for entry in
+        fs::read_dir(from).map_err(|err| format!("failed to read {}: {err}", from.display()))?
+    {
+        let entry =
+            entry.map_err(|err| format!("failed to access entry in {}: {err}", from.display()))?;
+        let source = entry.path();
+        let target = to.join(entry.file_name());
+        if source.is_dir() {
+            copy_source_tree(&source, &target)?;
+        } else {
+            fs::copy(&source, &target).map_err(|err| {
+                format!(
+                    "unable to copy {} to {}: {err}",
+                    source.display(),
+                    target.display()
+                )
+            })?;
+        }
+    }
+
+    Ok(())
 }
 
 /// Configure cargo linking for static liblzma
@@ -383,22 +461,20 @@ fn configure_build_features(build: &mut cc::Build) {
 }
 
 /// Add source files to the build
-fn add_source_files(build: &mut cc::Build, manifest_dir: &Path) -> Result<(), String> {
-    let liblzma_src = manifest_dir.join("xz/src/liblzma");
-    for source in collect_liblzma_sources(&liblzma_src)? {
+fn add_source_files(build: &mut cc::Build, xz_root: &Path, target: &Target) -> Result<(), String> {
+    let liblzma_src = xz_root.join("src/liblzma");
+    for source in collect_liblzma_sources(&liblzma_src, target.threading())? {
         build.file(source);
     }
 
-    let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
-    let target_env = env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
-    if target_arch == "x86" && target_env != "msvc" {
+    if target.arch == "x86" && target.env != "msvc" {
         let check_dir = liblzma_src.join("check");
         build
             .file(check_dir.join("crc32_x86.S"))
             .file(check_dir.join("crc64_x86.S"));
     }
 
-    let xz_common = manifest_dir.join("xz/src/common");
+    let xz_common = xz_root.join("src/common");
     build
         .file(xz_common.join("tuklib_physmem.c"))
         .file(xz_common.join("tuklib_cpucores.c"));
@@ -407,33 +483,65 @@ fn add_source_files(build: &mut cc::Build, manifest_dir: &Path) -> Result<(), St
 }
 
 /// Configure target-specific settings
-fn configure_target_specific(build: &mut cc::Build) {
-    let target_family = env::var("CARGO_CFG_TARGET_FAMILY").unwrap_or_default();
+fn configure_target_specific(build: &mut cc::Build, target: &Target) {
+    match target.threading() {
+        Threading::Posix => {
+            build.define("MYTHREAD_POSIX", "1");
+            build.flag_if_supported("-pthread");
+        }
+        Threading::Vista => {
+            build.define("MYTHREAD_VISTA", "1");
+        }
+        Threading::None => {}
+    }
 
-    if target_family == "unix" {
-        build.define("MYTHREAD_POSIX", "1");
-        build.flag_if_supported("-pthread");
+    if target.links_libpthread() {
         println!("cargo:rustc-link-lib=pthread");
     }
 }
 
-/// Configure architecture-specific feature to enable optimizations
-fn configure_cpu_features(build: &mut cc::Build) {
-    let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
-    let target_env = env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
+/// Select how tuklib detects the amount of RAM and the number of CPU cores
+///
+/// Upstream's configure and CMake scripts probe for these methods. Without
+/// any `TUKLIB_PHYSMEM_*` / `TUKLIB_CPUCORES_*` macro, `lzma_physmem()` and
+/// `lzma_cputhreads()` silently return 0.
+fn configure_hardware_detection(build: &mut cc::Build, target: &Target) {
+    let physmem = target.physmem_method();
+    let cpucores = target.cpucores_method();
 
-    if target_env != "msvc" {
+    for method in physmem.into_iter().chain(cpucores) {
+        build.define(method, "1");
+    }
+
+    if cpucores == Some("TUKLIB_CPUCORES_SYSCTL") {
+        build.define("HAVE_SYS_PARAM_H", "1");
+    }
+
+    // Keep tuklib symbols out of the global namespace, like upstream does.
+    build.define("TUKLIB_SYMBOL_PREFIX", "lzma_");
+}
+
+/// Configure architecture-specific feature to enable optimizations
+fn configure_cpu_features(build: &mut cc::Build, target: &Target) {
+    if target.env != "msvc" {
         build.define("HAVE_FUNC_ATTRIBUTE_CONSTRUCTOR", "1");
     }
 
-    match target_arch.as_str() {
+    match target.arch.as_str() {
         "x86_64" | "x86" => {
             build.define("TUKLIB_FAST_UNALIGNED_ACCESS", "1");
             build.define("HAVE___BUILTIN_BSWAPXX", "1");
             build.define("HAVE___BUILTIN_ASSUME_ALIGNED", "1");
             build.define("HAVE_USABLE_CLMUL", "1");
 
-            if target_arch == "x86" && target_env != "msvc" {
+            if target.env != "msvc" {
+                // GCC and Clang ship <cpuid.h>; __get_cpuid() checks that
+                // CPUID exists and preserves EBX under PIC. MSVC uses the
+                // __cpuid() intrinsic instead.
+                build.define("HAVE_CPUID_H", "1");
+            }
+
+            if target.arch == "x86" && target.env != "msvc" {
                 build.define("HAVE_CRC_X86_ASM", "1");
             }
         }
@@ -442,6 +550,10 @@ fn configure_cpu_features(build: &mut cc::Build) {
             build.define("HAVE___BUILTIN_BSWAPXX", "1");
             build.define("HAVE___BUILTIN_ASSUME_ALIGNED", "1");
             build.define("HAVE_ARM64_CRC32", "1");
+
+            if let Some(detection) = target.arm64_crc32_detection() {
+                build.define(detection, "1");
+            }
         }
         "loongarch64" => {
             build.define("TUKLIB_FAST_UNALIGNED_ACCESS", "1");
@@ -454,17 +566,17 @@ fn configure_cpu_features(build: &mut cc::Build) {
 }
 
 /// Add include directories to the build
-fn add_include_directories(build: &mut cc::Build, manifest_dir: &Path) {
+fn add_include_directories(build: &mut cc::Build, xz_root: &Path) {
     build
-        .include(manifest_dir.join("xz/src/common"))
-        .include(manifest_dir.join("xz/src/liblzma/api"))
-        .include(manifest_dir.join("xz/src/liblzma/common"))
-        .include(manifest_dir.join("xz/src/liblzma/lz"))
-        .include(manifest_dir.join("xz/src/liblzma/lzma"))
-        .include(manifest_dir.join("xz/src/liblzma/rangecoder"))
-        .include(manifest_dir.join("xz/src/liblzma/check"))
-        .include(manifest_dir.join("xz/src/liblzma/simple"))
-        .include(manifest_dir.join("xz/src/liblzma/delta"));
+        .include(xz_root.join("src/common"))
+        .include(xz_root.join("src/liblzma/api"))
+        .include(xz_root.join("src/liblzma/common"))
+        .include(xz_root.join("src/liblzma/lz"))
+        .include(xz_root.join("src/liblzma/lzma"))
+        .include(xz_root.join("src/liblzma/rangecoder"))
+        .include(xz_root.join("src/liblzma/check"))
+        .include(xz_root.join("src/liblzma/simple"))
+        .include(xz_root.join("src/liblzma/delta"));
 }
 
 /// Configure package information and compiler flags
@@ -491,18 +603,21 @@ fn build_vendored_liblzma(
     patches: &PatchSet,
     allow_unsafe: bool,
 ) -> Result<VendoredBuild, String> {
-    let version_info = prepare_vendored_sources(manifest_dir, patches, allow_unsafe)?;
+    let (xz_root, version_info) =
+        prepare_vendored_sources(out_dir, manifest_dir, patches, allow_unsafe)?;
 
     configure_linking(out_dir);
 
     let sizeof_size_t = get_sizeof_size_t();
+    let target = Target::from_env();
     let mut build = cc::Build::new();
 
     configure_build_features(&mut build);
-    add_source_files(&mut build, manifest_dir)?;
-    configure_target_specific(&mut build);
-    configure_cpu_features(&mut build);
-    add_include_directories(&mut build, manifest_dir);
+    add_source_files(&mut build, &xz_root, &target)?;
+    configure_target_specific(&mut build, &target);
+    configure_hardware_detection(&mut build, &target);
+    configure_cpu_features(&mut build, &target);
+    add_include_directories(&mut build, &xz_root);
     configure_package_info(&mut build, &version_info, &sizeof_size_t);
 
     match build.try_compile("lzma") {
@@ -510,11 +625,13 @@ fn build_vendored_liblzma(
         Err(err) => return Err(format!("failed to build vendored liblzma: {err}")),
     }
 
+    // Exported to dependents as DEP_LZMA_ROOT and DEP_LZMA_INCLUDE.
+    let api_dir = xz_root.join("src/liblzma/api");
+    println!("cargo:root={}", out_dir.display());
+    println!("cargo:include={}", api_dir.display());
+
     Ok(VendoredBuild {
-        include_paths: vec![manifest_dir
-            .join("xz/src/liblzma/api")
-            .to_string_lossy()
-            .to_string()],
+        include_paths: vec![api_dir.to_string_lossy().to_string()],
     })
 }
 
@@ -530,8 +647,12 @@ fn version_display(info: &VersionInfo) -> String {
 }
 
 /// Read version information from the vendored liblzma headers
-fn read_vendored_version(manifest_dir: &Path) -> Result<VersionInfo, String> {
-    let header_path = Path::new(&manifest_dir).join("xz/src/liblzma/api/lzma/version.h");
+///
+/// The version is taken from the tree that is compiled (`xz_root`), while the
+/// git commit comes from the vendored checkout (`git_dir`), which is the only
+/// copy that carries git metadata.
+fn read_vendored_version(xz_root: &Path, git_dir: &Path) -> Result<VersionInfo, String> {
+    let header_path = xz_root.join("src/liblzma/api/lzma/version.h");
     let header = fs::read_to_string(&header_path).map_err(|err| {
         let mut message = format!(
             "unable to read liblzma version header at {}: {err}",
@@ -555,8 +676,7 @@ fn read_vendored_version(manifest_dir: &Path) -> Result<VersionInfo, String> {
     );
 
     let commit_suffix = parse_define_string(&header, "LZMA_VERSION_COMMIT");
-    let xz_dir = Path::new(&manifest_dir).join("xz");
-    let git_commit = read_git_commit(xz_dir.to_str().unwrap());
+    let git_commit = read_git_commit(git_dir);
 
     Ok(VersionInfo {
         version,
@@ -614,9 +734,11 @@ fn parse_define_string(content: &str, name: &str) -> Option<String> {
 }
 
 /// Read the current git commit hash from a directory
-fn read_git_commit(dir: &str) -> Option<String> {
+fn read_git_commit(dir: &Path) -> Option<String> {
     let status = Command::new("git")
-        .args(["-C", dir, "rev-parse", "HEAD"])
+        .arg("-C")
+        .arg(dir)
+        .args(["rev-parse", "HEAD"])
         .output()
         .ok()?;
     if !status.status.success() {
@@ -716,7 +838,6 @@ impl PatchSet {
         for entry in entries {
             let entry = entry.map_err(|err| format!("error reading patches directory: {err}"))?;
             let path = entry.path();
-            println!("cargo:rerun-if-changed={}", path.display());
 
             if entry
                 .file_type()
@@ -738,21 +859,30 @@ impl PatchSet {
         self.files.is_empty()
     }
 
-    /// Apply all patches in order
-    fn apply(&self, manifest_dir: &Path) -> Result<(), String> {
-        let xz_dir = Path::new(&manifest_dir).join("xz");
+    /// Apply all patches in order to the XZ Utils tree at `xz_dir`
+    ///
+    /// The tree is expected to be a pristine copy of the checkout's `src/`
+    /// directory, so patches may only modify files below it. The `--forward` only serves
+    /// to make `patch` fail instead of prompting when a patch looks reversed
+    /// or already applied. Patch paths are absolute because `-d` changes the
+    /// working directory before `-i` is resolved.
+    fn apply(&self, xz_dir: &Path) -> Result<(), String> {
         for patch in &self.files {
             println!("cargo:warning=applying patch {}", patch.display());
             let status = Command::new("patch")
                 .args(["--forward", "-p1", "-d"])
-                .arg(&xz_dir)
+                .arg(xz_dir)
                 .arg("-i")
                 .arg(patch)
+                .stdin(Stdio::null())
                 .status()
                 .map_err(|err| format!("failed to invoke patch for {}: {err}", patch.display()))?;
 
             if !status.success() {
-                return Err(format!("patch {} failed", patch.display()));
+                return Err(format!(
+                    "patch {} failed (patches may only modify files under xz/src)",
+                    patch.display()
+                ));
             }
         }
         Ok(())
@@ -767,7 +897,7 @@ fn is_patch_file(path: &Path) -> bool {
     )
 }
 
-fn collect_liblzma_sources(base: &Path) -> Result<Vec<PathBuf>, String> {
+fn collect_liblzma_sources(base: &Path, threading: Threading) -> Result<Vec<PathBuf>, String> {
     let mut files = Vec::new();
     gather_c_sources(base, &mut files)?;
 
@@ -776,7 +906,7 @@ fn collect_liblzma_sources(base: &Path) -> Result<Vec<PathBuf>, String> {
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or_default();
-        !matches!(
+        let excluded = matches!(
             name,
             "crc32_tablegen.c"
                 | "crc64_tablegen.c"
@@ -785,7 +915,12 @@ fn collect_liblzma_sources(base: &Path) -> Result<Vec<PathBuf>, String> {
                 | "price_tablegen.c"
                 | "crc32_small.c"
                 | "crc64_small.c"
-        )
+        );
+        // The multithreaded coders and their output queue need mythread
+        // primitives, so upstream only builds them when threading is enabled.
+        let needs_threads = name.ends_with("_mt.c") || name == "outqueue.c";
+        let unsupported = needs_threads && threading == Threading::None;
+        !excluded && !unsupported
     });
 
     files.sort();
@@ -809,12 +944,55 @@ fn gather_c_sources(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
     Ok(())
 }
 
+/// Cargo rebuild triggers for bindings generated from the vendored headers
+///
+/// Like `bindgen::CargoCallbacks`, but included files below `OUT_DIR` are
+/// not reported: those are the patched copies, which are rewritten on every
+/// build, so tracking their timestamps would make Cargo rerun the build
+/// script every time. Their originals are tracked via `xz/src` and the
+/// patches themselves.
+#[cfg(feature = "bindgen")]
+#[derive(Debug)]
+struct VendoredHeaderCallbacks {
+    out_dir: PathBuf,
+}
+
+#[cfg(feature = "bindgen")]
+impl bindgen::callbacks::ParseCallbacks for VendoredHeaderCallbacks {
+    fn include_file(&self, filename: &str) {
+        if !Path::new(filename).starts_with(&self.out_dir) {
+            println!("cargo:rerun-if-changed={filename}");
+        }
+    }
+
+    fn read_env_var(&self, key: &str) {
+        println!("cargo:rerun-if-env-changed={key}");
+    }
+}
+
 /// Generate Rust bindings for liblzma using bindgen
 #[cfg(feature = "bindgen")]
 fn generate_bindings(out_dir: &Path, include_paths: &[String], use_system_headers: bool) {
+    // The `lzma.h` shim includes the headers of the vendored checkout, which
+    // would bypass patches applied to the copy in OUT_DIR. Vendored builds
+    // therefore parse the API header of the tree that was compiled.
+    let (header, callbacks): (PathBuf, Box<dyn bindgen::callbacks::ParseCallbacks>) =
+        match include_paths.first() {
+            Some(api_dir) if !use_system_headers => (
+                Path::new(api_dir).join("lzma.h"),
+                Box::new(VendoredHeaderCallbacks {
+                    out_dir: out_dir.to_path_buf(),
+                }),
+            ),
+            _ => (
+                PathBuf::from("lzma.h"),
+                Box::new(bindgen::CargoCallbacks::new()),
+            ),
+        };
+
     let mut builder = bindgen::Builder::default()
-        .header("lzma.h")
-        .parse_callbacks(Box::new(bindgen::CargoCallbacks::new()))
+        .header(header.to_string_lossy())
+        .parse_callbacks(callbacks)
         // Allow only liblzma symbols
         .allowlist_function("lzma_.*")
         .allowlist_type("lzma_.*")

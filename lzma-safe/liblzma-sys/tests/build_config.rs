@@ -1,0 +1,226 @@
+//! Target-specific configuration chosen by the build script
+//!
+//! Only the host target is actually compiled, so the choices for other
+//! targets are checked here against what upstream's build scripts select.
+
+use std::ffi::OsStr;
+
+#[allow(dead_code)]
+#[path = "../build/config.rs"]
+mod config;
+
+use config::{Target, Threading};
+
+/// Build a target description from `target_os`, `target_vendor`,
+/// `target_arch` and a comma-separated `target_family` list
+fn target(os: &str, vendor: &str, arch: &str, families: &str) -> Target {
+    Target {
+        os: os.to_string(),
+        vendor: vendor.to_string(),
+        arch: arch.to_string(),
+        families: families.split(',').map(ToString::to_string).collect(),
+        ..Target::default()
+    }
+}
+
+fn linux() -> Target {
+    target("linux", "unknown", "x86_64", "unix")
+}
+
+fn android() -> Target {
+    target("android", "unknown", "aarch64", "unix")
+}
+
+fn macos() -> Target {
+    target("macos", "apple", "aarch64", "unix")
+}
+
+fn windows() -> Target {
+    target("windows", "pc", "x86_64", "windows")
+}
+
+fn emscripten() -> Target {
+    target("emscripten", "unknown", "wasm32", "unix,wasm")
+}
+
+#[test]
+fn flag_is_off_when_unset_empty_or_zero() {
+    assert!(!config::flag_enabled(None));
+    assert!(!config::flag_enabled(Some(OsStr::new(""))));
+    assert!(!config::flag_enabled(Some(OsStr::new("0"))));
+}
+
+#[test]
+fn flag_is_on_for_other_values() {
+    for value in ["1", "yes", "00", "true"] {
+        assert!(config::flag_enabled(Some(OsStr::new(value))), "{value}");
+    }
+}
+
+#[test]
+fn windows_uses_native_threads_without_libpthread() {
+    let windows = windows();
+    assert_eq!(windows.threading(), Threading::Vista);
+    assert!(!windows.links_libpthread());
+
+    let mingw = Target {
+        env: "gnu".to_string(),
+        ..windows
+    };
+    assert_eq!(mingw.threading(), Threading::Vista);
+}
+
+#[test]
+fn unix_uses_posix_threads() {
+    for unix in [
+        linux(),
+        macos(),
+        target("freebsd", "unknown", "x86_64", "unix"),
+    ] {
+        assert_eq!(unix.threading(), Threading::Posix, "{}", unix.os);
+        assert!(unix.links_libpthread(), "{}", unix.os);
+    }
+}
+
+#[test]
+fn android_does_not_link_libpthread() {
+    let android = android();
+    assert_eq!(android.threading(), Threading::Posix);
+    assert!(!android.links_libpthread());
+}
+
+#[test]
+fn emscripten_needs_atomics_for_threads() {
+    let plain = emscripten();
+    assert_eq!(plain.threading(), Threading::None);
+    assert!(!plain.links_libpthread());
+
+    let atomics = Target {
+        features: vec!["atomics".to_string(), "bulk-memory".to_string()],
+        ..emscripten()
+    };
+    assert_eq!(atomics.threading(), Threading::Posix);
+}
+
+#[test]
+fn targets_without_an_os_family_have_no_threads() {
+    let wasi = target("wasi", "unknown", "wasm32", "wasm");
+    assert_eq!(wasi.threading(), Threading::None);
+
+    let bare = target("none", "unknown", "aarch64", "");
+    assert_eq!(bare.threading(), Threading::None);
+}
+
+#[test]
+fn physmem_uses_sysconf_where_available() {
+    for os in [
+        "linux",
+        "android",
+        "freebsd",
+        "netbsd",
+        "openbsd",
+        "dragonfly",
+        "solaris",
+        "illumos",
+        "haiku",
+        "hurd",
+        "fuchsia",
+        "emscripten",
+    ] {
+        let candidate = target(os, "unknown", "x86_64", "unix");
+        assert_eq!(
+            candidate.physmem_method(),
+            Some("TUKLIB_PHYSMEM_SYSCONF"),
+            "{os}"
+        );
+    }
+    assert_eq!(macos().physmem_method(), Some("TUKLIB_PHYSMEM_SYSCONF"));
+}
+
+#[test]
+fn physmem_on_aix_uses_its_own_method() {
+    let aix = target("aix", "ibm", "powerpc64", "unix");
+    assert_eq!(aix.physmem_method(), Some("TUKLIB_PHYSMEM_AIX"));
+}
+
+#[test]
+fn physmem_has_no_method_where_tuklib_detects_the_os_or_none_exists() {
+    // Windows, Cygwin and QNX are detected by tuklib itself; Redox and
+    // VxWorks lack `_SC_PHYS_PAGES`.
+    for candidate in [
+        windows(),
+        target("cygwin", "pc", "x86_64", "unix"),
+        target("nto", "pc", "x86_64", "unix"),
+        target("redox", "unknown", "x86_64", "unix"),
+        target("vxworks", "wrs", "x86_64", "unix"),
+    ] {
+        assert_eq!(candidate.physmem_method(), None, "{}", candidate.os);
+    }
+}
+
+#[test]
+fn cpucores_follows_upstream_preference() {
+    assert_eq!(
+        linux().cpucores_method(),
+        Some("TUKLIB_CPUCORES_SCHED_GETAFFINITY")
+    );
+    assert_eq!(
+        android().cpucores_method(),
+        Some("TUKLIB_CPUCORES_SCHED_GETAFFINITY")
+    );
+    assert_eq!(
+        target("freebsd", "unknown", "x86_64", "unix").cpucores_method(),
+        Some("TUKLIB_CPUCORES_CPUSET")
+    );
+    for candidate in [
+        macos(),
+        target("ios", "apple", "aarch64", "unix"),
+        target("netbsd", "unknown", "x86_64", "unix"),
+        target("openbsd", "unknown", "x86_64", "unix"),
+        target("dragonfly", "unknown", "x86_64", "unix"),
+    ] {
+        assert_eq!(
+            candidate.cpucores_method(),
+            Some("TUKLIB_CPUCORES_SYSCTL"),
+            "{}",
+            candidate.os
+        );
+    }
+    for os in ["solaris", "illumos", "haiku", "nto", "redox", "aix"] {
+        assert_eq!(
+            target(os, "unknown", "x86_64", "unix").cpucores_method(),
+            Some("TUKLIB_CPUCORES_SYSCONF"),
+            "{os}"
+        );
+    }
+}
+
+#[test]
+fn cpucores_has_no_method_where_tuklib_detects_the_os_or_none_exists() {
+    for candidate in [
+        windows(),
+        target("cygwin", "pc", "x86_64", "unix"),
+        target("vxworks", "wrs", "x86_64", "unix"),
+    ] {
+        assert_eq!(candidate.cpucores_method(), None, "{}", candidate.os);
+    }
+}
+
+#[test]
+fn arm64_crc32_detection_matches_upstream_probes() {
+    assert_eq!(android().arm64_crc32_detection(), Some("HAVE_GETAUXVAL"));
+    assert_eq!(
+        target("linux", "unknown", "aarch64", "unix").arm64_crc32_detection(),
+        Some("HAVE_GETAUXVAL")
+    );
+    assert_eq!(
+        target("freebsd", "unknown", "aarch64", "unix").arm64_crc32_detection(),
+        Some("HAVE_ELF_AUX_INFO")
+    );
+    assert_eq!(macos().arm64_crc32_detection(), Some("HAVE_SYSCTLBYNAME"));
+    assert_eq!(windows().arm64_crc32_detection(), None);
+    assert_eq!(
+        target("openbsd", "unknown", "aarch64", "unix").arm64_crc32_detection(),
+        None
+    );
+}

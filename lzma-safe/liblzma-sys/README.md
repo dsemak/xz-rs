@@ -38,11 +38,14 @@ Environment variables
 - `LIBLZMA_SYS_ALLOW_UNSAFE` – override the CVE guard rails. Use only when
   applying out-of-tree fixes to a vulnerable upstream release.
 
+The two `LIBLZMA_SYS_*` switches are off when unset, empty, or `0`; any other
+value turns them on.
+
 Build flow in a nutshell
 ------------------------
 
-1. **Detect patches:** Any file in `patches/` makes the build pick the vendored
-   lib unconditionally (patches are applied with `patch --forward`).
+1. **Detect patches:** Any `.patch`/`.diff` file in `patches/` makes the build
+   pick the vendored lib unconditionally (see "Working with patches").
 2. **Choose liblzma implementation:**
    - With `pkg-config` enabled and no patches, probe the system library.
    - Reject versions covering known CVEs.
@@ -53,6 +56,10 @@ Build flow in a nutshell
 4. **Binding generation:** When the `bindgen` feature is active, regenerate
    bindings using the include paths discovered above; otherwise
    `src/lzma_bindings.rs` is used verbatim.
+
+Vendored builds export `DEP_LZMA_ROOT` (the build output directory) and
+`DEP_LZMA_INCLUDE` (the liblzma API headers that were compiled) to the build
+scripts of dependent crates.
 
 Tracked CVEs
 ------------
@@ -82,10 +89,18 @@ The `scripts/` directory contains small helpers to keep common workflows tidy:
 Working with patches
 --------------------
 
-Drop `.diff` or `.patch` files into the `patches/` directory. They are applied
-in sorted order at build time with `patch --forward` (so re-running the build is
-idempotent). Because patches force the vendored build path, the compiled
-library always reflects your modifications.
+Drop `.diff` or `.patch` files into the `patches/` directory. At build time the
+`xz/src/` directory, the only part of the checkout that is compiled, is copied
+into Cargo's `OUT_DIR` and the patches are applied there in sorted order with
+`patch -p1` from the copy's root (paths look like `a/src/liblzma/...`). The
+vendored sources are never modified and every rebuild starts from a pristine
+tree; a patch that touches files outside `src/` fails the build. Because
+patches force the vendored build path, the compiled library and the generated
+bindings always reflect your modifications. Adding, removing, or editing a
+patch triggers a rebuild. Keep the `patches/` directory itself in place: if it
+is missing when the build script runs, Cargo is not told to watch it and
+patches added later are only picked up once the build script reruns for
+another reason (e.g. after `cargo clean -p liblzma-sys`).
 
 Updating XZ Utils
 -----------------
