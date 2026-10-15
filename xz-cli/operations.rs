@@ -1,6 +1,7 @@
 //! Compression and decompression operations for XZ CLI.
 
 use std::io;
+use std::num::NonZeroU64;
 use std::path::Path;
 
 use xz_core::{
@@ -8,8 +9,9 @@ use xz_core::{
     file_info,
     options::lzma1::Lzma1Options,
     options::{
-        BcjOptions, Compression, CompressionOptions, DecompressionOptions, DeltaOptions,
-        FilterConfig, FilterOptions, FilterType, Flags, LzmaOptions, MemlimitAdjustment,
+        default_mt_memlimit, BcjOptions, Compression, CompressionOptions, DecompressionOptions,
+        DeltaOptions, FilterConfig, FilterOptions, FilterType, Flags, LzmaOptions,
+        MemlimitAdjustment,
     },
     pipeline::{compress, decompress},
     ratio, Error as CoreError, UnknownInputPolicy,
@@ -48,12 +50,21 @@ fn xz_message_from_core_error(err: &CoreError) -> String {
 /// A broken pipe is kept as [`Error::WriteCodedOutput`] instead, so that it can be handled
 /// like upstream `xz` and `xzdec` do. Only writing to standard output can fail with it, as
 /// output files are regular files and reading never does.
+///
+/// Errors about the memory usage limit keep the required memory and the limit, which
+/// upstream reports on a second line (see [`Error::detail`]).
 fn diagnostic_from_core_error(err: CoreError, to_error: fn(String) -> Error) -> DiagnosticCause {
     match err {
         CoreError::Io(source) if source.kind() == io::ErrorKind::BrokenPipe => {
             DiagnosticCause::from(Error::WriteCodedOutput {
                 source: IoErrorNoCode::new(source),
             })
+        }
+        CoreError::MemlimitTooLow {
+            required, limit, ..
+        } => DiagnosticCause::from(Error::MemlimitTooLow { required, limit }),
+        CoreError::MemlimitExceeded { required, limit } => {
+            DiagnosticCause::from(Error::MemlimitExceeded { required, limit })
         }
         err => DiagnosticCause::from(to_error(xz_message_from_core_error(&err))),
     }
@@ -411,8 +422,10 @@ fn build_compression_options(config: &CliConfig) -> Result<CompressionOptions> {
 /// [`CompressionOptions::with_memlimit`]), a warning about each change is printed to stderr
 /// unless `--quiet` is used. Like upstream, the warnings don't affect the exit status.
 ///
-/// Nothing is checked unless compressing. Invalid options are not reported here but when
-/// compressing each file.
+/// When decompressing or testing `--format=raw` data, the memory usage of the raw decoder is
+/// checked against the limit for decompression instead, as upstream does too. Nothing is
+/// checked in other modes. Invalid options are not reported here but when processing each
+/// file.
 ///
 /// # Parameters
 ///
@@ -423,8 +436,13 @@ fn build_compression_options(config: &CliConfig) -> Result<CompressionOptions> {
 ///
 /// Returns [`Error::MemlimitTooLow`] if the settings cannot be adjusted to meet the limit.
 pub fn check_compression_settings(config: &CliConfig, program: &str) -> Result<()> {
-    if config.mode != crate::config::OperationMode::Compress {
-        return Ok(());
+    match config.mode {
+        crate::config::OperationMode::Compress => {}
+        crate::config::OperationMode::List => return Ok(()),
+        _ if config.format == xz_core::config::DecodeMode::Raw => {
+            return check_raw_decompression_settings(config);
+        }
+        _ => return Ok(()),
     }
     let Ok(options) = build_compression_options(config) else {
         return Ok(());
@@ -453,6 +471,23 @@ pub fn check_compression_settings(config: &CliConfig, program: &str) -> Result<(
         }
     }
     result
+}
+
+/// Checks the memory usage of the raw decoder against the memory usage limit for
+/// decompression, see [`check_compression_settings`].
+fn check_raw_decompression_settings(config: &CliConfig) -> Result<()> {
+    let Ok(options) = build_raw_decompression_options(config) else {
+        return Ok(());
+    };
+    match options.validate() {
+        Err(CoreError::MemlimitTooLow {
+            required, limit, ..
+        }) => Err(DiagnosticCause::from(Error::MemlimitTooLow {
+            required,
+            limit,
+        })),
+        _ => Ok(()),
+    }
 }
 
 /// Returns the warning upstream `xz` prints about `adjustment` made to meet `limit`.
@@ -550,14 +585,25 @@ fn emit_decompress_summary(config: &CliConfig, bytes_read: u64, bytes_written: u
     }
 }
 
-/// Apply `--memlimit` to decompression options when a nonzero limit is configured.
-fn apply_memlimit(mut options: DecompressionOptions, config: &CliConfig) -> DecompressionOptions {
-    if let Some(memory_limit) = config.memory_limit {
-        if let Some(limit) = std::num::NonZeroU64::new(memory_limit) {
-            options = options.with_memlimit(limit);
-        }
-    }
+/// Apply the memory usage limits of decompression like upstream `xz` does.
+///
+/// `--memlimit-decompress` is the hard limit that makes decompression fail in every format,
+/// and there is none if it is unset or zero. The multi-threaded `.xz` decoder uses fewer
+/// threads to stay within `--memlimit-mt-decompress`, or within its default (see
+/// [`default_mt_memlimit`]) if it is unset or zero, capped to the hard limit.
+fn apply_memlimit(options: DecompressionOptions, config: &CliConfig) -> DecompressionOptions {
+    let hard_limit = config
+        .memory_limit
+        .and_then(NonZeroU64::new)
+        .unwrap_or(NonZeroU64::MAX);
+    let mt_limit = config
+        .mt_memory_limit
+        .and_then(NonZeroU64::new)
+        .or_else(|| NonZeroU64::new(default_mt_memlimit()))
+        .map_or(hard_limit, |limit| limit.min(hard_limit));
     options
+        .with_memlimit(mt_limit)
+        .with_memlimit_stop(Some(hard_limit))
 }
 
 /// Apply `--threads` to decompression options (skipped for LZMA streams).
@@ -600,12 +646,8 @@ fn build_decoder_flags(config: &CliConfig) -> Flags {
     flags
 }
 
-/// Decompress a raw LZMA stream (no container framing).
-fn decompress_raw(
-    input: &mut impl io::Read,
-    output: &mut impl io::Write,
-    config: &CliConfig,
-) -> Result<()> {
+/// Build the decompression options of a raw LZMA stream (no container framing).
+fn build_raw_decompression_options(config: &CliConfig) -> Result<DecompressionOptions> {
     let Some(raw_lzma1) = config.lzma1.as_deref() else {
         return Err(DiagnosticCause::from(Error::InvalidOption {
             message: "--format=raw requires --lzma1 filter options".into(),
@@ -614,11 +656,20 @@ fn decompress_raw(
 
     let lzma1 = build_lzma1_options(raw_lzma1, Compression::default())?;
 
-    let mut options = DecompressionOptions::default()
+    let options = DecompressionOptions::default()
         .with_mode(config.format)
         .with_raw_lzma1_options(Some(lzma1));
 
-    options = apply_memlimit(options, config);
+    Ok(apply_memlimit(options, config))
+}
+
+/// Decompress a raw LZMA stream (no container framing).
+fn decompress_raw(
+    input: &mut impl io::Read,
+    output: &mut impl io::Write,
+    config: &CliConfig,
+) -> Result<()> {
+    let options = build_raw_decompression_options(config)?;
 
     let outcome = decompress(input, output, &options)
         .map_err(|e| diagnostic_from_core_error(e, |message| Error::Decompression { message }))?;

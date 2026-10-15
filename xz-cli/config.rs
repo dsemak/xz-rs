@@ -53,6 +53,9 @@ pub struct CliConfig {
     pub compression_memory_limit: Option<u64>,
     /// Memory limit for decompression
     pub memory_limit: Option<u64>,
+    /// Memory limit for multi-threaded decompression, which only limits the number of
+    /// threads (`--memlimit-mt-decompress`). `None` or zero means the default.
+    pub mt_memory_limit: Option<u64>,
     /// Use extreme compression
     pub extreme: bool,
     /// File format to use
@@ -102,6 +105,7 @@ impl Default for CliConfig {
             threads: None,
             compression_memory_limit: None,
             memory_limit: None,
+            mt_memory_limit: None,
             extreme: false,
             format: DecodeMode::Auto,
             check: IntegrityCheck::Crc64,

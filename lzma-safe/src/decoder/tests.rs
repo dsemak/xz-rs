@@ -138,7 +138,7 @@ fn decoder_configuration_accessors_and_mt() {
 
     let decoder = Decoder::new_mt(options, Stream::default()).unwrap();
 
-    assert_eq!(decoder.memlimit(), memlimit);
+    assert_eq!(decoder.memlimit(), memlimit_stop);
     assert!(decoder.flags().is_no_check());
     assert!(decoder.flags().is_ignore_check());
     assert_eq!(decoder.threads(), threads);
@@ -475,4 +475,132 @@ fn decoder_does_not_retain_previous_input() {
     }
 
     assert_eq!(output, data);
+}
+
+/// Memory usage limit far below what the level 6 preset (8 MiB dictionary) needs.
+const TINY_MEMLIMIT: u64 = 1024;
+
+/// Feeds `input` to `decoder` with [`Action::Finish`] until it finishes.
+///
+/// Decoding resumes at [`Decoder::total_in`], so this also continues decoding after an error.
+fn finish_decoding(decoder: &mut Decoder, input: &[u8]) -> crate::Result<Vec<u8>> {
+    let mut output = Vec::new();
+    let mut chunk = vec![0u8; 4096];
+    while !decoder.is_finished() {
+        let pos = usize::try_from(decoder.total_in()).unwrap();
+        let (_, written) = decoder.process(&input[pos..], &mut chunk, Action::Finish)?;
+        output.extend_from_slice(&chunk[..written]);
+    }
+    Ok(output)
+}
+
+/// Test that the memory usage limit of [`Stream::mt_decoder`] makes decoding fail like the
+/// limit of the single-threaded decoder does, instead of only limiting the threads.
+#[test]
+fn mt_decoder_enforces_memlimit() {
+    let compressed = compress_xz(TEST_DATA_PRIMARY);
+    let mut decoder = Stream::default()
+        .mt_decoder(TINY_MEMLIMIT, Flags::empty(), 2)
+        .unwrap();
+
+    let err = finish_decoding(&mut decoder, &compressed).unwrap_err();
+
+    assert_eq!(err, Error::MemLimitError);
+    assert_eq!(decoder.memlimit(), TINY_MEMLIMIT);
+    assert!(decoder.memusage() > TINY_MEMLIMIT);
+}
+
+/// Test that a low soft limit of the multithreaded decoder only reduces the number of threads
+/// while the hard limit allows decoding.
+#[test]
+fn mt_decoder_soft_memlimit_does_not_fail() {
+    let compressed = compress_xz(TEST_DATA_PRIMARY);
+    let options = Options {
+        threads: 2,
+        ..Default::default()
+    }
+    .with_memlimit(TINY_MEMLIMIT)
+    .with_memlimit_stop(u64::MAX);
+    let mut decoder = Decoder::new_mt(options, Stream::default()).unwrap();
+
+    let output = finish_decoding(&mut decoder, &compressed).unwrap();
+
+    assert_eq!(output, TEST_DATA_PRIMARY);
+    assert_eq!(decoder.memlimit(), u64::MAX);
+}
+
+/// Test that the hard limit of the multithreaded decoder makes decoding fail.
+#[test]
+fn mt_decoder_hard_memlimit_fails() {
+    let compressed = compress_xz(TEST_DATA_PRIMARY);
+    let options = Options {
+        threads: 2,
+        ..Default::default()
+    }
+    .with_memlimit(TINY_MEMLIMIT)
+    .with_memlimit_stop(TINY_MEMLIMIT);
+    let mut decoder = Decoder::new_mt(options, Stream::default()).unwrap();
+
+    let err = finish_decoding(&mut decoder, &compressed).unwrap_err();
+
+    assert_eq!(err, Error::MemLimitError);
+}
+
+/// Test that decoding continues after [`Error::MemLimitError`] once the limit is raised to
+/// the reported memory usage.
+#[test]
+fn decoder_set_memlimit_continues_after_memlimit_error() {
+    let compressed = compress_xz(TEST_DATA_PRIMARY);
+    let mut decoder = Stream::default()
+        .decoder(TINY_MEMLIMIT, Flags::empty())
+        .unwrap();
+
+    let err = finish_decoding(&mut decoder, &compressed).unwrap_err();
+    assert_eq!(err, Error::MemLimitError);
+    let required = decoder.memusage();
+    assert!(required > TINY_MEMLIMIT);
+
+    assert_eq!(
+        decoder.set_memlimit(TINY_MEMLIMIT / 2),
+        Err(Error::MemLimitError)
+    );
+    assert_eq!(decoder.memlimit(), TINY_MEMLIMIT);
+
+    decoder.set_memlimit(required).unwrap();
+    assert_eq!(decoder.memlimit(), required);
+    let output = finish_decoding(&mut decoder, &compressed).unwrap();
+
+    assert_eq!(output, TEST_DATA_PRIMARY);
+    assert_eq!(decoder.memusage(), 0);
+    assert_eq!(decoder.set_memlimit(u64::MAX), Err(Error::ProgError));
+}
+
+/// Test that the raw decoder enforces its memory usage limit.
+#[test]
+fn raw_decoder_enforces_memlimit() {
+    use crate::encoder::options::{
+        raw_decoder_memusage, FilterConfig, FilterOptions, FilterType, Lzma1Options, LzmaOptions,
+    };
+
+    let lzma1 = Lzma1Options::from_preset(Compression::Level6).unwrap();
+    let required = raw_decoder_memusage(&[FilterConfig {
+        filter_type: FilterType::Lzma1,
+        options: Some(FilterOptions::Lzma(LzmaOptions::from(&lzma1))),
+    }])
+    .unwrap();
+    // The level 6 preset uses an 8 MiB dictionary.
+    assert!(required > 8 << 20);
+
+    let err = RawDecoder::new_lzma1(
+        required - 1,
+        Flags::empty(),
+        lzma1.clone(),
+        Stream::default(),
+    )
+    .err();
+    assert_eq!(err, Some(Error::MemLimitError));
+
+    let decoder =
+        RawDecoder::new_lzma1(required, Flags::empty(), lzma1, Stream::default()).unwrap();
+    assert_eq!(decoder.memlimit(), required);
 }

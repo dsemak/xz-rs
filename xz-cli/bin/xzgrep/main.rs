@@ -6,6 +6,7 @@
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::io;
+use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::process::{self, Command, Stdio};
 
@@ -236,9 +237,11 @@ fn run_grep_on_stdin(
         return Err("internal error: missing grep stdin pipe".to_string());
     };
 
+    // Like `xz -cdfqQ` that upstream runs, there is no memory usage limit.
     let options = DecompressionOptions::default()
         .with_mode(DecodeMode::Auto)
         .with_flags(Flags::CONCATENATED)
+        .with_memlimit_stop(Some(NonZeroU64::MAX))
         .with_unknown_input_policy(UnknownInputPolicy::Passthrough);
 
     let decompression = pipeline::decompress(&mut *input, &mut child_stdin, &options);
@@ -326,6 +329,8 @@ fn run_grep_on_compressed_file(
     let mut options = DecompressionOptions::default();
     options = options.with_mode(DecodeMode::Auto);
     options = options.with_flags(Flags::CONCATENATED);
+    // Like `xz -cdfqQ` that upstream runs, there is no memory usage limit.
+    options = options.with_memlimit_stop(Some(NonZeroU64::MAX));
 
     // Stream decompression into grep's stdin.
     let decompression = pipeline::decompress(&mut *input, &mut child_stdin, &options);

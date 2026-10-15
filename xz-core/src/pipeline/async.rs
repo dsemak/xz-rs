@@ -669,8 +669,16 @@ mod tests {
         let result = decompress_async(compressed.as_slice(), &mut decompressed, &options).await;
 
         // Should fail due to memory limit
-        assert!(result.is_err());
-        matches!(result.unwrap_err(), crate::error::Error::Backend(_));
+        assert!(
+            matches!(
+                result,
+                Err(crate::error::Error::MemlimitExceeded {
+                    limit: MEMORY_LIMIT,
+                    ..
+                })
+            ),
+            "{result:?}"
+        );
     });
 
     // Test error handling - threading with unsupported mode

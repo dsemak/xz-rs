@@ -84,3 +84,36 @@ add_test!(stdin_passthrough_uncompressed, async {
     assert!(out.status.success());
     assert!(out.stdout.contains("hello world"));
 });
+
+// Decompression has no memory usage limit, like the `xz -cdfqQ` that upstream runs.
+add_test!(decompression_has_no_memory_limit, async {
+    const FILE: &str = "big-dict.lzma";
+
+    let mut fixture = Fixture::with_file("stdin-anchor.txt", b"anchor");
+    let compressed = fixture
+        .run_with_stdin_raw(
+            BinaryType::cargo("xz"),
+            &["--format=lzma", "-0", "-c"],
+            b"hello world\n",
+        )
+        .await;
+    assert!(compressed.status.success());
+    let mut compressed = compressed.stdout_raw;
+    // Declare a 384 MiB dictionary, the smallest size above the 256 MiB default limit of
+    // `xz-core` that the `.lzma` decoder accepts. The decoder needs to allocate
+    // (but not to use) it to decode the data.
+    compressed[1..5].copy_from_slice(&(384u32 << 20).to_le_bytes());
+    std::fs::write(fixture.path(FILE), &compressed).unwrap();
+
+    let out = fixture
+        .run_cargo("xzgrep", &["hello", &fixture.path(FILE)])
+        .await;
+    assert!(out.status.success(), "{}", out.stderr);
+    assert!(out.stdout.contains("hello world"));
+
+    let out = fixture
+        .run_with_stdin_raw(BinaryType::cargo("xzgrep"), &["hello", "-"], &compressed)
+        .await;
+    assert!(out.status.success(), "{}", out.stderr);
+    assert!(out.stdout.contains("hello world"));
+});

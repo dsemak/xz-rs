@@ -4,7 +4,7 @@ use std::num::{NonZeroU64, NonZeroUsize};
 use std::time::Duration;
 
 use lzma_safe::decoder::options::{Flags as DecoderFlags, Options as DecoderMtOptions};
-use lzma_safe::encoder::options::Options as EncoderMtOptions;
+use lzma_safe::encoder::options::{raw_decoder_memusage, Options as EncoderMtOptions};
 use lzma_safe::{AloneEncoder, Decoder, Encoder, RawDecoder, RawEncoder, Stream};
 
 pub use lzma_safe::decoder::options::Flags;
@@ -20,12 +20,12 @@ pub mod lzma1 {
 
 use crate::config::DecodeMode;
 use crate::config::{EncodeFormat, UnknownInputPolicy};
-use crate::error::{Error, Result};
+use crate::error::{BackendError, Error, Result};
 use crate::threading::{sanitize_threads, Threading};
 
 mod memlimit;
 
-pub use memlimit::MemlimitAdjustment;
+pub use memlimit::{default_mt_memlimit, MemlimitAdjustment};
 
 const DEFAULT_INPUT_BUFFER: usize = 64 * 1024;
 const DEFAULT_OUTPUT_BUFFER: usize = 64 * 1024;
@@ -119,6 +119,20 @@ impl BuiltDecoder {
         match self {
             BuiltDecoder::Standard(dec) => dec.is_finished(),
             BuiltDecoder::Raw(dec) => dec.is_finished(),
+        }
+    }
+
+    /// Converts an error returned by [`Self::process`] into the crate error.
+    ///
+    /// [`BackendError::MemLimitError`] becomes [`Error::MemlimitExceeded`] with the memory
+    /// usage the decoder needs, which upstream `xz` reports after the error.
+    pub(crate) fn error(&self, err: BackendError) -> Error {
+        match (self, err) {
+            (BuiltDecoder::Standard(dec), BackendError::MemLimitError) => Error::MemlimitExceeded {
+                required: dec.memusage(),
+                limit: dec.memlimit(),
+            },
+            _ => Error::Backend(err),
         }
     }
 }
@@ -460,9 +474,14 @@ impl DecompressionOptions {
 
     /// Sets the soft memory limit for decompression.
     ///
-    /// This is the preferred memory limit. When exceeded during multi-threaded
-    /// decompression, the decoder will fall back to using fewer threads or
-    /// single-threaded operation to reduce memory usage.
+    /// This is the preferred memory limit of multi-threaded decompression
+    /// ([`DecodeMode::Xz`]): when exceeded, the decoder falls back to using fewer threads
+    /// or single-threaded operation to reduce memory usage. It never makes decompression
+    /// fail by itself, apart from being the hard limit too when
+    /// [`Self::with_memlimit_stop`] is `None`. Single-threaded decompression uses only the
+    /// hard limit.
+    ///
+    /// The default is 256 MiB.
     #[must_use]
     pub fn with_memlimit(mut self, limit: NonZeroU64) -> Self {
         self.memlimit = limit;
@@ -471,11 +490,15 @@ impl DecompressionOptions {
 
     /// Sets the hard memory limit for decompression.
     ///
-    /// If memory usage exceeds this limit, decompression will fail immediately
-    /// with an error. This provides a hard boundary against memory exhaustion attacks.
+    /// If memory usage exceeds this limit, decompression fails with
+    /// [`Error::MemlimitExceeded`] in every decode mode. This provides a hard boundary
+    /// against memory exhaustion attacks. In [`DecodeMode::Raw`], the memory usage of the
+    /// filter chain is known in advance, so building the decoder fails with
+    /// [`Error::MemlimitTooLow`] instead, like upstream `xz` does.
     ///
-    /// If `None` (default), the hard limit equals the soft limit. The hard limit
-    /// must be greater than or equal to the soft limit.
+    /// If `None` (default), the hard limit equals the soft limit (see
+    /// [`Self::with_memlimit`]). The hard limit must be greater than or equal to the soft
+    /// limit. Use [`NonZeroU64::MAX`] to disable the hard limit.
     #[must_use]
     pub fn with_memlimit_stop(mut self, limit: Option<NonZeroU64>) -> Self {
         self.memlimit_stop = limit;
@@ -560,6 +583,21 @@ impl DecompressionOptions {
         self
     }
 
+    /// Checks the options by building a decoder without decoding anything.
+    ///
+    /// In [`DecodeMode::Raw`], this includes checking the memory usage of the filter chain
+    /// against the hard memory usage limit (see [`Self::with_memlimit_stop`]), like upstream
+    /// `xz` does before decoding any raw data.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error that decompressing with these options fails with before decoding
+    /// any input, e.g. [`Error::InvalidOption`] for invalid limits or
+    /// [`Error::MemlimitTooLow`] if the raw decoder needs more memory than allowed.
+    pub fn validate(&self) -> Result<()> {
+        self.build_decoder().map(drop)
+    }
+
     pub(crate) fn build_decoder(&self) -> Result<BuiltDecoder> {
         let memlimit = self.memlimit.get();
         let memlimit_stop = self
@@ -585,7 +623,7 @@ impl DecompressionOptions {
                     }
                 }
 
-                Decoder::new_auto(memlimit, self.flags, stream)
+                Decoder::new_auto(memlimit_stop, self.flags, stream)
                     .map(BuiltDecoder::Standard)
                     .map_err(Error::from)
             }
@@ -618,7 +656,7 @@ impl DecompressionOptions {
                     }
                 }
 
-                Decoder::new_alone(memlimit, stream)
+                Decoder::new_alone(memlimit_stop, stream)
                     .map(BuiltDecoder::Standard)
                     .map_err(Error::from)
             }
@@ -637,9 +675,22 @@ impl DecompressionOptions {
                         "raw decode mode requires explicit LZMA1 filter options".into(),
                     )
                 })?;
-                RawDecoder::new_lzma1(memlimit, self.flags, lzma1, stream)
+                let filters = [FilterConfig {
+                    filter_type: FilterType::Lzma1,
+                    options: Some(FilterOptions::Lzma(LzmaOptions::from(&lzma1))),
+                }];
+                RawDecoder::new_lzma1(memlimit_stop, self.flags, lzma1, stream)
                     .map(BuiltDecoder::Raw)
-                    .map_err(Error::from)
+                    .map_err(|err| match err {
+                        // Like upstream `xz`, the memory usage of the raw decoder is checked
+                        // before decoding anything, with the requirement in the error.
+                        BackendError::MemLimitError => Error::MemlimitTooLow {
+                            required: raw_decoder_memusage(&filters).unwrap_or(u64::MAX),
+                            limit: memlimit_stop,
+                            adjustments: Vec::new(),
+                        },
+                        err => Error::from(err),
+                    })
             }
         }
     }

@@ -18,6 +18,8 @@ pub use raw::RawDecoder;
 pub struct Decoder {
     /// Decoder configuration options (threads, memlimit, flags, etc.).
     options: Options,
+    /// Memory usage limit that makes decoding fail when exceeded.
+    memlimit: u64,
     /// Underlying LZMA stream. `None` if decoding is finished or stream is dropped.
     stream: Option<Stream>,
     /// Total number of bytes read from input so far.
@@ -58,6 +60,7 @@ impl Decoder {
 
         Ok(Decoder {
             options,
+            memlimit,
             stream: Some(stream),
             total_in: 0,
             total_out: 0,
@@ -96,6 +99,7 @@ impl Decoder {
 
         Ok(Decoder {
             options,
+            memlimit,
             stream: Some(stream),
             total_in: 0,
             total_out: 0,
@@ -132,12 +136,16 @@ impl Decoder {
         Ok(Decoder {
             stream: Some(stream),
             options,
+            memlimit,
             total_in: 0,
             total_out: 0,
         })
     }
 
     /// Creates a new multi-threaded LZMA decoder with the specified options.
+    ///
+    /// Decoding fails with [`crate::Error::MemLimitError`] only if the memory usage exceeds
+    /// [`Options::memlimit_stop`]; [`Options::memlimit`] merely limits the number of threads.
     ///
     /// # Parameters
     ///
@@ -161,6 +169,7 @@ impl Decoder {
         crate::ffi::lzma_stream_decoder_mt(&options, &mut stream)?;
 
         Ok(Decoder {
+            memlimit: options.memlimit_stop,
             options,
             stream: Some(stream),
             total_in: 0,
@@ -303,9 +312,43 @@ impl Decoder {
         self.total_out
     }
 
-    /// Memory limit passed to the decoder.
+    /// Memory usage limit that makes decoding fail with [`crate::Error::MemLimitError`] when
+    /// exceeded: the `memlimit` of the single-threaded decoders or
+    /// [`Options::memlimit_stop`] of the multi-threaded one.
     pub fn memlimit(&self) -> u64 {
-        self.options.memlimit
+        self.memlimit
+    }
+
+    /// Changes the memory usage limit returned by [`Self::memlimit`].
+    ///
+    /// Like liblzma, a limit of `0` is treated as `1`.
+    ///
+    /// After [`crate::Error::MemLimitError`], decoding can be continued by raising the limit
+    /// to at least [`Self::memusage`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::MemLimitError`] if the new limit is lower than the current
+    /// memory usage, in which case the limit is not changed.
+    /// Returns [`crate::Error::ProgError`] if decoding has already finished.
+    pub fn set_memlimit(&mut self, memlimit: u64) -> Result<()> {
+        let Some(stream) = self.stream.as_mut() else {
+            return Err(crate::Error::ProgError);
+        };
+        // liblzma replaces 0 with 1, so that 0 cannot be mistaken for "no limit".
+        let memlimit = memlimit.max(1);
+        crate::ffi::lzma_memlimit_set(memlimit, stream)?;
+        self.memlimit = memlimit;
+        Ok(())
+    }
+
+    /// Memory usage of the decoder in bytes.
+    ///
+    /// After [`crate::Error::MemLimitError`], this is the amount of memory that would have been
+    /// needed to continue decoding, which upstream `xz` reports to the user. Returns `0` once
+    /// decoding has finished.
+    pub fn memusage(&self) -> u64 {
+        self.stream.as_ref().map_or(0, crate::ffi::lzma_memusage)
     }
 
     /// Flags configured for decoding.

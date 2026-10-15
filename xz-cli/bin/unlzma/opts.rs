@@ -108,6 +108,7 @@ impl UnlzmaOpts {
             threads: self.threads,
             compression_memory_limit: None,
             memory_limit: self.memory,
+            mt_memory_limit: self.memory,
             extreme: false,
             format: xz_core::config::DecodeMode::Lzma,
             check: xz_core::options::IntegrityCheck::None,

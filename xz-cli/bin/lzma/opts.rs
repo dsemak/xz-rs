@@ -124,6 +124,14 @@ pub struct LzmaOpts {
     )]
     pub memlimit_decompress: Option<u64>,
 
+    /// Memory usage limit for multi-threaded decompression
+    #[arg(
+        long = "memlimit-mt-decompress",
+        value_name = "LIMIT",
+        value_parser = parse_memory_limit
+    )]
+    pub memlimit_mt_decompress: Option<u64>,
+
     /// Disable automatic memory limit adjustment
     #[arg(long = "no-adjust")]
     pub no_adjust: bool,
@@ -200,6 +208,7 @@ impl LzmaOpts {
             threads: self.threads,
             compression_memory_limit: self.memlimit_compress.or(self.memory),
             memory_limit: self.memlimit_decompress.or(self.memory),
+            mt_memory_limit: self.memlimit_mt_decompress.or(self.memory),
             extreme: self.extreme,
             format: xz_core::config::DecodeMode::Lzma,
             check: xz_core::options::IntegrityCheck::None,

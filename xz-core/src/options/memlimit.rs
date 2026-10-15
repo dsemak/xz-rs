@@ -210,9 +210,15 @@ fn preset_filters(level: Compression) -> Result<Vec<FilterConfig>> {
     }])
 }
 
-/// Returns the default memory usage limit of the multi-threaded encoder with an automatic
-/// number of threads, a quarter of the physical memory like in upstream `xz`.
-fn default_mt_memlimit() -> u64 {
+/// Returns the default memory usage limit of multi-threaded coding, a quarter of the
+/// physical memory like in upstream `xz`.
+///
+/// Upstream uses it as the limit of the multi-threaded encoder with an automatic number of
+/// threads and as the default of `--memlimit-mt-decompress`, the soft limit of the
+/// multi-threaded decoder (see [`DecompressionOptions::with_memlimit`]).
+///
+/// [`DecompressionOptions::with_memlimit`]: super::DecompressionOptions::with_memlimit
+pub fn default_mt_memlimit() -> u64 {
     let physmem = match lzma_safe::lzma_physmem() {
         0 => ASSUME_RAM,
         physmem => physmem,

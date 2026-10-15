@@ -9,10 +9,14 @@ pub struct Options {
     /// Number of worker threads (1 means single-threaded).
     pub threads: u32,
 
-    /// Soft memory limit; the decoder may fall back to fewer threads when exceeded.
+    /// Soft memory limit of the multithreaded decoder (`memlimit_threading`): the decoder
+    /// uses fewer threads, down to single-threaded decoding, to stay within it. It never
+    /// makes decoding fail and is capped to [`Self::memlimit_stop`] by liblzma.
     pub memlimit: u64,
 
-    /// Hard memory limit that aborts the operation when exceeded.
+    /// Hard memory limit of the multithreaded decoder (`memlimit_stop`): decoding fails with
+    /// [`crate::Error::MemLimitError`] if it cannot stay within it. `u64::MAX` (the default)
+    /// disables the limit.
     pub memlimit_stop: u64,
 
     /// Behavioural flags, see [`Flags`].
@@ -47,10 +51,17 @@ impl std::fmt::Debug for Options {
 }
 
 impl Options {
-    /// Set the soft memory limit in bytes.
+    /// Set the soft memory limit in bytes, see [`Self::memlimit`].
     #[must_use]
     pub fn with_memlimit(mut self, memlimit: u64) -> Self {
         self.memlimit = memlimit;
+        self
+    }
+
+    /// Set the hard memory limit in bytes, see [`Self::memlimit_stop`].
+    #[must_use]
+    pub fn with_memlimit_stop(mut self, memlimit_stop: u64) -> Self {
+        self.memlimit_stop = memlimit_stop;
         self
     }
 

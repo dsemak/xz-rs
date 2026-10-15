@@ -194,3 +194,181 @@ add_test!(quiet_suppresses_adjustment_warnings, async {
     assert_eq!(output.status.code(), Some(0));
     assert!(output.stderr.is_empty());
 });
+
+/// Compresses `data` with our `xz` and `args`.
+async fn compress_with(fixture: &mut Fixture, args: &[&str], data: &[u8]) -> Vec<u8> {
+    let output = fixture
+        .run_with_stdin_raw(BinaryType::cargo("xz"), args, data)
+        .await;
+    assert!(output.status.success(), "{}", output.stderr);
+    output.stdout_raw
+}
+
+// Test that reaching the memory usage limit for decompression is reported with the memory
+// that is required, like upstream.
+add_test!(decompression_limit_reports_required_memory, async {
+    let mut fixture = Fixture::with_file("input", b"");
+    let compressed = compress_with(&mut fixture, &["--format=lzma", "-9", "-c"], b"data").await;
+
+    for (args, limit) in [
+        (&["-dc", "--memlimit-decompress=1KiB"][..], "1024 B"),
+        (&["-dc", "--format=lzma", "--memlimit=3000KiB"], "3 MiB"),
+    ] {
+        let output = fixture
+            .run_cargo_like_upstream("xz", args, &compressed)
+            .await;
+        assert_eq!(output.status.code(), Some(1), "{args:?}");
+        assert!(output.stdout_raw.is_empty(), "{args:?}");
+        assert_eq!(
+            output.stderr,
+            format!(
+                "xz: (stdin): Memory usage limit reached\n\
+                 xz: 65 MiB of memory is required. The limit is {limit}.\n"
+            ),
+            "{args:?}"
+        );
+    }
+});
+
+// Test that the multi-threaded decoder fails at the memory usage limit for decompression
+// instead of only using fewer threads, like upstream.
+add_test!(multi_threaded_decompression_enforces_limit, async {
+    let mut fixture = Fixture::with_file("input", b"");
+    let compressed = compress_with(&mut fixture, &["-T1", "-c"], b"data").await;
+
+    let output = fixture
+        .run_cargo_like_upstream(
+            "xz",
+            &["-dc", "--format=xz", "-T2", "--memlimit-decompress=1KiB"],
+            &compressed,
+        )
+        .await;
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout_raw.is_empty());
+    // The multi-threaded decoder reports only the memory it used before failing.
+    assert_eq!(
+        output.stderr,
+        "xz: (stdin): Memory usage limit reached\n\
+         xz: 1 MiB of memory is required. The limit is 1024 B.\n"
+    );
+
+    let output = fixture
+        .run_cargo_like_upstream(
+            "xz",
+            &["-dc", "--format=xz", "-T2", "--memlimit-decompress=10MiB"],
+            &compressed,
+        )
+        .await;
+    assert!(output.status.success(), "{}", output.stderr);
+    assert_eq!(output.stdout_raw, b"data");
+});
+
+// Test that decompression has no memory usage limit by default, like upstream.
+add_test!(decompression_has_no_limit_by_default, async {
+    let mut fixture = Fixture::with_file("input", b"");
+    let mut compressed = compress_with(&mut fixture, &["--format=lzma", "-0", "-c"], b"data").await;
+    // Declare a 384 MiB dictionary, the smallest size above the 256 MiB default limit of
+    // `xz-core` that the `.lzma` decoder accepts. The decoder needs to allocate (but not to
+    // use) it to decode the data.
+    compressed[1..5].copy_from_slice(&(384u32 << 20).to_le_bytes());
+
+    let output = fixture
+        .run_cargo_like_upstream("xz", &["-dc", "--format=lzma"], &compressed)
+        .await;
+    assert!(output.status.success(), "{}", output.stderr);
+    assert_eq!(output.stdout_raw, b"data");
+});
+
+// Test that the memory usage limit for multi-threaded decompression only limits the number
+// of threads, while `--memlimit` limits multi-threaded decompression too, like upstream.
+add_test!(mt_decompression_limit_does_not_fail_decompression, async {
+    let mut fixture = Fixture::with_file("input", b"");
+    let compressed = compress_with(&mut fixture, &["-T1", "-c"], b"data").await;
+
+    let output = fixture
+        .run_cargo_like_upstream(
+            "xz",
+            &["-dc", "--format=xz", "-T2", "--memlimit-mt-decompress=1KiB"],
+            &compressed,
+        )
+        .await;
+    assert!(output.status.success(), "{}", output.stderr);
+    assert_eq!(output.stdout_raw, b"data");
+
+    let output = fixture
+        .run_cargo_like_upstream(
+            "xz",
+            &[
+                "-dc",
+                "--format=xz",
+                "-T2",
+                "--memlimit-mt-decompress=1KiB",
+                "--memlimit=1KiB",
+            ],
+            &compressed,
+        )
+        .await;
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout_raw.is_empty());
+});
+
+// Test that the memory usage of the raw decoder is checked against the limit for
+// decompression before any file is processed, like upstream.
+add_test!(
+    raw_decompression_limit_is_checked_before_processing_files,
+    async {
+        const FILE_NAME: &str = "input.raw";
+
+        let data = generated_text();
+        let mut fixture = Fixture::with_file("input", b"");
+        let compressed = compress_with(
+            &mut fixture,
+            &["--format=raw", "--lzma1=preset=9", "-c"],
+            &data,
+        )
+        .await;
+        let mut fixture = Fixture::with_file(FILE_NAME, &compressed);
+        let file_path = fixture.path(FILE_NAME);
+
+        let output = fixture
+            .run_cargo(
+                "xz",
+                &[
+                    "-t",
+                    "--format=raw",
+                    "--lzma1=preset=9",
+                    "--memlimit-decompress=1KiB",
+                    &file_path,
+                    &file_path,
+                ],
+            )
+            .await;
+        assert_eq!(output.status.code(), Some(1));
+        assert_eq!(
+            output.stderr,
+            "xz: Memory usage limit is too low for the given filter setup.\n\
+         xz: 65 MiB of memory is required. The limit is 1024 B.\n"
+        );
+
+        let args = ["-dc", "--format=raw", "--lzma1=preset=9"];
+        let output = fixture
+            .run_cargo_like_upstream(
+                "xz",
+                &[&args[..], &["--memlimit=1KiB"]].concat(),
+                &compressed,
+            )
+            .await;
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout_raw.is_empty());
+
+        let output = fixture
+            .run_cargo_like_upstream(
+                "xz",
+                &[&args[..], &["--memlimit=66MiB"]].concat(),
+                &compressed,
+            )
+            .await;
+        assert!(output.status.success(), "{}", output.stderr);
+        assert!(output.stdout_raw == data);
+    }
+);

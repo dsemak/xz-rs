@@ -73,6 +73,15 @@ pub(crate) fn lzma_stream_encoder_mt_memusage(config: &encoder::Options) -> Opti
     (memusage != u64::MAX).then_some(memusage)
 }
 
+/// Calculate the memory usage of a raw decoder filter chain via `lzma_raw_decoder_memusage`,
+/// or `None` if the filter chain is invalid.
+pub(crate) fn lzma_raw_decoder_memusage(filters: &encoder::options::RawFilters) -> Option<u64> {
+    // SAFETY: `filters` is a terminated filter chain whose option buffers stay valid for the
+    // duration of this call.
+    let memusage = unsafe { liblzma_sys::lzma_raw_decoder_memusage(filters.as_ptr()) };
+    (memusage != u64::MAX).then_some(memusage)
+}
+
 /// Calculate the memory usage of a raw encoder filter chain via `lzma_raw_encoder_memusage`,
 /// or `None` if the filter chain is invalid.
 pub(crate) fn lzma_raw_encoder_memusage(filters: &encoder::options::RawFilters) -> Option<u64> {
@@ -440,11 +449,17 @@ pub(crate) fn lzma_easy_decoder_memusage(level: encoder::options::Compression) -
 }
 
 /// Update the runtime memory limit of a decoder stream.
-#[allow(dead_code)]
 pub(crate) fn lzma_memlimit_set(memlimit: u64, stream: &mut Stream) -> Result<()> {
     // SAFETY: The stream is assumed to be valid and initialized by liblzma.
     let ret = unsafe { liblzma_sys::lzma_memlimit_set(stream.lzma_stream(), memlimit) };
     result_from_lzma_ret(ret, ())
+}
+
+/// Query the current memory usage of a coder stream via `lzma_memusage`.
+pub(crate) fn lzma_memusage(stream: &Stream) -> u64 {
+    // SAFETY: The stream is valid; liblzma only reads it and returns 0 if the stream has no
+    // coder that tracks its memory usage.
+    unsafe { liblzma_sys::lzma_memusage(stream.as_lzma_stream()) }
 }
 
 /// Returns `true` if the linked liblzma supports the given check ID.

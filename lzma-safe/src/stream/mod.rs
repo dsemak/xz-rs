@@ -183,6 +183,10 @@ impl Stream {
 
     /// Create a multithreaded decoder with the specified options.
     ///
+    /// `memlimit` is both the limit that decoding fails at and the limit the decoder uses
+    /// fewer threads to stay within, like the `memlimit` of the single-threaded decoders.
+    /// Use [`Decoder::new_mt`] to set the two limits separately.
+    ///
     /// # Parameters
     ///
     /// * `memlimit` - Maximum memory usage for decompression.
@@ -210,6 +214,7 @@ impl Stream {
         let options = decoder::Options {
             threads,
             memlimit,
+            memlimit_stop: memlimit,
             flags,
             ..Default::default()
         };
@@ -308,6 +313,11 @@ impl Stream {
     /// Internal helper exposing the raw `lzma_stream`.
     pub(crate) fn lzma_stream(&mut self) -> &mut liblzma_sys::lzma_stream {
         &mut self.inner
+    }
+
+    /// Internal helper exposing the raw `lzma_stream` for read-only queries.
+    pub(crate) fn as_lzma_stream(&self) -> &liblzma_sys::lzma_stream {
+        &self.inner
     }
 
     /// Finalise the stream by calling into liblzma.

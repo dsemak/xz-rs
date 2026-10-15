@@ -481,10 +481,21 @@ pub enum Error {
     #[error("Invalid memory limit: {0}")]
     InvalidMemoryLimit(String),
 
-    /// The memory usage limit for compression is too low for the compression settings
+    /// The memory usage limit is too low for the compression settings, or for the filter
+    /// chain of raw decompression
     #[error("Memory usage limit is too low for the given filter setup.")]
     MemlimitTooLow {
-        /// Memory usage of the encoder in bytes with the settings closest to the limit
+        /// Memory usage of the encoder in bytes with the settings closest to the limit, or of
+        /// the raw decoder
+        required: u64,
+        /// Memory usage limit in bytes
+        limit: u64,
+    },
+
+    /// The memory usage limit for decompression was reached while decompressing
+    #[error("Memory usage limit reached")]
+    MemlimitExceeded {
+        /// Memory usage of the decoder in bytes when the limit was reached
         required: u64,
         /// Memory usage limit in bytes
         limit: u64,
@@ -561,7 +572,8 @@ impl Error {
     /// any.
     pub fn detail(&self) -> Option<String> {
         match self {
-            Error::MemlimitTooLow { required, limit } => {
+            Error::MemlimitTooLow { required, limit }
+            | Error::MemlimitExceeded { required, limit } => {
                 // Like upstream, the limit is shown in bytes if it is less than one MiB, so
                 // that a forgotten suffix is easy to notice.
                 let limit = if *limit < 1024 * 1024 {

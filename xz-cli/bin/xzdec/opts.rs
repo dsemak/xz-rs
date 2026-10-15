@@ -77,6 +77,7 @@ impl XzDecOpts {
             threads: None,
             compression_memory_limit: None,
             memory_limit: self.memory,
+            mt_memory_limit: None,
             extreme: false,
             format: xz_core::config::DecodeMode::Auto,
             check: xz_core::options::IntegrityCheck::Crc64,

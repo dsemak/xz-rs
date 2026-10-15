@@ -140,6 +140,14 @@ pub struct XzOpts {
     )]
     pub memlimit_decompress: Option<u64>,
 
+    /// Memory usage limit for multi-threaded decompression
+    #[arg(
+        long = "memlimit-mt-decompress",
+        value_name = "LIMIT",
+        value_parser = parse_memory_limit
+    )]
+    pub memlimit_mt_decompress: Option<u64>,
+
     /// Disable automatic memory limit adjustment
     #[arg(long = "no-adjust")]
     pub no_adjust: bool,
@@ -311,6 +319,7 @@ impl XzOpts {
         }
         let memory_limit = self.memlimit_decompress.or(self.memory);
         let compression_memory_limit = self.memlimit_compress.or(self.memory);
+        let mt_memory_limit = self.memlimit_mt_decompress.or(self.memory);
         Ok(CliConfig {
             mode: self.operation_mode(),
             force: self.force,
@@ -323,6 +332,7 @@ impl XzOpts {
             threads: self.threads,
             compression_memory_limit,
             memory_limit,
+            mt_memory_limit,
             extreme: self.extreme,
             format,
             check: self.check_type_for_format(format)?,
@@ -374,6 +384,7 @@ mod tests {
             memlimit_compress: None,
             memory: None,
             memlimit_decompress: None,
+            memlimit_mt_decompress: None,
             no_adjust: false,
             extreme: false,
             format: None,
@@ -462,6 +473,7 @@ mod tests {
             "xz",
             "--memlimit-compress=48MiB",
             "--memlimit-decompress=5MiB",
+            "--memlimit-mt-decompress=3MiB",
             "--no-adjust",
             "--threads=1",
             "file.txt",
@@ -470,6 +482,7 @@ mod tests {
 
         assert_eq!(opts.memlimit_compress, Some(48 * 1024 * 1024));
         assert_eq!(opts.memlimit_decompress, Some(5 * 1024 * 1024));
+        assert_eq!(opts.memlimit_mt_decompress, Some(3 * 1024 * 1024));
         assert!(opts.no_adjust);
         assert_eq!(opts.threads, Some(1));
 
@@ -478,6 +491,7 @@ mod tests {
             .unwrap_or_else(|e| panic!("failed to build config: {e}"));
         assert_eq!(config.compression_memory_limit, Some(48 * 1024 * 1024));
         assert_eq!(config.memory_limit, Some(5 * 1024 * 1024));
+        assert_eq!(config.mt_memory_limit, Some(3 * 1024 * 1024));
         assert!(config.no_adjust);
     }
 
@@ -506,6 +520,7 @@ mod tests {
             .unwrap_or_else(|e| panic!("failed to build config: {e}"));
         assert_eq!(config.compression_memory_limit, Some(1024 * 1024));
         assert_eq!(config.memory_limit, Some(1024 * 1024));
+        assert_eq!(config.mt_memory_limit, Some(1024 * 1024));
     }
 
     /// Test `--lzma2[=OPTS]` is accepted and stored in CLI config.

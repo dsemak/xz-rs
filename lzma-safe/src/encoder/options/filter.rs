@@ -281,6 +281,15 @@ pub fn raw_encoder_memusage(configs: &[FilterConfig]) -> Option<u64> {
     crate::ffi::lzma_raw_encoder_memusage(&prepare_filters(configs))
 }
 
+/// Calculates the memory usage of a raw decoder with the given filter chain.
+///
+/// # Returns
+///
+/// The memory usage in bytes, or `None` if liblzma rejects the filter chain.
+pub fn raw_decoder_memusage(configs: &[FilterConfig]) -> Option<u64> {
+    crate::ffi::lzma_raw_decoder_memusage(&prepare_filters(configs))
+}
+
 /// Prepares a single-filter raw LZMA1 chain using already-validated encoder options.
 pub fn prepare_lzma1_filters(options: &super::Lzma1Options, filter_type: FilterType) -> RawFilters {
     debug_assert!(matches!(

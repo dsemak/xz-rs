@@ -22,7 +22,9 @@ impl RawDecoder {
     ///
     /// # Parameters
     ///
-    /// * `memlimit` - Maximum memory usage for decoding (in bytes).
+    /// * `memlimit` - Maximum memory usage for decoding (in bytes). The raw decoder of liblzma
+    ///   has no memory usage limit, so the memory usage of the filter chain is checked against
+    ///   it here, like upstream `xz` does before decoding raw data.
     /// * `flags` - Decoder behavior flags (see [`options::Flags`]).
     /// * `lzma1` - LZMA1 filter options.
     /// * `stream` - An initialized [`Stream`] for LZMA operations.
@@ -34,6 +36,8 @@ impl RawDecoder {
     /// # Errors
     ///
     /// Returns [`crate::Error::OptionsError`] if the linked liblzma rejects the filter chain.
+    /// Returns [`crate::Error::MemLimitError`] if the filter chain needs more memory than
+    /// `memlimit`.
     pub fn new_lzma1(
         memlimit: u64,
         flags: options::Flags,
@@ -46,6 +50,9 @@ impl RawDecoder {
             ..Default::default()
         };
         let filters = crate::encoder::options::prepare_lzma1_filters(&lzma1, FilterType::Lzma1);
+        if crate::ffi::lzma_raw_decoder_memusage(&filters).is_some_and(|usage| usage > memlimit) {
+            return Err(Error::MemLimitError);
+        }
         crate::ffi::lzma_raw_decoder(&filters, &mut stream)?;
 
         Ok(Self {

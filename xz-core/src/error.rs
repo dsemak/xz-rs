@@ -44,15 +44,28 @@ pub enum Error {
         version: String,
     },
 
-    /// The memory usage limit for compression is too low for the compression settings.
+    /// The memory usage limit is too low for the compression settings, or for the filter
+    /// chain of raw decompression.
     MemlimitTooLow {
-        /// Memory usage of the encoder in bytes with the settings closest to the limit
+        /// Memory usage of the encoder in bytes with the settings closest to the limit, or of
+        /// the raw decoder
         required: u64,
         /// Memory usage limit in bytes
         limit: u64,
-        /// Adjustments made to the settings before the limit turned out to be impossible to
-        /// meet, which upstream `xz` reports before the error
+        /// Adjustments made to the compression settings before the limit turned out to be
+        /// impossible to meet, which upstream `xz` reports before the error
         adjustments: Vec<MemlimitAdjustment>,
+    },
+
+    /// The memory usage limit for decompression was reached while decoding.
+    MemlimitExceeded {
+        /// Memory usage reported by the decoder in bytes when the limit was reached, which
+        /// upstream `xz` reports as the amount of memory required. The multi-threaded
+        /// decoder reports only the memory it has allocated so far, which can be lower than
+        /// the limit.
+        required: u64,
+        /// Memory usage limit in bytes
+        limit: u64,
     },
 
     /// Requested buffer could not be allocated.
@@ -86,6 +99,11 @@ impl fmt::Display for Error {
                 f,
                 "memory usage limit of {limit} bytes is too low for the given filter setup, \
                  {required} bytes are required",
+            ),
+            Error::MemlimitExceeded { required, limit } => write!(
+                f,
+                "memory usage limit of {limit} bytes was reached, the decoder reported a memory \
+                 usage of {required} bytes",
             ),
             Error::AllocationFailed { capacity } => {
                 write!(f, "unable to allocate temporary buffer of {capacity} bytes")

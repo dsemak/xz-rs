@@ -380,21 +380,17 @@ impl DecoderSession {
 
             let consumed = self.consumed;
             let pending_len = self.pending_len;
-            let result = {
-                let Some(decoder) = self.decoder.as_mut() else {
-                    unreachable!("decoder session always retains a decoder")
-                };
-                let input = &self.input[consumed..pending_len];
-                let output = &mut self.output;
-                decoder.process(input, output, Action::Run)
+            let Some(decoder) = self.decoder.as_mut() else {
+                unreachable!("decoder session always retains a decoder")
             };
-            let (used, written) = match result {
+            let input = &self.input[consumed..pending_len];
+            let (used, written) = match decoder.process(input, &mut self.output, Action::Run) {
                 Ok(progress) => progress,
                 Err(BackendError::BufError) => {
                     self.prepare_append_window();
                     return Ok(RunOutcome::new(0, RunAction::Read(ReadMode::Append)));
                 }
-                Err(err) => return Err(err.into()),
+                Err(err) => return Err(decoder.error(err)),
             };
 
             self.consumed += used;
@@ -489,7 +485,9 @@ impl DecoderSession {
                 unreachable!("decoder session always retains a decoder")
             };
             let input = &self.input[self.consumed..self.pending_len];
-            let (used, step_written) = decoder.process(input, &mut self.output, Action::Finish)?;
+            let (used, step_written) = decoder
+                .process(input, &mut self.output, Action::Finish)
+                .map_err(|err| decoder.error(err))?;
             self.consumed += used;
             self.total_in += used as u64;
             written = step_written;

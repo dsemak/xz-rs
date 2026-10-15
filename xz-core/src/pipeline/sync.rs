@@ -148,10 +148,11 @@ mod tests {
     use std::num::{NonZeroU64, NonZeroUsize};
     use std::time::Duration;
 
-    use crate::config::{DecodeMode, DecompressionStatus, UnknownInputPolicy};
+    use crate::config::{DecodeMode, DecompressionStatus, EncodeFormat, UnknownInputPolicy};
     use crate::error::BackendError;
     use crate::options::{
-        Compression, CompressionOptions, DecompressionOptions, Flags, IntegrityCheck,
+        lzma1::Lzma1Options, Compression, CompressionOptions, DecompressionOptions, Flags,
+        IntegrityCheck,
     };
     use crate::pipeline::tests::{
         pseudo_random_text, FailingReader, FailingWriter, SlowReader, EMPTY_SAMPLE, LARGE_SAMPLE,
@@ -594,8 +595,13 @@ mod tests {
         let result = decompress(compressed.as_slice(), &mut decompressed, &options);
 
         // Should fail due to memory limit
-        assert!(result.is_err());
-        matches!(result.unwrap_err(), crate::error::Error::Backend(_));
+        assert!(
+            matches!(
+                result,
+                Err(crate::error::Error::MemlimitExceeded { limit: 1024, .. })
+            ),
+            "{result:?}"
+        );
     }
 
     /// Test error handling - threading with unsupported mode
@@ -889,5 +895,167 @@ mod tests {
             assert!(result.is_ok(), "chunk size {chunk_size}: {result:?}");
             assert_eq!(decompressed, expected, "chunk size {chunk_size}");
         }
+    }
+
+    /// Memory usage limit far below what any decoder needs.
+    const TINY_MEMLIMIT: NonZeroU64 = match NonZeroU64::new(1024) {
+        Some(limit) => limit,
+        None => unreachable!(),
+    };
+
+    /// Compresses [`SAMPLE`] to `format`, using a raw LZMA1 stream for
+    /// [`EncodeFormat::Raw`].
+    fn compress_sample(format: EncodeFormat) -> Vec<u8> {
+        let lzma1 = (format == EncodeFormat::Raw)
+            .then(|| Lzma1Options::from_preset(Compression::Level6).unwrap());
+        let check = if format == EncodeFormat::Xz {
+            IntegrityCheck::Crc64
+        } else {
+            IntegrityCheck::None
+        };
+        let options = CompressionOptions::default()
+            .with_format(format)
+            .with_check(check)
+            .with_lzma1_options(lzma1);
+        let mut compressed = Vec::new();
+        compress(SAMPLE, &mut compressed, &options).unwrap();
+        compressed
+    }
+
+    /// Returns the decompression options of `mode` for input compressed by
+    /// [`compress_sample`].
+    fn sample_decompression_options(mode: DecodeMode) -> DecompressionOptions {
+        let lzma1 = (mode == DecodeMode::Raw)
+            .then(|| Lzma1Options::from_preset(Compression::Level6).unwrap());
+        DecompressionOptions::default()
+            .with_mode(mode)
+            .with_raw_lzma1_options(lzma1)
+    }
+
+    /// The decode modes with the format of the input they decode.
+    const MODES: [(DecodeMode, EncodeFormat); 4] = [
+        (DecodeMode::Auto, EncodeFormat::Xz),
+        (DecodeMode::Xz, EncodeFormat::Xz),
+        (DecodeMode::Lzma, EncodeFormat::Lzma),
+        (DecodeMode::Raw, EncodeFormat::Raw),
+    ];
+
+    /// Test that the soft memory limit never makes decompression fail when the hard limit
+    /// allows it, in any decode mode.
+    #[test]
+    fn sync_soft_memlimit_does_not_fail_decompression() {
+        for (mode, format) in MODES {
+            let compressed = compress_sample(format);
+            let options = sample_decompression_options(mode)
+                .with_threads(Threading::Exact(1))
+                .with_memlimit(TINY_MEMLIMIT)
+                .with_memlimit_stop(Some(NonZeroU64::MAX));
+
+            let mut decompressed = Vec::new();
+            let result = decompress(compressed.as_slice(), &mut decompressed, &options);
+
+            assert!(result.is_ok(), "{mode:?}: {result:?}");
+            assert_eq!(decompressed, SAMPLE, "{mode:?}");
+        }
+    }
+
+    /// Test that the hard memory limit makes decompression fail in every decode mode, with
+    /// the memory usage the decoder needs.
+    #[test]
+    fn sync_hard_memlimit_fails_decompression() {
+        for (mode, format) in MODES {
+            let compressed = compress_sample(format);
+            let options = sample_decompression_options(mode)
+                .with_threads(Threading::Exact(if mode == DecodeMode::Xz { 2 } else { 1 }))
+                .with_memlimit(TINY_MEMLIMIT)
+                .with_memlimit_stop(Some(TINY_MEMLIMIT));
+
+            let mut decompressed = Vec::new();
+            let result = decompress(compressed.as_slice(), &mut decompressed, &options);
+
+            let (Err(crate::error::Error::MemlimitExceeded { required, limit })
+            | Err(crate::error::Error::MemlimitTooLow {
+                required, limit, ..
+            })) = result
+            else {
+                panic!("{mode:?}: expected a memory usage limit error, got {result:?}");
+            };
+            assert_eq!(limit, TINY_MEMLIMIT.get(), "{mode:?}");
+            assert!(required > limit, "{mode:?}: {required} bytes required");
+            assert!(decompressed.is_empty(), "{mode:?}");
+        }
+    }
+
+    /// Test that the soft memory limit is the hard limit too if no hard limit is set.
+    #[test]
+    fn sync_soft_memlimit_is_hard_limit_by_default() {
+        for (mode, format) in MODES {
+            let compressed = compress_sample(format);
+            let options = sample_decompression_options(mode).with_memlimit(TINY_MEMLIMIT);
+
+            let mut decompressed = Vec::new();
+            let result = decompress(compressed.as_slice(), &mut decompressed, &options);
+
+            assert!(
+                matches!(
+                    result,
+                    Err(crate::error::Error::MemlimitExceeded { limit: 1024, .. }
+                        | crate::error::Error::MemlimitTooLow { limit: 1024, .. })
+                ),
+                "{mode:?}: {result:?}"
+            );
+        }
+    }
+
+    /// Test that the raw decoder reports a too low hard memory limit before decoding, with
+    /// the memory usage of the filter chain.
+    #[test]
+    fn sync_raw_memlimit_is_checked_before_decoding() {
+        let options = sample_decompression_options(DecodeMode::Raw)
+            .with_memlimit(TINY_MEMLIMIT)
+            .with_memlimit_stop(Some(TINY_MEMLIMIT));
+
+        let result = options.validate();
+
+        // The level 6 preset uses an 8 MiB dictionary.
+        assert!(
+            matches!(
+                result,
+                Err(crate::error::Error::MemlimitTooLow { required, limit: 1024, .. })
+                    if required > 8 << 20
+            ),
+            "{result:?}"
+        );
+        assert!(sample_decompression_options(DecodeMode::Raw)
+            .validate()
+            .is_ok());
+    }
+
+    /// Test that lzip members are decoded with the hard memory limit.
+    #[test]
+    fn sync_lzip_uses_hard_memlimit() {
+        let input: &[u8] =
+            include_bytes!("../../../lzma-safe/liblzma-sys/xz/tests/files/good-2-v1-v1.lz");
+        let options = DecompressionOptions::default()
+            .with_flags(Flags::CONCATENATED)
+            .with_memlimit(TINY_MEMLIMIT);
+
+        let mut decompressed = Vec::new();
+        let result = decompress(
+            input,
+            &mut decompressed,
+            &options.clone().with_memlimit_stop(Some(NonZeroU64::MAX)),
+        );
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(decompressed, b"Hello\nWorld!\n");
+
+        let result = decompress(input, &mut Vec::new(), &options);
+        assert!(
+            matches!(
+                result,
+                Err(crate::error::Error::MemlimitExceeded { limit: 1024, .. })
+            ),
+            "{result:?}"
+        );
     }
 }
