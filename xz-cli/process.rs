@@ -4,11 +4,11 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use crate::config::{CliConfig, OperationMode, DEFAULT_BUFFER_SIZE};
-use crate::error::{DiagnosticCause, Error, ExitStatus, IoErrorNoCode, Report, Result};
+use crate::error::{DiagnosticCause, Error, ExitStatus, IoErrorNoCode, Report, Result, Warning};
 use crate::format::list::{print_list_totals, ListOutputContext, ListSummary};
 use crate::io::{
-    generate_output_filename, open_input, open_input_file, open_output, open_output_file,
-    SparseFileWriter,
+    copy_attributes, generate_output_filename, open_input, open_input_file, open_output,
+    open_output_file, SparseFileWriter,
 };
 use crate::operations::{compress_file, decompress_file, list_file, list_file_with_context};
 
@@ -65,7 +65,8 @@ pub fn cleanup_input_file(input_path: &Path, config: &CliConfig) -> Result<()> {
 /// 2. Generates the output filename (if needed)
 /// 3. Opens the output destination (file or stdout)
 /// 4. Performs the requested operation (compress/decompress/cat/test)
-/// 5. Cleans up the input file if configured to do so
+/// 5. Copies the owner, permissions and timestamps of the input to the output file
+/// 6. Cleans up the input file if configured to do so
 ///
 /// # Parameters
 ///
@@ -81,7 +82,8 @@ pub fn cleanup_input_file(input_path: &Path, config: &CliConfig) -> Result<()> {
 ///
 /// # Returns
 ///
-/// Returns `Ok(())` if the operation completed successfully.
+/// Returns the non-fatal warnings (e.g. an unsupported integrity check or attributes that
+/// could not be copied to the output file) if the operation completed successfully.
 ///
 /// # Errors
 ///
@@ -93,7 +95,7 @@ pub fn cleanup_input_file(input_path: &Path, config: &CliConfig) -> Result<()> {
 /// - Output file exists and `force` flag is not set
 /// - Compression/decompression operation fails
 /// - Input file removal fails (when cleanup is enabled)
-pub fn process_file(input_path: &Path, config: &CliConfig) -> Result<()> {
+pub fn process_file(input_path: &Path, config: &CliConfig) -> Result<Vec<Warning>> {
     let is_stdin = is_stdin_path(input_path);
 
     if matches!(config.format, xz_core::config::DecodeMode::Raw)
@@ -110,13 +112,10 @@ pub fn process_file(input_path: &Path, config: &CliConfig) -> Result<()> {
         }));
     }
 
-    let input: Box<dyn io::Read> = if is_stdin {
-        open_input(input_path)?
+    let input_file = if is_stdin {
+        None
     } else {
-        Box::new(io::BufReader::with_capacity(
-            DEFAULT_BUFFER_SIZE,
-            open_input_file(input_path, config)?,
-        ))
+        Some(open_input_file(input_path, config)?)
     };
 
     // Determine output path
@@ -141,23 +140,50 @@ pub fn process_file(input_path: &Path, config: &CliConfig) -> Result<()> {
         )?)
     };
 
-    // Open output
-    let output: Box<dyn io::Write> = match (
-        config.mode,
-        config.sparse,
-        config.stdout,
-        output_path.as_deref(),
-    ) {
-        (OperationMode::Decompress, true, false, Some(path)) => {
-            // When decompressing to a file, attempt to create sparse output by seeking over
-            // long zero runs
+    // Open output. When writing to a file, keep a handle to it together with the metadata
+    // the input had before it was read, so that the attributes can be copied once the
+    // output is complete.
+    let mut attributes_target = None;
+    let output: Box<dyn io::Write> = match (config.mode, output_path.as_deref(), &input_file) {
+        (OperationMode::Compress | OperationMode::Decompress, Some(path), Some(input_file)) => {
+            let input_metadata = input_file.metadata().map_err(|source| {
+                DiagnosticCause::from(Error::OpenInput {
+                    source: IoErrorNoCode::new(source),
+                })
+            })?;
             let file = open_output_file(path, config)?;
-            Box::new(SparseFileWriter::new(file))
+            let handle = file.try_clone().map_err(|source| {
+                // Don't leave the empty output behind; it has just been created by us.
+                let _ = std::fs::remove_file(path);
+                DiagnosticCause::from(Error::CreateOutput {
+                    path: path.to_path_buf(),
+                    source: IoErrorNoCode::new(source),
+                })
+            })?;
+            attributes_target = Some((input_metadata, handle, path));
+
+            if config.mode == OperationMode::Decompress && config.sparse {
+                // When decompressing to a file, attempt to create sparse output by seeking over
+                // long zero runs
+                Box::new(SparseFileWriter::new(file))
+            } else {
+                Box::new(io::BufWriter::with_capacity(DEFAULT_BUFFER_SIZE, file))
+            }
         }
-        _ => open_output(output_path.as_deref(), config)?,
+        // Only the output of compress and decompress goes to a file; everything else is
+        // written to stdout.
+        _ => open_output(None, config)?,
     };
 
-    // Process based on mode
+    let input: Box<dyn io::Read> = match input_file {
+        Some(file) => Box::new(io::BufReader::with_capacity(DEFAULT_BUFFER_SIZE, file)),
+        None => open_input(input_path)?,
+    };
+
+    let mut warnings = Vec::new();
+
+    // Process based on mode. The output writer is consumed and dropped by the operation, so
+    // all data has been written before the attributes are copied.
     match config.mode {
         OperationMode::Compress => {
             compress_file(input, output, config)?;
@@ -165,11 +191,8 @@ pub fn process_file(input_path: &Path, config: &CliConfig) -> Result<()> {
         OperationMode::Decompress | OperationMode::Cat => {
             match decompress_file(input, output, config, is_stdin) {
                 Ok(()) => (),
-                Err(DiagnosticCause::Warning(
-                    w @ crate::error::Warning::UnsupportedCheck { .. },
-                )) => {
-                    cleanup_input_file(input_path, config)?;
-                    return Err(DiagnosticCause::Warning(w));
+                Err(DiagnosticCause::Warning(w @ Warning::UnsupportedCheck { .. })) => {
+                    warnings.push(w);
                 }
                 Err(other) => return Err(other),
             }
@@ -193,10 +216,16 @@ pub fn process_file(input_path: &Path, config: &CliConfig) -> Result<()> {
         }
     }
 
+    // Like upstream, copy the attributes after the output is complete but before the input
+    // is removed. Failures are only warnings.
+    if let Some((input_metadata, output_file, path)) = attributes_target {
+        warnings.extend(copy_attributes(&input_metadata, &output_file, path));
+    }
+
     // Remove input file if allowed
     cleanup_input_file(input_path, config)?;
 
-    Ok(())
+    Ok(warnings)
 }
 
 /// Parses a memory limit string with an optional size suffix.
@@ -343,7 +372,11 @@ fn process_files(files: &[PathBuf], config: &CliConfig, program: &str) -> Report
     let mut report = Report::default();
     for file in files {
         match process_file(file, config) {
-            Ok(()) => {}
+            Ok(warnings) => {
+                for warning in warnings {
+                    report.record(DiagnosticCause::from(warning), program, Some(file));
+                }
+            }
             Err(err) => {
                 if is_broken_pipe(&err) {
                     return report;
@@ -390,7 +423,11 @@ pub fn run_cli(files: &[PathBuf], config: &CliConfig, program: &str) -> Report {
 
     if files.is_empty() {
         match process_file(Path::new(""), config) {
-            Ok(()) => {}
+            Ok(warnings) => {
+                for warning in warnings {
+                    report.record(DiagnosticCause::from(warning), program, None);
+                }
+            }
             Err(err) => {
                 if !is_broken_pipe(&err) {
                     report.record(err, program, None);

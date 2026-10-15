@@ -122,7 +122,7 @@ impl Report {
 pub struct Diagnostic {
     /// Program name to prefix in error output (e.g. "xz", "unxz").
     pub program: String,
-    /// Input file path, or `None` for stdin.
+    /// Path of the file the diagnostic is about (usually the input file), or `None` for stdin.
     pub file: Option<PathBuf>,
     /// Underlying diagnostic cause produced by processing.
     pub cause: DiagnosticCause,
@@ -136,15 +136,22 @@ impl Diagnostic {
     /// * `cause` - The underlying diagnostic cause to wrap
     /// * `program` - Program name to include in error messages (e.g., "xz", "unxz", "xzcat")
     /// * `file` - Optional file path associated with the error. Use `None` for stdin or
-    ///   when no specific file is associated with the error.
+    ///   when no specific file is associated with the error. A warning about the output
+    ///   file (see [`Warning::output_path`]) is always attributed to that file instead,
+    ///   like upstream `xz` does.
     ///
     /// # Returns
     ///
     /// Returns a new [`Diagnostic`] instance with the provided context.
     pub fn new(cause: DiagnosticCause, program: &str, file: Option<&Path>) -> Self {
+        let file = cause
+            .as_warning()
+            .and_then(Warning::output_path)
+            .or(file)
+            .map(PathBuf::from);
         Self {
             program: program.to_string(),
-            file: file.map(PathBuf::from),
+            file,
             cause,
         }
     }
@@ -236,6 +243,47 @@ pub enum Warning {
         /// Integrity check ID from the XZ Stream Header.
         check_id: u32,
     },
+
+    /// The owner of the input could not be copied to the output file (reported only when
+    /// running as root)
+    #[error("Cannot set the file owner: {reason}")]
+    CannotSetOwner {
+        /// Path to the output file
+        path: PathBuf,
+        /// Description of the underlying I/O error
+        reason: String,
+    },
+
+    /// The group of the input could not be copied to the output file
+    #[error("Cannot set the file group: {reason}")]
+    CannotSetGroup {
+        /// Path to the output file
+        path: PathBuf,
+        /// Description of the underlying I/O error
+        reason: String,
+    },
+
+    /// The permissions of the input could not be copied to the output file
+    #[error("Cannot set the file permissions: {reason}")]
+    CannotSetPermissions {
+        /// Path to the output file
+        path: PathBuf,
+        /// Description of the underlying I/O error
+        reason: String,
+    },
+}
+
+impl Warning {
+    /// Returns the output file this warning is about, if it concerns the output file rather
+    /// than the input.
+    pub fn output_path(&self) -> Option<&Path> {
+        match self {
+            Warning::CannotSetOwner { path, .. }
+            | Warning::CannotSetGroup { path, .. }
+            | Warning::CannotSetPermissions { path, .. } => Some(path),
+            _ => None,
+        }
+    }
 }
 
 /// Main error type for XZ CLI operations.

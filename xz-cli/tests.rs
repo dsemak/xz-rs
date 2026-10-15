@@ -795,3 +795,23 @@ fn single_stream_ignores_trailing_stream() {
 
     assert_eq!(decoded, plain_a);
 }
+
+/// Test that warnings about the output file are reported for the output path, like upstream.
+#[test]
+fn diagnostic_for_output_warning_names_output_file() {
+    let warning = Warning::CannotSetPermissions {
+        path: PathBuf::from("dir/file.xz"),
+        reason: "Operation not permitted".to_string(),
+    };
+
+    let diagnostic = Diagnostic::new(
+        DiagnosticCause::from(warning),
+        "xz",
+        Some(Path::new("dir/file")),
+    );
+
+    assert_eq!(
+        diagnostic.to_string(),
+        "xz: dir/file.xz: Cannot set the file permissions: Operation not permitted"
+    );
+}

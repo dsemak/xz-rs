@@ -1,7 +1,7 @@
 //! File I/O operations and path manipulation for XZ CLI.
 
 use std::ffi::OsStr;
-use std::fs::{File, OpenOptions};
+use std::fs::{File, FileTimes, Metadata, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -402,6 +402,9 @@ pub fn open_output(path: Option<&Path>, config: &CliConfig) -> Result<Box<dyn io
 /// opened: a symlink is not followed and a hard link to another file (possibly the input) is
 /// not truncated.
 ///
+/// On Unix the file is created with mode `0600` so that other users cannot access the output
+/// before the permissions of the input have been copied with [`copy_attributes`].
+///
 /// # Errors
 ///
 /// Returns an error if the file exists and overwrite isn't forced, if an existing file cannot
@@ -420,7 +423,16 @@ pub fn open_output_file(path: &Path, config: &CliConfig) -> Result<File> {
         }
     }
 
-    match OpenOptions::new().write(true).create_new(true).open(path) {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+
+        options.mode(0o600);
+    }
+
+    match options.open(path) {
         Ok(file) => Ok(file),
         Err(source) if source.kind() == io::ErrorKind::AlreadyExists => {
             Err(DiagnosticCause::from(Error::OutputExists {
@@ -431,5 +443,117 @@ pub fn open_output_file(path: &Path, config: &CliConfig) -> Result<File> {
             path: path.to_path_buf(),
             source: IoErrorNoCode::new(source),
         })),
+    }
+}
+
+/// Copies the owner, group, permissions and timestamps of the input to the output file.
+///
+/// Mirrors `io_copy_attrs()` from upstream xz and must be called after all data has been
+/// written to `dest`:
+///
+/// - Failing to copy the owner is reported only when running as root, because otherwise it
+///   is expected to fail unless the input is owned by the current user anyway.
+/// - If the group cannot be copied, the group and other permission bits are both limited to
+///   the bits present in both of them, so that copying the permissions does not grant access
+///   to users who could not access the input.
+/// - The setuid, setgid and sticky bits are never copied.
+/// - Access and modification times are copied with full precision; failures are ignored.
+///
+/// On non-Unix platforms only the timestamps are copied, like upstream does on Windows.
+///
+/// # Parameters
+///
+/// * `src` - Metadata of the input file, taken when it was opened
+/// * `dest` - The output file
+/// * `dest_path` - Path to the output file, used in warnings
+///
+/// # Returns
+///
+/// Warnings about attributes that could not be copied. They don't make the operation fail.
+#[cfg_attr(not(unix), allow(unused_variables))]
+pub(crate) fn copy_attributes(src: &Metadata, dest: &File, dest_path: &Path) -> Vec<Warning> {
+    #[cfg(unix)]
+    let warnings = copy_unix_permissions(src, dest, dest_path);
+    #[cfg(not(unix))]
+    let warnings = Vec::new();
+
+    let mut times = FileTimes::new();
+    if let Ok(accessed) = src.accessed() {
+        times = times.set_accessed(accessed);
+    }
+    if let Ok(modified) = src.modified() {
+        times = times.set_modified(modified);
+    }
+    // Like upstream, failing to set the timestamps is silently ignored.
+    let _ = dest.set_times(times);
+
+    warnings
+}
+
+/// Copies the owner, group and permission bits for [`copy_attributes`] and returns the
+/// warnings about those that could not be copied.
+#[cfg(unix)]
+fn copy_unix_permissions(src: &Metadata, dest: &File, dest_path: &Path) -> Vec<Warning> {
+    use std::os::unix::fs::{fchown, MetadataExt, PermissionsExt};
+
+    let mut warnings = Vec::new();
+
+    let reason = |source: io::Error| IoErrorNoCode::new(source).to_string();
+
+    if let Err(source) = fchown(dest, Some(src.uid()), None) {
+        // SAFETY: geteuid() has no preconditions and always succeeds.
+        if unsafe { libc::geteuid() } == 0 {
+            warnings.push(Warning::CannotSetOwner {
+                path: dest_path.to_path_buf(),
+                reason: reason(source),
+            });
+        }
+    }
+
+    // With BSD semantics the output may have been created with a group that the user is not
+    // a member of. Nothing has to be done if it already matches the input (and e.g. OpenBSD
+    // would reject the call), so skip fchown() in that case.
+    // If the group of the output cannot be determined, fchown() is simply attempted.
+    let dest_gid = dest.metadata().ok().map(|metadata| metadata.gid());
+    let group_result = if dest_gid == Some(src.gid()) {
+        Ok(())
+    } else {
+        fchown(dest, None, Some(src.gid()))
+    };
+    let group_copied = match group_result {
+        Ok(()) => true,
+        Err(source) => {
+            warnings.push(Warning::CannotSetGroup {
+                path: dest_path.to_path_buf(),
+                reason: reason(source),
+            });
+            false
+        }
+    };
+
+    let mode = output_mode(src.mode(), group_copied);
+    if let Err(source) = dest.set_permissions(std::fs::Permissions::from_mode(mode)) {
+        warnings.push(Warning::CannotSetPermissions {
+            path: dest_path.to_path_buf(),
+            reason: reason(source),
+        });
+    }
+
+    warnings
+}
+
+/// Computes the permission bits of the output from the mode of the input.
+///
+/// The setuid, setgid and sticky bits are always dropped. If the group of the input could not
+/// be copied, the group and other bits are both limited to the bits present in both of them,
+/// so that 'group' is at least as strict as 'other' and vice versa. The owner may gain
+/// permissions this way, but it could have changed them on the input anyway.
+#[cfg(unix)]
+fn output_mode(src_mode: u32, group_copied: bool) -> u32 {
+    if group_copied {
+        src_mode & 0o777
+    } else {
+        let shared = ((src_mode & 0o070) >> 3) & (src_mode & 0o007);
+        (src_mode & 0o700) | (shared << 3) | shared
     }
 }

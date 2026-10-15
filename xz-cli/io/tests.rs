@@ -11,8 +11,10 @@ use tempfile::TempDir;
 use crate::config::CliConfig;
 use crate::error::{DiagnosticCause, Error};
 
+#[cfg(unix)]
+use super::output_mode;
 use super::SparseFileWriter;
-use super::{open_output, open_output_file};
+use super::{copy_attributes, open_output, open_output_file};
 
 fn temp_file(name: &str) -> io::Result<(TempDir, PathBuf)> {
     let dir = tempfile::tempdir()?;
@@ -198,4 +200,108 @@ fn open_output_file_force_does_not_truncate_hard_link() {
 
     assert_eq!(std::fs::read(&other).unwrap(), b"other data");
     assert_eq!(std::fs::read(&path).unwrap(), b"new");
+}
+
+/// Test that the output file is created accessible only to the owner, regardless of umask.
+#[cfg(unix)]
+#[test]
+fn open_output_file_creates_owner_only_file() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (_dir, path) = temp_file("private.xz").unwrap();
+
+    let file = open_output_file(&path, &CliConfig::default()).unwrap();
+    let mode = file.metadata().unwrap().permissions().mode();
+    assert_eq!(mode & 0o7777, 0o600);
+}
+
+/// Test that permissions and timestamps are copied with sub-second precision.
+#[test]
+fn copy_attributes_copies_permissions_and_timestamps() {
+    let (dir, src_path) = temp_file("src").unwrap();
+    let dest_path = dir.path().join("dest");
+    let src = File::create(&src_path).unwrap();
+    let accessed = std::time::UNIX_EPOCH + std::time::Duration::new(1_012_698_306, 987_654_321);
+    let modified = std::time::UNIX_EPOCH + std::time::Duration::new(981_162_306, 123_456_789);
+    src.set_times(
+        std::fs::FileTimes::new()
+            .set_accessed(accessed)
+            .set_modified(modified),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        src.set_permissions(std::fs::Permissions::from_mode(0o640))
+            .unwrap();
+    }
+    let src_metadata = src.metadata().unwrap();
+
+    let mut dest = open_output_file(&dest_path, &CliConfig::default()).unwrap();
+    dest.write_all(b"data").unwrap();
+    let warnings = copy_attributes(&src_metadata, &dest, &dest_path);
+    drop(dest);
+
+    assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
+    let dest_metadata = std::fs::metadata(&dest_path).unwrap();
+    assert_eq!(
+        dest_metadata.modified().unwrap(),
+        src_metadata.modified().unwrap()
+    );
+    assert_eq!(
+        dest_metadata.accessed().unwrap(),
+        src_metadata.accessed().unwrap()
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        assert_eq!(dest_metadata.permissions().mode() & 0o7777, 0o640);
+    }
+}
+
+/// Test that the setuid, setgid and sticky bits are not copied to the output.
+#[cfg(unix)]
+#[test]
+fn copy_attributes_drops_special_bits() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (dir, src_path) = temp_file("src").unwrap();
+    let src = File::create(&src_path).unwrap();
+    for (src_mode, expected) in [(0o4755, 0o755), (0o2750, 0o750), (0o1644, 0o644)] {
+        src.set_permissions(std::fs::Permissions::from_mode(src_mode))
+            .unwrap();
+        let src_metadata = src.metadata().unwrap();
+        let dest_path = dir.path().join(format!("dest-{src_mode:o}"));
+        let dest = open_output_file(&dest_path, &CliConfig::default()).unwrap();
+
+        let warnings = copy_attributes(&src_metadata, &dest, &dest_path);
+
+        assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
+        let mode = dest.metadata().unwrap().permissions().mode();
+        assert_eq!(mode & 0o7777, expected, "source mode {src_mode:o}");
+    }
+}
+
+/// Test that the output mode drops the special bits and, if the group could not be copied,
+/// limits the group and other bits to the ones they have in common.
+#[cfg(unix)]
+#[test]
+fn output_mode_restricts_group_and_other_without_group() {
+    for (src_mode, group_copied, expected) in [
+        (0o640, true, 0o640),
+        (0o4754, true, 0o754),
+        (0o640, false, 0o600),
+        (0o4754, false, 0o744),
+        (0o2775, false, 0o755),
+        (0o1606, false, 0o600),
+        (0o751, false, 0o711),
+    ] {
+        assert_eq!(
+            output_mode(src_mode, group_copied),
+            expected,
+            "source mode {src_mode:o}, group copied: {group_copied}"
+        );
+    }
 }
