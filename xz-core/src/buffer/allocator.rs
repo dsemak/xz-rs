@@ -61,8 +61,8 @@ impl Allocator for GlobalAllocator {
         // Perform the actual allocation using the global allocator
         let ptr = unsafe { alloc::alloc(layout) };
         let Some(ptr) = NonNull::new(ptr) else {
-            // If allocation returns null, trigger the global allocation error handler
-            alloc::handle_alloc_error(layout);
+            // Report the failure to the caller instead of aborting the process
+            return Err(Error::AllocationFailed { capacity });
         };
 
         // Zero-initialize the buffer to provide consistent behavior with Vec-based

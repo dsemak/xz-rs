@@ -77,7 +77,7 @@ fn buffer_from_vec_preserves_capacity() {
     let vec = vec![1, 2, 3, 4, 5];
     let capacity = vec.capacity();
 
-    let buffer = unsafe { Buffer::from_vec(vec).unwrap() };
+    let buffer = Buffer::from_vec(vec).unwrap();
     assert_eq!(buffer.capacity(), capacity);
     assert!(buffer.capacity() >= 5);
 }
@@ -86,7 +86,7 @@ fn buffer_from_vec_preserves_capacity() {
 /// Test that empty Vec creates a default (zero-capacity) buffer.
 fn buffer_from_empty_vec_creates_default() {
     let vec = Vec::new();
-    let buffer = unsafe { Buffer::from_vec(vec).unwrap() };
+    let buffer = Buffer::from_vec(vec).unwrap();
     assert_eq!(buffer.capacity(), 0);
     assert_eq!(buffer.as_slice(), &[]);
 }
@@ -98,19 +98,31 @@ fn buffer_from_vec_with_reserved_capacity() {
     vec.extend_from_slice(&[1, 2, 3]);
     let expected_capacity = vec.capacity();
 
-    let buffer = unsafe { Buffer::from_vec(vec).unwrap() };
+    let buffer = Buffer::from_vec(vec).unwrap();
     assert_eq!(buffer.capacity(), expected_capacity);
-    // Note: Only first 3 bytes are guaranteed to be initialized
-    assert_eq!(buffer[0], 1);
-    assert_eq!(buffer[1], 2);
-    assert_eq!(buffer[2], 3);
+    assert_eq!(&buffer[..3], &[1, 2, 3]);
+}
+
+#[test]
+/// Test that the spare capacity of a converted Vec is zero-filled, so that no
+/// uninitialized memory is exposed through the buffer's slices.
+fn buffer_from_vec_zero_fills_spare_capacity() {
+    let mut vec = Vec::with_capacity(4096);
+    vec.extend_from_slice(&[0xAA; 4096]);
+    vec.truncate(3);
+    let expected_capacity = vec.capacity();
+
+    let buffer = Buffer::from_vec(vec).unwrap();
+    assert_eq!(buffer.capacity(), expected_capacity);
+    assert_eq!(&buffer[..3], &[0xAA; 3]);
+    assert!(buffer[3..].iter().all(|&byte| byte == 0));
 }
 
 #[test]
 /// Test that Vec with zero capacity creates an empty buffer.
 fn buffer_from_vec_zero_capacity() {
     let vec = Vec::with_capacity(0);
-    let buffer = unsafe { Buffer::from_vec(vec).unwrap() };
+    let buffer = Buffer::from_vec(vec).unwrap();
     assert_eq!(buffer.capacity(), 0);
     assert_eq!(buffer.as_slice(), &[]);
 }
@@ -254,6 +266,24 @@ fn global_allocator_handles_large_allocation() {
 
     // Just verify it's an error, don't check the specific message
     // as it may vary between systems and allocator implementations
+}
+
+#[test]
+#[cfg(target_pointer_width = "64")]
+/// Test that an allocation that the global allocator can't satisfy returns an
+/// error instead of aborting the process.
+fn global_allocator_reports_allocation_failure() {
+    use crate::error::Error;
+
+    // The largest size accepted by `Layout`, which no allocator can provide. Some system
+    // allocators (such as macOS libmalloc) print a diagnostic to stderr when it fails, which
+    // is expected.
+    let capacity = usize::MAX / 2;
+    let result = Buffer::new(capacity);
+    assert!(matches!(
+        result,
+        Err(Error::AllocationFailed { capacity: failed }) if failed == capacity
+    ));
 }
 
 #[test]

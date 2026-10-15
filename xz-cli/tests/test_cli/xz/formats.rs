@@ -367,6 +367,51 @@ add_test!(raw_format_empty_input_is_unexpected_end, async {
     assert!(output.stdout_raw.is_empty());
 });
 
+// Test input after a raw or `.lzma` stream is corrupt data, and is ignored with
+// `--single-stream`, like upstream: neither format can be concatenated.
+add_test!(raw_and_lzma_formats_reject_trailing_input, async {
+    let mut fixture = Fixture::with_file("stdin-anchor.txt", b"anchor");
+
+    for format in [
+        &["--format=raw", "--lzma1=preset=6"][..],
+        &["--format=lzma"],
+    ] {
+        let compress_args = [&["-c"], format].concat();
+        let compressed = fixture
+            .run_with_stdin_raw(BinaryType::cargo("xz"), &compress_args, b"hello\n")
+            .await;
+        assert!(
+            compressed.status.success(),
+            "{format:?}: {}",
+            compressed.stderr
+        );
+        let stream = compressed.stdout_raw;
+
+        let concatenated = [stream.as_slice(), stream.as_slice()].concat();
+        let with_garbage = [stream.as_slice(), b"garbage"].concat();
+        for input in [&concatenated, &with_garbage] {
+            let decompress_args = [&["-dc"], format].concat();
+            let output = fixture
+                .run_cargo_like_upstream("xz", &decompress_args, input)
+                .await;
+            assert_eq!(output.status.code(), Some(1), "{format:?}");
+            assert_eq!(output.stdout_raw, b"hello\n", "{format:?}");
+            assert_eq!(
+                output.stderr, "xz: (stdin): Compressed data is corrupt\n",
+                "{format:?}"
+            );
+
+            let single_stream_args = [&["-dc", "--single-stream"], format].concat();
+            let output = fixture
+                .run_cargo_like_upstream("xz", &single_stream_args, input)
+                .await;
+            assert!(output.status.success(), "{format:?}: {}", output.stderr);
+            assert_eq!(output.stdout_raw, b"hello\n", "{format:?}");
+            assert!(output.stderr.is_empty(), "{format:?}: {}", output.stderr);
+        }
+    }
+});
+
 // Test `-dc` rejects input that isn't compressed, from stdin and from files, like upstream.
 add_test!(
     decompress_stdout_rejects_unknown_input_without_force,

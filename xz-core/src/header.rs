@@ -3,6 +3,7 @@
 use std::io;
 
 use crate::config::DecodeMode;
+use crate::io::read_retrying;
 
 /// Size of the legacy `LZMA_Alone` header in bytes.
 pub const LZMA_ALONE_HEADER_SIZE: usize = lzma_safe::LZMA_ALONE_HEADER_SIZE;
@@ -27,7 +28,8 @@ const LZMA_ALONE_SIZE_MAX: u64 = 1 << 38;
 
 /// Reads enough bytes from `input` to identify the formats supported by auto-detection.
 ///
-/// The returned prefix can be chained back into the decode stream after probing.
+/// The returned prefix can be chained back into the decode stream after probing. Reads
+/// interrupted by a signal are retried.
 ///
 /// # Errors
 ///
@@ -38,7 +40,7 @@ pub fn read_decode_format_probe_prefix(input: &mut impl io::Read) -> io::Result<
 
     while prefix.len() < tmp.len() {
         let offset = prefix.len();
-        let n = input.read(&mut tmp[offset..])?;
+        let n = read_retrying(input, &mut tmp[offset..])?;
         if n == 0 {
             break;
         }
@@ -125,6 +127,7 @@ mod tests {
         LZIP_HEADER_MAGIC, LZMA_ALONE_HEADER_SIZE, XZ_STREAM_HEADER_MAGIC,
     };
     use crate::config::DecodeMode;
+    use crate::io::tests::InterruptingReader;
 
     /// Detect `.xz` input from the stream header magic.
     #[test]
@@ -235,5 +238,15 @@ mod tests {
         let prefix = read_decode_format_probe_prefix(&mut cursor).unwrap();
 
         assert_eq!(prefix.len(), LZMA_ALONE_HEADER_SIZE);
+    }
+
+    /// Test that reads interrupted by a signal are retried while reading the probe prefix.
+    #[test]
+    fn reads_decode_probe_prefix_retrying_interrupted_reads() {
+        let mut reader = InterruptingReader::new(&XZ_STREAM_HEADER_MAGIC);
+
+        let prefix = read_decode_format_probe_prefix(&mut reader).unwrap();
+
+        assert_eq!(prefix, XZ_STREAM_HEADER_MAGIC);
     }
 }

@@ -14,6 +14,9 @@ use crate::header::{
     is_decode_format_for_mode, read_decode_format_probe_prefix, LZIP_HEADER_MAGIC,
     XZ_STREAM_HEADER_SIZE,
 };
+use crate::io::read_retrying;
+#[cfg(feature = "async")]
+use crate::io::read_retrying_async;
 use crate::options::{BuiltDecoder, DecompressionOptions, Flags};
 
 /// Size of the I/O buffer used by the decoder during passthrough.
@@ -170,7 +173,7 @@ pub fn passthrough_sync<R: Read, W: io::Write>(
 
     let mut buffer = [0_u8; IO_BUFFER_SIZE];
     loop {
-        let read = reader.read(&mut buffer)?;
+        let read = read_retrying(reader, &mut buffer)?;
         if read == 0 {
             break;
         }
@@ -245,7 +248,7 @@ where
 
     while prefix.len() < buffer.len() {
         let offset = prefix.len();
-        let read = tokio::io::AsyncReadExt::read(reader, &mut buffer[offset..]).await?;
+        let read = read_retrying_async(reader, &mut buffer[offset..]).await?;
         if read == 0 {
             break;
         }
@@ -278,7 +281,7 @@ where
 
     let mut buffer = [0_u8; IO_BUFFER_SIZE];
     loop {
-        let read = tokio::io::AsyncReadExt::read(reader, &mut buffer).await?;
+        let read = read_retrying_async(reader, &mut buffer).await?;
         if read == 0 {
             break;
         }
@@ -358,6 +361,7 @@ impl DecoderSession {
                 match self.stream_end_action(options) {
                     StreamEndAction::NextMember => self.rebuild_for_next_member(options)?,
                     StreamEndAction::Stop => return Ok(self.stop(0)),
+                    StreamEndAction::TrailingData => return Err(trailing_data_error()),
                     StreamEndAction::NeedInput => {
                         self.prepare_append_window();
                         return Ok(RunOutcome::new(0, RunAction::Read(ReadMode::Append)));
@@ -522,6 +526,7 @@ impl DecoderSession {
                 self.rebuild_for_next_member(options)?;
                 Ok(RunOutcome::new(written, RunAction::Continue))
             }
+            StreamEndAction::TrailingData => Err(trailing_data_error()),
             // More input is never needed once the input has ended.
             StreamEndAction::Stop | StreamEndAction::NeedInput => Ok(self.stop(written)),
         }
@@ -533,15 +538,21 @@ impl DecoderSession {
     /// Otherwise, pending input after an lzip member is handled like liblzma's lzip decoder
     /// does in concatenated mode: another member follows only if the input starts with the
     /// complete lzip magic bytes, and any other data (including the first 1-3 magic bytes
-    /// at the end of the input) is ignored as trailing data. After any other stream, a new
-    /// decoder is started for whatever input follows. Decoding stops at the end of the input.
+    /// at the end of the input) is ignored as trailing data. The `.lzma` and raw formats
+    /// can't be concatenated, so any input after their stream is corrupt data, like in
+    /// upstream `xz`. After any other stream, a new decoder is started for whatever input
+    /// follows. Decoding stops at the end of the input.
     fn stream_end_action(&self, options: &DecompressionOptions) -> StreamEndAction {
         if !options.flags().is_concatenated() {
             return StreamEndAction::Stop;
         }
 
         let next_bytes = &self.input[self.consumed..self.pending_len];
-        if self.detected_lzip_input {
+        if matches!(options.mode(), DecodeMode::Lzma | DecodeMode::Raw) {
+            if !next_bytes.is_empty() {
+                return StreamEndAction::TrailingData;
+            }
+        } else if self.detected_lzip_input {
             match LzipMagic::of(next_bytes) {
                 LzipMagic::Present => return StreamEndAction::NextMember,
                 LzipMagic::Absent => return StreamEndAction::Stop,
@@ -693,6 +704,14 @@ enum StreamEndAction {
     Stop,
     /// Read more input before deciding.
     NeedInput,
+    /// Fail because input follows a stream that can't be concatenated.
+    TrailingData,
+}
+
+/// Returns the error for input that follows a `.lzma` or raw stream, which upstream `xz`
+/// reports as corrupt data.
+fn trailing_data_error() -> Error {
+    Error::Backend(BackendError::DataError)
 }
 
 /// How the start of some input matches the lzip magic bytes.

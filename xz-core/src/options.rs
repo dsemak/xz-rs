@@ -35,7 +35,8 @@ const DEFAULT_OUTPUT_BUFFER: usize = 64 * 1024;
 #[derive(Debug, Clone)]
 pub struct CompressionOptions {
     level: Compression,
-    check: IntegrityCheck,
+    /// Integrity check, or `None` to use the default of the output format.
+    check: Option<IntegrityCheck>,
     threads: Threading,
     block_size: Option<NonZeroU64>,
     timeout: Option<Duration>,
@@ -52,7 +53,7 @@ impl Default for CompressionOptions {
     fn default() -> Self {
         Self {
             level: Compression::Level6,
-            check: IntegrityCheck::Crc64,
+            check: None,
             threads: Threading::Auto,
             block_size: None,
             timeout: None,
@@ -172,11 +173,16 @@ impl CompressionOptions {
     ///
     /// - `None`: No integrity check (fastest, least secure)
     /// - `Crc32`: Fast CRC32 checksum
-    /// - `Crc64`: Balanced CRC64 checksum (default)
+    /// - `Crc64`: Balanced CRC64 checksum (default for [`EncodeFormat::Xz`])
     /// - `Sha256`: Cryptographic SHA-256 hash (slowest, most secure)
+    ///
+    /// If no check is set, `.xz` output uses `Crc64`, like upstream `xz`. The
+    /// [`EncodeFormat::Lzma`] and [`EncodeFormat::Raw`] formats can't store an integrity
+    /// check, so they use none by default and building the encoder fails if any check other
+    /// than `None` is set.
     #[must_use]
     pub fn with_check(mut self, check: IntegrityCheck) -> Self {
-        self.check = check;
+        self.check = Some(check);
         self
     }
 
@@ -316,10 +322,22 @@ impl CompressionOptions {
 
         let result = match (setup.threads, setup.filters) {
             (Some(threads), _) => Encoder::new_mt(self.mt_options(threads), stream),
-            (None, Some(filters)) => Encoder::new_with_filters(filters, self.check, stream),
-            (None, None) => Encoder::new(self.level, self.check, stream),
+            (None, Some(filters)) => Encoder::new_with_filters(filters, self.xz_check(), stream),
+            (None, None) => Encoder::new(self.level, self.xz_check(), stream),
         };
         result.map_err(Error::from)
+    }
+
+    /// Returns the integrity check of the `.xz` encoder.
+    fn xz_check(&self) -> IntegrityCheck {
+        self.check.unwrap_or(IntegrityCheck::Crc64)
+    }
+
+    /// Returns `true` if an integrity check other than `None` has been set, which the
+    /// `.lzma` and raw formats can't store.
+    fn stores_check(&self) -> bool {
+        self.check
+            .is_some_and(|check| check != IntegrityCheck::None)
     }
 
     /// Returns the number of threads to use, which is at least one.
@@ -335,7 +353,7 @@ impl CompressionOptions {
     fn mt_options(&self, threads: u32) -> EncoderMtOptions {
         let mut options = EncoderMtOptions::default()
             .with_level(self.level)
-            .with_check(self.check)
+            .with_check(self.xz_check())
             .with_threads(threads);
 
         if let Some(block) = self.block_size {
@@ -354,7 +372,7 @@ impl CompressionOptions {
     }
 
     fn build_lzma_encoder(&self) -> Result<AloneEncoder> {
-        if self.check != IntegrityCheck::None {
+        if self.stores_check() {
             return Err(Error::InvalidOption(
                 "integrity checks are not supported in .lzma format".into(),
             ));
@@ -396,7 +414,7 @@ impl CompressionOptions {
     }
 
     fn build_raw_encoder(&self) -> Result<RawEncoder> {
-        if self.check != IntegrityCheck::None {
+        if self.stores_check() {
             return Err(Error::InvalidOption(
                 "integrity checks are not supported in raw format".into(),
             ));
@@ -465,7 +483,7 @@ impl Default for DecompressionOptions {
             threads: Threading::Auto,
             memlimit: NonZeroU64::new(256 * 1024 * 1024).unwrap(),
             memlimit_stop: None,
-            flags: DecoderFlags::empty(),
+            flags: DecoderFlags::CONCATENATED,
             mode: DecodeMode::Auto,
             unknown_input_policy: UnknownInputPolicy::Error,
             raw_lzma1: None,
@@ -524,10 +542,15 @@ impl DecompressionOptions {
     ///
     /// Available flags:
     ///
-    /// - `CONCATENATED`: Allow processing of concatenated streams
+    /// - `CONCATENATED`: Decode the whole input instead of stopping after the first stream
     /// - `IGNORE_CHECK`: Skip integrity check verification (not recommended)
     ///
-    /// The default (empty flags) provides the most secure and strict parsing.
+    /// The default is `CONCATENATED`, which handles the input like upstream `xz` does unless
+    /// `--single-stream` is used: all concatenated `.xz` streams and `.lz` members are
+    /// decoded, and the `.lzma` and raw formats, which can't be concatenated, fail with
+    /// [`BackendError::DataError`] if any input follows their stream. Without it, decoding
+    /// stops after the first stream or member and the remaining input is ignored. Flags set
+    /// here replace the default rather than being added to it.
     ///
     /// # Warning
     ///
@@ -787,7 +810,7 @@ mod tests {
 
         // Test that the builder pattern returns Self and allows chaining
         assert_eq!(options.level, Compression::Level9);
-        assert_eq!(options.check, IntegrityCheck::Sha256);
+        assert_eq!(options.check, Some(IntegrityCheck::Sha256));
         assert_eq!(options.threads, Threading::Exact(4));
         assert_eq!(
             options.block_size,
@@ -836,7 +859,7 @@ mod tests {
         assert_eq!(options.threads, Threading::Auto);
         assert_eq!(options.mode, DecodeMode::Auto);
         assert_eq!(options.unknown_input_policy, UnknownInputPolicy::Error);
-        assert!(options.flags.is_empty());
+        assert_eq!(options.flags.bits(), Flags::CONCATENATED.bits());
     }
 
     /// Test that decompression buffer sizes follow configuration.
@@ -865,7 +888,7 @@ mod tests {
             .with_threads(Threading::Exact(2))
             .with_memlimit(memlimit)
             .with_memlimit_stop(Some(memlimit_stop))
-            .with_flags(Flags::CONCATENATED)
+            .with_flags(Flags::IGNORE_CHECK)
             .with_mode(DecodeMode::Xz)
             .with_unknown_input_policy(UnknownInputPolicy::Passthrough)
             .with_timeout(Some(Duration::from_secs(10)));
@@ -873,7 +896,8 @@ mod tests {
         assert_eq!(options.threads, Threading::Exact(2));
         assert_eq!(options.memlimit, memlimit);
         assert_eq!(options.memlimit_stop, Some(memlimit_stop));
-        assert!(options.flags.is_concatenated());
+        // The flags replace the default `CONCATENATED` rather than being added to it.
+        assert_eq!(options.flags.bits(), Flags::IGNORE_CHECK.bits());
         assert_eq!(options.mode, DecodeMode::Xz);
         assert_eq!(
             options.unknown_input_policy,

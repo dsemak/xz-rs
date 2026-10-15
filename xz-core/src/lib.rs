@@ -151,6 +151,7 @@
 mod buffer;
 mod error;
 mod header;
+mod io;
 mod threading;
 
 pub mod config;

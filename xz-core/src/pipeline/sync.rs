@@ -4,6 +4,7 @@ use std::io::{Read, Write};
 
 use crate::config::{DecompressionOutcome, StreamSummary};
 use crate::error::Result;
+use crate::io::read_retrying;
 use crate::options::{CompressionOptions, DecompressionOptions};
 
 use super::decode::{passthrough_sync, DecoderSession, DecompressionProbe, RunAction};
@@ -51,7 +52,7 @@ where
         match outcome.action {
             EncodeAction::Continue => {}
             EncodeAction::Read => {
-                let read = reader.read(session.read_buffer_mut())?;
+                let read = read_retrying(&mut reader, session.read_buffer_mut())?;
                 session.commit_read(read);
             }
             EncodeAction::Finished => {
@@ -134,7 +135,7 @@ where
             RunAction::Read(mode) => {
                 let read = {
                     let buffer = session.read_buffer_mut(options, mode)?;
-                    reader.read(buffer)?
+                    read_retrying(&mut reader, buffer)?
                 };
                 session.commit_read(options, mode, read)?;
             }
@@ -149,7 +150,8 @@ mod tests {
     use std::time::Duration;
 
     use crate::config::{DecodeMode, DecompressionStatus, EncodeFormat, UnknownInputPolicy};
-    use crate::error::BackendError;
+    use crate::error::{BackendError, Error};
+    use crate::io::tests::InterruptingReader;
     use crate::options::{
         lzma1::Lzma1Options, Compression, CompressionOptions, DecompressionOptions, Flags,
         IntegrityCheck,
@@ -826,7 +828,8 @@ mod tests {
         assert_eq!(output, SAMPLE);
     }
 
-    /// Test that concatenated `.xz` streams are decoded fully when `CONCATENATED` is set.
+    /// Test that concatenated `.xz` streams are decoded fully by default and that only the
+    /// first one is decoded without `CONCATENATED`.
     #[test]
     fn sync_concatenated_xz_streams_decode_fully() {
         let options = CompressionOptions::default();
@@ -851,7 +854,7 @@ mod tests {
 
         // Without CONCATENATED we stop after the first stream.
         let mut decompressed_single = Vec::new();
-        let single_opts = DecompressionOptions::default();
+        let single_opts = DecompressionOptions::default().with_flags(Flags::empty());
         let _ = match decompress(
             concatenated.as_slice(),
             &mut decompressed_single,
@@ -862,9 +865,9 @@ mod tests {
         };
         assert_eq!(decompressed_single, SAMPLE);
 
-        // With CONCATENATED we decode both streams.
+        // By default we decode both streams.
         let mut decompressed_all = Vec::new();
-        let concat_opts = DecompressionOptions::default().with_flags(Flags::CONCATENATED);
+        let concat_opts = DecompressionOptions::default();
         let _ = match decompress(concatenated.as_slice(), &mut decompressed_all, &concat_opts) {
             Ok(v) => v,
             Err(err) => panic!("decompress(concatenated) failed: {err:?}"),
@@ -895,6 +898,55 @@ mod tests {
             );
             assert!(result.is_ok(), "chunk size {chunk_size}: {result:?}");
             assert_eq!(decompressed, expected, "chunk size {chunk_size}");
+        }
+    }
+
+    /// Test that, like upstream `xz`, input after a `.lzma` or raw stream is corrupt data by
+    /// default and is ignored without `CONCATENATED`, whatever the size of the reads, as
+    /// these formats can't be concatenated.
+    #[test]
+    fn sync_lzma_and_raw_streams_reject_trailing_input() {
+        for (mode, format) in [
+            (DecodeMode::Lzma, EncodeFormat::Lzma),
+            (DecodeMode::Raw, EncodeFormat::Raw),
+        ] {
+            let compressed = compress_sample(format);
+            let concatenated = [compressed.as_slice(), compressed.as_slice()].concat();
+            let with_garbage = [compressed.as_slice(), b"garbage"].concat();
+
+            for chunk_size in [1, 7, compressed.len() + 1] {
+                let default_options = sample_decompression_options(mode);
+                let mut decompressed = Vec::new();
+                decompress(
+                    SlowReader::new(&compressed, chunk_size),
+                    &mut decompressed,
+                    &default_options,
+                )
+                .unwrap();
+                assert_eq!(decompressed, SAMPLE, "{mode:?}, chunk size {chunk_size}");
+
+                for input in [&concatenated, &with_garbage] {
+                    let result = decompress(
+                        SlowReader::new(input, chunk_size),
+                        &mut Vec::new(),
+                        &default_options,
+                    );
+                    assert!(
+                        matches!(result, Err(Error::Backend(BackendError::DataError))),
+                        "{mode:?}, chunk size {chunk_size}: {result:?}"
+                    );
+
+                    let single_options = default_options.clone().with_flags(Flags::empty());
+                    let mut decompressed = Vec::new();
+                    decompress(
+                        SlowReader::new(input, chunk_size),
+                        &mut decompressed,
+                        &single_options,
+                    )
+                    .unwrap();
+                    assert_eq!(decompressed, SAMPLE, "{mode:?}, chunk size {chunk_size}");
+                }
+            }
         }
     }
 
@@ -946,19 +998,13 @@ mod tests {
         None => unreachable!(),
     };
 
-    /// Compresses [`SAMPLE`] to `format`, using a raw LZMA1 stream for
-    /// [`EncodeFormat::Raw`].
+    /// Compresses [`SAMPLE`] to `format` with the default integrity check, using a raw
+    /// LZMA1 stream for [`EncodeFormat::Raw`].
     fn compress_sample(format: EncodeFormat) -> Vec<u8> {
         let lzma1 = (format == EncodeFormat::Raw)
             .then(|| Lzma1Options::from_preset(Compression::Level6).unwrap());
-        let check = if format == EncodeFormat::Xz {
-            IntegrityCheck::Crc64
-        } else {
-            IntegrityCheck::None
-        };
         let options = CompressionOptions::default()
             .with_format(format)
-            .with_check(check)
             .with_lzma1_options(lzma1);
         let mut compressed = Vec::new();
         compress(SAMPLE, &mut compressed, &options).unwrap();
@@ -982,6 +1028,86 @@ mod tests {
         (DecodeMode::Lzma, EncodeFormat::Lzma),
         (DecodeMode::Raw, EncodeFormat::Raw),
     ];
+
+    /// Test that every format can be compressed with the default integrity check, which is
+    /// CRC64 for `.xz` and none for the formats that can't store one, and decompressed.
+    #[test]
+    fn sync_default_check_follows_format() {
+        // The Check ID is the last byte of the Stream Flags in the Stream Header.
+        const CHECK_ID_OFFSET: usize = 7;
+        const CHECK_ID_CRC64: u8 = 0x04;
+
+        assert_eq!(
+            compress_sample(EncodeFormat::Xz)[CHECK_ID_OFFSET],
+            CHECK_ID_CRC64
+        );
+
+        for (mode, format) in MODES {
+            let compressed = compress_sample(format);
+            let mut decompressed = Vec::new();
+            let options = sample_decompression_options(mode);
+            decompress(compressed.as_slice(), &mut decompressed, &options).unwrap();
+            assert_eq!(decompressed, SAMPLE, "{mode:?}");
+        }
+    }
+
+    /// Test that the formats that can't store an integrity check reject an explicit one but
+    /// accept an explicit `None`.
+    #[test]
+    fn sync_explicit_check_is_rejected_without_check_support() {
+        for format in [EncodeFormat::Lzma, EncodeFormat::Raw] {
+            let lzma1 = Lzma1Options::from_preset(Compression::Level6).unwrap();
+            let options = CompressionOptions::default()
+                .with_format(format)
+                .with_lzma1_options(Some(lzma1));
+
+            let result = compress(
+                SAMPLE,
+                Vec::new(),
+                &options.clone().with_check(IntegrityCheck::Crc32),
+            );
+            assert!(
+                matches!(result, Err(Error::InvalidOption(_))),
+                "{format:?}: {result:?}"
+            );
+
+            let result = compress(
+                SAMPLE,
+                Vec::new(),
+                &options.with_check(IntegrityCheck::None),
+            );
+            assert!(result.is_ok(), "{format:?}: {result:?}");
+        }
+    }
+
+    /// Test that reads interrupted by a signal are retried when compressing, decompressing
+    /// and passing unknown input through.
+    #[test]
+    fn sync_interrupted_reads_are_retried() {
+        let mut compressed = Vec::new();
+        let options = CompressionOptions::default();
+        compress(InterruptingReader::new(SAMPLE), &mut compressed, &options).unwrap();
+
+        let mut decompressed = Vec::new();
+        let options = DecompressionOptions::default();
+        decompress(
+            InterruptingReader::new(&compressed),
+            &mut decompressed,
+            &options,
+        )
+        .unwrap();
+        assert_eq!(decompressed, SAMPLE);
+
+        let mut passed_through = Vec::new();
+        let options = options.with_unknown_input_policy(UnknownInputPolicy::Passthrough);
+        decompress(
+            InterruptingReader::new(SAMPLE),
+            &mut passed_through,
+            &options,
+        )
+        .unwrap();
+        assert_eq!(passed_through, SAMPLE);
+    }
 
     /// Test that the soft memory limit never makes decompression fail when the hard limit
     /// allows it, in any decode mode.

@@ -660,8 +660,11 @@ fn build_raw_decompression_options(config: &CliConfig) -> Result<DecompressionOp
 
     let lzma1 = build_lzma1_options(raw_lzma1, Compression::default())?;
 
+    // Like upstream, input after the raw stream is corrupt data unless `--single-stream` is
+    // used, in which case it is ignored.
     let options = DecompressionOptions::default()
         .with_mode(config.format)
+        .with_flags(build_decoder_flags(config))
         .with_raw_lzma1_options(Some(lzma1));
 
     Ok(apply_memlimit(options, config))

@@ -1,9 +1,10 @@
 //! Asynchronous XZ compression and decompression pipeline.
 
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 
 use crate::config::{DecompressionOutcome, StreamSummary};
 use crate::error::Result;
+use crate::io::read_retrying_async;
 use crate::options::{CompressionOptions, DecompressionOptions};
 
 use super::decode::{
@@ -55,7 +56,7 @@ where
         match outcome.action {
             EncodeAction::Continue => {}
             EncodeAction::Read => {
-                let read = reader.read(session.read_buffer_mut()).await?;
+                let read = read_retrying_async(&mut reader, session.read_buffer_mut()).await?;
                 session.commit_read(read);
             }
             EncodeAction::Finished => {
@@ -139,7 +140,7 @@ where
             RunAction::Read(mode) => {
                 let read = {
                     let buffer = session.read_buffer_mut(options, mode)?;
-                    reader.read(buffer).await?
+                    read_retrying_async(&mut reader, buffer).await?
                 };
                 session.commit_read(options, mode, read)?;
             }
@@ -154,6 +155,7 @@ mod tests {
 
     use crate::config::{DecodeMode, DecompressionStatus, UnknownInputPolicy};
     use crate::error::BackendError;
+    use crate::io::tests::InterruptingReader;
     use crate::options::{
         lzma1::Lzma1Options, Compression, CompressionOptions, DecompressionOptions, Flags,
         IntegrityCheck,
@@ -212,6 +214,38 @@ mod tests {
             SAMPLE.len()
         );
         assert!(decompressed == SAMPLE);
+    });
+
+    // Test that reads interrupted by a signal are retried when compressing, decompressing
+    // and passing unknown input through.
+    async_test!(interrupted_reads_are_retried, {
+        let mut compressed = Vec::new();
+        let options = CompressionOptions::default();
+        compress_async(InterruptingReader::new(SAMPLE), &mut compressed, &options)
+            .await
+            .unwrap();
+
+        let mut decompressed = Vec::new();
+        let options = DecompressionOptions::default();
+        decompress_async(
+            InterruptingReader::new(&compressed),
+            &mut decompressed,
+            &options,
+        )
+        .await
+        .unwrap();
+        assert_eq!(decompressed, SAMPLE);
+
+        let mut passed_through = Vec::new();
+        let options = options.with_unknown_input_policy(UnknownInputPolicy::Passthrough);
+        decompress_async(
+            InterruptingReader::new(SAMPLE),
+            &mut passed_through,
+            &options,
+        )
+        .await
+        .unwrap();
+        assert_eq!(passed_through, SAMPLE);
     });
 
     // Test async compression and decompression of empty input.
@@ -1028,7 +1062,8 @@ mod tests {
         }
     });
 
-    // Test that concatenated `.xz` streams are decoded fully when `CONCATENATED` is set.
+    // Test that concatenated `.xz` streams are decoded fully by default and that only the
+    // first one is decoded without `CONCATENATED`.
     async_test!(concatenated_xz_streams_decode_fully, {
         let options = CompressionOptions::default();
 
@@ -1052,7 +1087,7 @@ mod tests {
 
         // Without CONCATENATED we stop after the first stream.
         let mut decompressed_single = Vec::new();
-        let single_opts = DecompressionOptions::default();
+        let single_opts = DecompressionOptions::default().with_flags(Flags::empty());
         let _ = match decompress_async(
             concatenated.as_slice(),
             &mut decompressed_single,
@@ -1065,9 +1100,9 @@ mod tests {
         };
         assert_eq!(decompressed_single, SAMPLE);
 
-        // With CONCATENATED we decode both streams.
+        // By default we decode both streams.
         let mut decompressed_all = Vec::new();
-        let concat_opts = DecompressionOptions::default().with_flags(Flags::CONCATENATED);
+        let concat_opts = DecompressionOptions::default();
         let _ = match decompress_async(concatenated.as_slice(), &mut decompressed_all, &concat_opts)
             .await
         {

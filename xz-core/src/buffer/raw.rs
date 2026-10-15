@@ -38,7 +38,8 @@ impl Buffer {
     ///
     /// The caller must guarantee that:
     ///
-    /// - `ptr` points to a valid allocation of at least `capacity` bytes
+    /// - `ptr` points to a valid allocation of at least `capacity` bytes, all of which are
+    ///   initialized, since the buffer exposes them through safe slices
     /// - The memory was allocated by a method compatible with `deallocator`
     /// - The allocation follows Rust's aliasing rules for the buffer's lifetime
     /// - No other code will access or deallocate this memory
@@ -99,8 +100,7 @@ impl Buffer {
 
     /// Returns an immutable slice view of the entire buffer.
     ///
-    /// The slice spans the full capacity of the buffer. Callers should be
-    /// aware that the buffer may contain uninitialized memory.
+    /// The slice spans the full capacity of the buffer.
     pub fn as_slice(&self) -> &[u8] {
         // SAFETY: The buffer was constructed with a valid pointer and capacity,
         // and we maintain exclusive access through Rust's ownership system.
@@ -109,8 +109,7 @@ impl Buffer {
 
     /// Returns a mutable slice view of the entire buffer.
     ///
-    /// The slice spans the full capacity of the buffer. Callers should be
-    /// aware that the buffer may contain uninitialized memory.
+    /// The slice spans the full capacity of the buffer.
     pub fn as_mut_slice(&mut self) -> &mut [u8] {
         // SAFETY: The buffer was constructed with a valid pointer and capacity,
         // and we maintain exclusive access through Rust's ownership system.
@@ -121,7 +120,8 @@ impl Buffer {
     ///
     /// This operation transfers ownership of the vector's memory to the buffer.
     /// The vector's length information is lost, and the buffer will have a
-    /// capacity equal to the vector's capacity.
+    /// capacity equal to the vector's capacity. The spare capacity beyond the
+    /// vector's length is zero-filled first, so the whole buffer is initialized.
     ///
     /// # Parameters
     ///
@@ -134,17 +134,15 @@ impl Buffer {
     /// # Returns
     ///
     /// A [`Buffer`] backed by the vector's memory allocation.
-    ///
-    /// # Safety
-    ///
-    /// After conversion, the caller must ensure that only the initialized
-    /// portion of the buffer (up to the original vector's length) is read
-    /// until additional initialization occurs.
-    pub unsafe fn from_vec(vec: Vec<u8>) -> Result<Self> {
+    pub fn from_vec(mut vec: Vec<u8>) -> Result<Self> {
         // Handle zero-capacity vectors without allocation
         if vec.capacity() == 0 {
             return Ok(Self::default());
         }
+
+        // Initialize the spare capacity, which the buffer exposes through safe slices.
+        // This never reallocates since the new length equals the capacity.
+        vec.resize(vec.capacity(), 0);
 
         // Extract raw parts from the vector without dropping it
         let mut vec = ManuallyDrop::new(vec);
@@ -155,6 +153,8 @@ impl Buffer {
         // Create deallocator that can properly release Vec-allocated memory
         let deallocator = Arc::new(vec_deallocator);
 
+        // SAFETY: The pointer and capacity come from a vector that is no longer dropped and
+        // whose bytes are all initialized, and `vec_deallocator` releases it as a vector.
         Ok(unsafe { Self::from_raw_parts(ptr, vec.capacity(), deallocator) })
     }
 }
