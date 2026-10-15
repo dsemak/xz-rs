@@ -242,6 +242,53 @@ fn find_system_binary(name: &str) -> Option<String> {
     None
 }
 
+/// Oldest upstream XZ Utils release whose behaviour the upstream comparisons expect.
+const UPSTREAM_MIN_VERSION: (u32, u32) = (5, 8);
+
+/// Returns the `(major, minor)` XZ Utils version of the binary at `path`.
+///
+/// Returns `None` if the binary cannot be run or is not XZ Utils, such as a BusyBox applet or
+/// one of our own installed binaries.
+async fn xz_utils_version(path: &str) -> Option<(u32, u32)> {
+    let output = tokio::process::Command::new(path)
+        .arg("--version")
+        .stdin(Stdio::null())
+        .output()
+        .await
+        .ok()?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let (_, version) = stdout.lines().next()?.split_once("(XZ Utils) ")?;
+    let mut numbers = version.split('.').map(str::parse::<u32>);
+    let major = numbers.next()?.ok()?;
+    let minor = numbers.next()?.ok()?;
+    Some((major, minor))
+}
+
+/// Finds the upstream XZ Utils binary `name` if a release recent enough to compare
+/// diagnostics with is installed.
+async fn find_upstream_binary(name: &str) -> Option<String> {
+    let path = find_system_binary(name)?;
+    let version = xz_utils_version(&path).await?;
+    (version >= UPSTREAM_MIN_VERSION).then_some(path)
+}
+
+/// Removes the `program: ` prefix from each line of `stderr`, where `program` is one of
+/// `programs`.
+///
+/// Lines without such a prefix are kept unchanged.
+fn strip_program_names(stderr: &str, programs: &[&str]) -> String {
+    stderr
+        .lines()
+        .map(|line| {
+            programs
+                .iter()
+                .find_map(|program| line.strip_prefix(program)?.strip_prefix(": "))
+                .unwrap_or(line)
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// Output from running a binary command
 #[derive(Eq, PartialEq)]
 pub struct Output {
@@ -522,6 +569,51 @@ impl Fixture {
             .await;
         drop(kill_sender);
         output
+    }
+
+    /// Run our binary `name` with raw stdin bytes and, when a recent upstream XZ Utils binary
+    /// of the same name is installed, run it the same way and check that both behave
+    /// identically.
+    ///
+    /// Diagnostics are compared without the program name that prefixes each line, since it
+    /// depends on how the binary was invoked. Returns the output of our binary.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a binary cannot be run, or if the exit status, standard output or
+    /// diagnostics of our binary differ from upstream.
+    pub async fn run_cargo_like_upstream(
+        &mut self,
+        name: &str,
+        args: &[&str],
+        stdin: &[u8],
+    ) -> Output {
+        let ours = self
+            .run_with_stdin_raw(BinaryType::cargo(name), args, stdin)
+            .await;
+
+        if let Some(upstream_path) = find_upstream_binary(name).await {
+            let upstream = self
+                .run_with_stdin_raw(BinaryType::system(name), args, stdin)
+                .await;
+            let programs = [name, upstream_path.as_str()];
+            assert_eq!(
+                ours.status.code(),
+                upstream.status.code(),
+                "exit status of {name} {args:?} differs from upstream"
+            );
+            assert!(
+                ours.stdout_raw == upstream.stdout_raw,
+                "stdout of {name} {args:?} differs from upstream"
+            );
+            assert_eq!(
+                strip_program_names(&ours.stderr, &programs),
+                strip_program_names(&upstream.stderr, &programs),
+                "diagnostics of {name} {args:?} differ from upstream"
+            );
+        }
+
+        ours
     }
 
     /// Run a cargo binary with command-specific environment variables.

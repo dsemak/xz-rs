@@ -73,3 +73,26 @@ add_test!(stdin_decompresses_before_cmp, async {
         .await;
     assert!(out.status.success());
 });
+
+// Uncompressed stdin must be compared as is, like upstream `xz -cdf`.
+add_test!(stdin_plain_passes_through_to_cmp, async {
+    const FILE: &str = "plain.txt";
+    let contents = b"hello world\n";
+
+    let mut fixture = Fixture::with_file(FILE, contents);
+    let file_path = fixture.path(FILE);
+
+    let out = fixture
+        .run_with_stdin_raw(BinaryType::cargo("xzcmp"), &["-", &file_path], contents)
+        .await;
+    assert!(out.status.success(), "{}", out.stderr);
+
+    let out = fixture
+        .run_with_stdin_raw(
+            BinaryType::cargo("xzcmp"),
+            &["-", &file_path],
+            b"hello there\n",
+        )
+        .await;
+    assert_eq!(out.status.code(), Some(1), "{}", out.stderr);
+});

@@ -62,3 +62,21 @@ add_test!(stdin_decompresses_before_pager, async {
     assert!(out.status.success());
     assert_eq!(out.stdout_raw.as_slice(), contents);
 });
+
+// Uncompressed stdin must reach the pager unchanged, like upstream `xz -cdf`.
+add_test!(stdin_plain_passes_through_to_pager, async {
+    let mut fixture = Fixture::with_file("stdin-anchor.txt", b"anchor");
+    let contents = b"line one\nline two\n";
+
+    let out = fixture
+        .run_with_stdin_raw_env(
+            BinaryType::cargo("xzless"),
+            &[],
+            contents,
+            &[("PAGER", "cat")],
+        )
+        .await;
+
+    assert!(out.status.success(), "{}", out.stderr);
+    assert_eq!(out.stdout_raw.as_slice(), contents);
+});

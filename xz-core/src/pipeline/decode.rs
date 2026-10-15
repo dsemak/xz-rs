@@ -10,8 +10,8 @@ use crate::config::{
 };
 use crate::error::{BackendError, Error, Result};
 use crate::header::{
-    detect_unsupported_xz_check_id, is_known_decode_format, read_decode_format_probe_prefix,
-    LZIP_HEADER_MAGIC,
+    detect_unsupported_xz_check_id, is_decode_format_for_mode, read_decode_format_probe_prefix,
+    LZIP_HEADER_MAGIC, XZ_STREAM_HEADER_SIZE,
 };
 use crate::options::{BuiltDecoder, DecompressionOptions, Flags};
 
@@ -54,10 +54,16 @@ impl RunOutcome {
 }
 
 /// Probe result captured before starting decompression.
+///
+/// Input that is neither decoded nor passed through is rejected only by
+/// [`Self::check_format`], so callers must check it before decoding any input that isn't
+/// passed through.
 pub struct DecompressionProbe {
     prefix: Vec<u8>,
     status: DecompressionStatus,
     unsupported_check_id: Option<u32>,
+    /// Error to report for input that isn't in a format accepted by the decode mode.
+    rejection: Option<BackendError>,
 }
 
 impl DecompressionProbe {
@@ -76,6 +82,26 @@ impl DecompressionProbe {
         self.status == DecompressionStatus::Passthrough
     }
 
+    /// Fails like upstream `xz` if the input must be decoded but isn't in a format accepted
+    /// by the decode mode.
+    ///
+    /// The pipelines check this after creating the decoder on purpose, so that invalid
+    /// options are reported the same way whatever the input is. Creating the decoder is
+    /// cheap: even the multithreaded `.xz` decoder starts its worker threads only once it
+    /// decodes blocks.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::FormatError`] for unrecognized input that isn't passed
+    /// through, or [`BackendError::BufError`] for input too short to be recognized under
+    /// [`UnknownInputPolicy::ErrorUnlessTruncated`].
+    pub fn check_format(&self) -> Result<()> {
+        match self.rejection {
+            Some(err) => Err(err.into()),
+            None => Ok(()),
+        }
+    }
+
     /// Returns the preserved probe prefix.
     pub fn prefix(&self) -> &[u8] {
         &self.prefix
@@ -91,24 +117,42 @@ impl DecompressionProbe {
             prefix,
             status: DecompressionStatus::Decompressed,
             unsupported_check_id,
+            rejection: None,
         }
     }
 
+    /// Classifies the probe prefix like upstream `xz` does before initializing a decoder.
+    ///
+    /// Input that isn't in a format accepted by the decode mode (including empty input) is
+    /// either passed through unchanged or marked to be rejected by [`Self::check_format`],
+    /// depending on the unknown-input policy.
     fn classify(prefix: Vec<u8>, options: &DecompressionOptions) -> Self {
-        let unsupported_check_id = detect_unsupported_xz_check_id(&prefix);
-        let should_passthrough = options.mode() == DecodeMode::Auto
-            && options.unknown_input_policy() == UnknownInputPolicy::Passthrough
-            && !prefix.is_empty()
-            && !is_known_decode_format(&prefix);
+        if is_decode_format_for_mode(&prefix, options.mode()) {
+            let unsupported_check_id = detect_unsupported_xz_check_id(&prefix);
+            return Self::decoded(prefix, unsupported_check_id);
+        }
 
-        if should_passthrough {
-            Self {
+        match options.unknown_input_policy() {
+            UnknownInputPolicy::Passthrough => Self {
                 prefix,
                 status: DecompressionStatus::Passthrough,
                 unsupported_check_id: None,
+                rejection: None,
+            },
+            UnknownInputPolicy::ErrorUnlessTruncated if prefix.len() < XZ_STREAM_HEADER_SIZE => {
+                Self::rejected(prefix, BackendError::BufError)
             }
-        } else {
-            Self::decoded(prefix, unsupported_check_id)
+            UnknownInputPolicy::Error | UnknownInputPolicy::ErrorUnlessTruncated => {
+                Self::rejected(prefix, BackendError::FormatError)
+            }
+        }
+    }
+
+    /// Creates a probe whose input is rejected with `err` by [`Self::check_format`].
+    fn rejected(prefix: Vec<u8>, err: BackendError) -> Self {
+        Self {
+            rejection: Some(err),
+            ..Self::decoded(prefix, None)
         }
     }
 }

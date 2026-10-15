@@ -92,3 +92,36 @@ add_test!(custom_suffix_without_dot, async {
     assert!(out.status.success(), "lzma failed: {}", out.stderr);
     assert!(fixture.file_exists("test.txt.foo"));
 });
+
+// Test `lzma -dcf` copies input that isn't in the `.lzma` format verbatim, including `.xz`.
+add_test!(decompress_stdout_force_copies_unknown_input, async {
+    const FILE_NAME: &str = "data.txt";
+
+    let mut fixture = Fixture::with_file(FILE_NAME, b"compressed\n");
+    let file_path = fixture.path(FILE_NAME);
+    let xz_path = fixture.compressed_path(FILE_NAME);
+    let output = fixture.run_cargo("xz", &["-k", &file_path]).await;
+    assert!(output.status.success());
+    let xz_data = std::fs::read(&xz_path).unwrap();
+
+    let output = fixture
+        .run_cargo_like_upstream("lzma", &["-dcf", &xz_path, &file_path], b"")
+        .await;
+    assert!(output.status.success(), "{}", output.stderr);
+    assert_eq!(
+        output.stdout_raw,
+        [xz_data.as_slice(), b"compressed\n"].concat()
+    );
+
+    let output = fixture
+        .run_cargo_like_upstream("lzma", &["-dcf"], b"data")
+        .await;
+    assert!(output.status.success(), "{}", output.stderr);
+    assert_eq!(output.stdout_raw, b"data");
+
+    let output = fixture
+        .run_cargo_like_upstream("lzma", &["-dc"], b"data")
+        .await;
+    assert!(!output.status.success());
+    assert_eq!(output.stderr, "lzma: (stdin): File format not recognized\n");
+});

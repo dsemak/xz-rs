@@ -122,6 +122,7 @@ impl UnlzmaOpts {
             sparse: !self.no_sparse,
             synchronous: !self.no_sync,
             refuse_terminal: true,
+            report_short_input_truncated: false,
         })
     }
 

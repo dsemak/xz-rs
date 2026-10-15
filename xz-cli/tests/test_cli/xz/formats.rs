@@ -335,17 +335,156 @@ add_test!(raw_format_stdin_writes_to_stdout, async {
     assert!(!output.stdout_raw.is_empty());
 });
 
-// Test auto-decompress mode copies unknown stdin to stdout when `-c` is used.
-add_test!(auto_decompress_unknown_stdin_copies_to_stdout, async {
-    let mut fixture = Fixture::with_file("stdin-anchor.txt", b"anchor");
+// Test `-dc` rejects input that isn't compressed, from stdin and from files, like upstream.
+add_test!(
+    decompress_stdout_rejects_unknown_input_without_force,
+    async {
+        const FILE_NAME: &str = "plain.txt";
 
-    let input = b"foo";
-    let output = fixture
-        .run_with_stdin_raw(BinaryType::cargo("xz"), &["-d", "-c"], input)
-        .await;
+        let mut fixture = Fixture::with_file(FILE_NAME, b"hello\n");
+        let file_path = fixture.path(FILE_NAME);
 
+        let output = fixture
+            .run_cargo_like_upstream("xz", &["-dc"], b"data")
+            .await;
+        assert!(!output.status.success());
+        assert!(output.stdout_raw.is_empty());
+        assert_eq!(output.stderr, "xz: (stdin): File format not recognized\n");
+
+        let output = fixture.run_cargo_like_upstream("xz", &["-dc"], b"").await;
+        assert!(!output.status.success());
+        assert_eq!(output.stderr, "xz: (stdin): File format not recognized\n");
+
+        let output = fixture
+            .run_cargo_like_upstream("xz", &["-dc", &file_path], b"")
+            .await;
+        assert!(!output.status.success());
+        assert!(output.stdout_raw.is_empty());
+        assert_eq!(
+            output.stderr,
+            format!("xz: {file_path}: File format not recognized\n")
+        );
+    }
+);
+
+// Test `-dcf` copies unrecognized stdin and files verbatim between decompressed files.
+add_test!(decompress_stdout_force_copies_unknown_input, async {
+    const PLAIN: &str = "plain.txt";
+    const EMPTY: &str = "empty";
+    const COMPRESSED: &str = "data.txt";
+
+    let mut fixture = Fixture::with_files(
+        &[PLAIN, EMPTY, COMPRESSED],
+        &[b"plain\n", b"", b"compressed\n"],
+    );
+    let plain_path = fixture.path(PLAIN);
+    let empty_path = fixture.path(EMPTY);
+    let compressed_path = fixture.compressed_path(COMPRESSED);
+    let output = fixture.run_cargo("xz", &[&fixture.path(COMPRESSED)]).await;
     assert!(output.status.success());
-    assert_eq!(output.stdout_raw.as_slice(), input);
+
+    for args in [
+        ["-dcf"].as_slice(),
+        &["-d", "-c", "-f", "-q"],
+        &["--decompress", "--stdout", "--force"],
+    ] {
+        let output = fixture.run_cargo_like_upstream("xz", args, b"data").await;
+        assert!(output.status.success(), "{args:?}: {}", output.stderr);
+        assert_eq!(output.stdout_raw, b"data");
+        assert!(output.stderr.is_empty());
+    }
+
+    let output = fixture.run_cargo_like_upstream("xz", &["-dcf"], b"").await;
+    assert!(output.status.success(), "{}", output.stderr);
+    assert!(output.stdout_raw.is_empty());
+
+    let output = fixture
+        .run_cargo_like_upstream(
+            "xz",
+            &[
+                "-dcf",
+                &compressed_path,
+                &plain_path,
+                &empty_path,
+                &compressed_path,
+            ],
+            b"",
+        )
+        .await;
+    assert!(output.status.success(), "{}", output.stderr);
+    assert_eq!(output.stdout_raw, b"compressed\nplain\ncompressed\n");
+    assert!(output.stderr.is_empty());
+    fixture.assert_files(&[PLAIN, EMPTY], &[b"plain\n", b""]);
+});
+
+// Test `-dcf` copies input that isn't in the format selected with `--format` unchanged.
+add_test!(decompress_stdout_force_copies_other_formats, async {
+    const FILE_NAME: &str = "data.txt";
+
+    let data = b"compressed\n";
+    let mut fixture = Fixture::with_file(FILE_NAME, data);
+    let file_path = fixture.path(FILE_NAME);
+    let xz_path = fixture.compressed_path(FILE_NAME);
+    let lzma_path = fixture.lzma_path(FILE_NAME);
+
+    let output = fixture.run_cargo("xz", &["-k", &file_path]).await;
+    assert!(output.status.success());
+    let output = fixture
+        .run_cargo("xz", &["--format=lzma", "-k", &file_path])
+        .await;
+    assert!(output.status.success());
+    let xz_data = fs::read(&xz_path).unwrap();
+    let lzma_data = fs::read(&lzma_path).unwrap();
+
+    let output = fixture
+        .run_cargo_like_upstream("xz", &["-dcf", "--format=xz", &lzma_path, &xz_path], b"")
+        .await;
+    assert!(output.status.success(), "{}", output.stderr);
+    assert_eq!(output.stdout_raw, [lzma_data.as_slice(), data].concat());
+
+    let output = fixture
+        .run_cargo_like_upstream("xz", &["-dcf", "--format=lzma", &xz_path, &lzma_path], b"")
+        .await;
+    assert!(output.status.success(), "{}", output.stderr);
+    assert_eq!(output.stdout_raw, [xz_data.as_slice(), data].concat());
+
+    let output = fixture
+        .run_cargo_like_upstream("xz", &["-dc", "--format=lzma", &xz_path], b"")
+        .await;
+    assert!(!output.status.success());
+    assert_eq!(
+        output.stderr,
+        format!("xz: {xz_path}: File format not recognized\n")
+    );
+});
+
+// Test `--force` doesn't copy unrecognized input when testing or decompressing to a file.
+add_test!(force_without_stdout_rejects_unknown_input, async {
+    const FILE_NAME: &str = "plain.xz";
+
+    let mut fixture = Fixture::with_file(FILE_NAME, b"hello\n");
+    let file_path = fixture.path(FILE_NAME);
+
+    let output = fixture
+        .run_cargo_like_upstream("xz", &["-tf"], b"data")
+        .await;
+    assert!(!output.status.success());
+    assert!(output.stdout_raw.is_empty());
+    assert_eq!(output.stderr, "xz: (stdin): File format not recognized\n");
+
+    let output = fixture
+        .run_cargo_like_upstream("xz", &["-tf", &file_path], b"")
+        .await;
+    assert!(!output.status.success());
+
+    let output = fixture.run_cargo("xz", &["-df", &file_path]).await;
+    assert!(!output.status.success());
+    assert_eq!(
+        output.stderr,
+        format!("xz: {file_path}: File format not recognized\n")
+    );
+    fixture.assert_files(&[FILE_NAME], &[b"hello\n"]);
+    assert!(!fixture.file_exists("plain"));
 });
 
 // Test raw mode rejects --files without a suffix because it cannot derive output names.

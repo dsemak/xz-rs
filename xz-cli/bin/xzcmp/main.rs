@@ -132,15 +132,16 @@ fn materialize_for_cmp(
     let tmp = NamedTempFile::new().map_err(|e| e.to_string())?;
     {
         // Materialize stdin to a tempfile so `cmp` never races us for the pipe.
-        // `stdout: true` + `stdin_input` enables UnknownInputPolicy::Passthrough.
+        // `stdout` + `force` copies uncompressed stdin unchanged, matching upstream
+        // `xz -cdf`.
         let mut decompress_config = config.clone();
         if is_stdin {
             decompress_config.stdout = true;
+            decompress_config.force = true;
         }
 
         let mut out = File::create(tmp.path()).map_err(|e| e.to_string())?;
-        decompress_file(&mut input, &mut out, &decompress_config, is_stdin)
-            .map_err(|e| e.to_string())?;
+        decompress_file(&mut input, &mut out, &decompress_config).map_err(|e| e.to_string())?;
     }
 
     let out_path = tmp.path().to_path_buf();

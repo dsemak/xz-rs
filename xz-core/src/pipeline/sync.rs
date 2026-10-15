@@ -114,13 +114,17 @@ where
         return Ok(probe.build_outcome(summary));
     }
 
+    let session = DecoderSession::new(options)?;
+    probe.check_format()?;
+
     let prefix = probe.prefix().to_vec();
     let mut reader = std::io::Cursor::new(prefix).chain(reader);
-    let summary = decompress_stream(&mut reader, &mut writer, options)?;
+    let summary = decompress_stream(session, &mut reader, &mut writer, options)?;
     Ok(probe.build_outcome(summary))
 }
 
 fn decompress_stream<R, W>(
+    mut session: DecoderSession,
     mut reader: R,
     mut writer: W,
     options: &DecompressionOptions,
@@ -129,8 +133,6 @@ where
     R: Read,
     W: Write,
 {
-    let mut session = DecoderSession::new(options)?;
-
     loop {
         let outcome = session.run(options)?;
         if outcome.written > 0 {
@@ -625,7 +627,7 @@ mod tests {
         matches!(result.unwrap_err(), crate::error::Error::Backend(_));
     }
 
-    /// Test that an empty compressed input is rejected as invalid data.
+    /// Test that an empty compressed input is rejected as not being in a known format.
     #[test]
     fn sync_error_empty_compressed_input() {
         let mut decompressed = Vec::new();
@@ -634,7 +636,7 @@ mod tests {
 
         assert!(matches!(
             result,
-            Err(crate::error::Error::Backend(BackendError::DataError))
+            Err(crate::error::Error::Backend(BackendError::FormatError))
         ));
     }
 
@@ -799,17 +801,83 @@ mod tests {
         assert_eq!(output, input);
     }
 
-    /// Test that unknown input still fails without the passthrough policy.
+    /// Test that unknown input fails with a format error without the passthrough policy.
     #[test]
     fn sync_unknown_input_without_passthrough_policy_errors() {
-        let mut output = Vec::new();
-        let result = decompress(
-            b"foo".as_slice(),
-            &mut output,
-            &DecompressionOptions::default(),
-        );
+        for input in [b"".as_slice(), b"data", b"foo"] {
+            let mut output = Vec::new();
+            let result = decompress(input, &mut output, &DecompressionOptions::default());
 
-        assert!(matches!(result, Err(crate::error::Error::Backend(_))));
+            assert!(matches!(
+                result,
+                Err(crate::error::Error::Backend(BackendError::FormatError))
+            ));
+            assert!(output.is_empty());
+        }
+    }
+
+    /// Test that unknown input too short for an `.xz` stream header is reported as
+    /// truncated under the `ErrorUnlessTruncated` policy, and longer unknown input as
+    /// unrecognized.
+    #[test]
+    fn sync_unknown_input_error_unless_truncated_policy() {
+        let options = DecompressionOptions::default()
+            .with_unknown_input_policy(UnknownInputPolicy::ErrorUnlessTruncated);
+        let cases = [
+            (b"".as_slice(), BackendError::BufError),
+            (b"data0123456", BackendError::BufError),
+            (b"data01234567", BackendError::FormatError),
+        ];
+        for (input, expected) in cases {
+            let mut output = Vec::new();
+            let result = decompress(input, &mut output, &options);
+
+            assert!(
+                matches!(result, Err(crate::error::Error::Backend(err)) if err == expected),
+                "{input:?}"
+            );
+            assert!(output.is_empty());
+        }
+
+        let mut xz = Vec::new();
+        compress(SAMPLE, &mut xz, &CompressionOptions::default()).unwrap();
+        let mut output = Vec::new();
+        decompress(xz.as_slice(), &mut output, &options).unwrap();
+        assert_eq!(output, SAMPLE);
+    }
+
+    /// Test that the passthrough policy copies empty input and input that isn't in the
+    /// format of an explicit decode mode.
+    #[test]
+    fn sync_passthrough_policy_copies_input_not_in_selected_format() {
+        let mut xz = Vec::new();
+        compress(SAMPLE, &mut xz, &CompressionOptions::default()).unwrap();
+
+        let cases = [
+            (DecodeMode::Auto, Vec::new()),
+            (DecodeMode::Xz, Vec::new()),
+            (DecodeMode::Lzma, xz.clone()),
+            (DecodeMode::Lzma, b"data".to_vec()),
+        ];
+        for (mode, input) in cases {
+            let options = DecompressionOptions::default()
+                .with_mode(mode)
+                .with_unknown_input_policy(UnknownInputPolicy::Passthrough);
+            let mut output = Vec::new();
+
+            let outcome = decompress(input.as_slice(), &mut output, &options).unwrap();
+
+            assert_eq!(outcome.status, DecompressionStatus::Passthrough);
+            assert_eq!(output, input);
+        }
+
+        let options = DecompressionOptions::default()
+            .with_mode(DecodeMode::Xz)
+            .with_unknown_input_policy(UnknownInputPolicy::Passthrough);
+        let mut output = Vec::new();
+        let outcome = decompress(xz.as_slice(), &mut output, &options).unwrap();
+        assert_eq!(outcome.status, DecompressionStatus::Decompressed);
+        assert_eq!(output, SAMPLE);
     }
 
     /// Test that concatenated `.xz` streams are decoded fully when `CONCATENATED` is set.

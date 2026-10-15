@@ -144,16 +144,16 @@ fn prepare_input_for_pager(
 
     let tmp = NamedTempFile::new().map_err(|err| err.to_string())?;
     {
-        // `stdout: true` + `stdin_input` enables UnknownInputPolicy::Passthrough
-        // inside `decompress_file`, matching upstream `xz -cdf` on stdin.
+        // `stdout` + `force` copies uncompressed stdin unchanged, matching upstream
+        // `xz -cdf`.
         let mut decompress_config = config.clone();
         if is_stdin {
             decompress_config.stdout = true;
+            decompress_config.force = true;
         }
 
         let mut out = File::create(tmp.path()).map_err(|err| err.to_string())?;
-        decompress_file(&mut input, &mut out, &decompress_config, is_stdin)
-            .map_err(|err| err.to_string())?;
+        decompress_file(&mut input, &mut out, &decompress_config).map_err(|err| err.to_string())?;
     }
 
     let out_path = tmp.path().to_path_buf();

@@ -219,7 +219,7 @@ fn process_file_with_warnings(
         None => open_input(input_path)?,
     };
 
-    let result = run_operation(input, output, input_path, config, is_stdin, warnings);
+    let result = run_operation(input, output, input_path, config, warnings);
 
     // Like upstream, completing the output and removing the input is not interrupted by
     // signals. A signal caught meanwhile is handled after this file.
@@ -278,7 +278,6 @@ fn run_operation(
     output: &mut dyn io::Write,
     input_path: &Path,
     config: &CliConfig,
-    is_stdin: bool,
     warnings: &mut Vec<Warning>,
 ) -> Result<()> {
     match config.mode {
@@ -286,7 +285,7 @@ fn run_operation(
             compress_file(input, output, config)?;
         }
         OperationMode::Decompress | OperationMode::Cat => {
-            match decompress_file(input, output, config, is_stdin) {
+            match decompress_file(input, output, config) {
                 Ok(()) => (),
                 Err(DiagnosticCause::Warning(w @ Warning::UnsupportedCheck { .. })) => {
                     warnings.push(w);
@@ -296,7 +295,7 @@ fn run_operation(
         }
         OperationMode::Test => {
             // In test mode, decompress but discard output
-            decompress_file(input, io::sink(), config, is_stdin)?;
+            decompress_file(input, io::sink(), config)?;
 
             if config.verbose || config.robot {
                 if config.robot {

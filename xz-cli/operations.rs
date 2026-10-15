@@ -542,12 +542,14 @@ fn warn_unsupported_check(unsupported_check_id: Option<u32>, config: &CliConfig)
 /// Automatically detects the compression format (XZ or LZMA) and decompresses
 /// accordingly.
 ///
+/// Like upstream `xz`, input that isn't in the selected format is copied to the output
+/// unchanged when decompressing to standard output with `--force` (`xz -dcf`, `xzcat -f`).
+///
 /// # Parameters
 ///
 /// * `input` - Reader providing compressed XZ or LZMA data
 /// * `output` - Writer receiving decompressed data
 /// * `config` - CLI configuration specifying threads, memory limits, and verbosity
-/// * `stdin_input` - Indicates that the current input source is standard input
 ///
 /// # Returns
 ///
@@ -566,24 +568,24 @@ pub fn decompress_file(
     mut input: impl io::Read,
     mut output: impl io::Write,
     config: &CliConfig,
-    stdin_input: bool,
 ) -> Result<()> {
     if config.format == xz_core::config::DecodeMode::Raw {
         return decompress_raw(&mut input, &mut output, config);
     }
 
-    let unknown_input_policy = if config.mode == crate::config::OperationMode::Decompress
-        && config.stdout
-        && config.format == xz_core::config::DecodeMode::Auto
-        && stdin_input
-    {
-        // Mirror upstream `xz`: when reading from stdin in `xz -dc`-style
-        // invocation, unknown input is copied to stdout unchanged.
+    // Upstream `xz` copies unrecognized input verbatim only with `--decompress --stdout
+    // --force`, which `xzcat` implies apart from `--force`. `--test` never passes input
+    // through, so that it reports such input as an error.
+    let to_stdout = match config.mode {
+        crate::config::OperationMode::Decompress => config.stdout,
+        crate::config::OperationMode::Cat => true,
+        _ => false,
+    };
+    let unknown_input_policy = if to_stdout && config.force {
         UnknownInputPolicy::Passthrough
+    } else if config.report_short_input_truncated {
+        UnknownInputPolicy::ErrorUnlessTruncated
     } else {
-        // For named files and all other modes, unknown input must be
-        // treated as an error so that corrupted `.xz` files (including
-        // those with invalid header magic) cause a non-zero exit status.
         UnknownInputPolicy::Error
     };
 

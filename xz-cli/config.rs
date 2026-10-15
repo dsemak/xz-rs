@@ -83,6 +83,9 @@ pub struct CliConfig {
     /// Refuse to read compressed data from standard input or to write it to standard output
     /// when that is a terminal, like upstream `xz` does when processing standard input.
     pub refuse_terminal: bool,
+    /// Report unrecognized input too short to hold an `.xz` stream header as truncated
+    /// instead of in an unknown format, like upstream `xzdec`.
+    pub report_short_input_truncated: bool,
 }
 
 impl Default for CliConfig {
@@ -113,6 +116,7 @@ impl Default for CliConfig {
             sparse: true,
             synchronous: true,
             refuse_terminal: true,
+            report_short_input_truncated: false,
         }
     }
 }

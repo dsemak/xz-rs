@@ -23,6 +23,10 @@ pub struct XzCatOpts {
     #[arg(value_name = "FILE")]
     files: Vec<PathBuf>,
 
+    /// Copy input that isn't in a recognized format to standard output unchanged
+    #[arg(short = 'f', long = "force")]
+    force: bool,
+
     /// Verbose mode
     #[arg(short = 'v', long = "verbose", conflicts_with = "quiet")]
     verbose: bool,
@@ -65,7 +69,7 @@ impl XzCatOpts {
     pub fn config(&self) -> CliConfig {
         CliConfig {
             mode: OperationMode::Cat,
-            force: false,
+            force: self.force,
             keep: true,
             stdout: true,
             verbose: self.verbose,
@@ -89,6 +93,7 @@ impl XzCatOpts {
             sparse: false,
             synchronous: false,
             refuse_terminal: true,
+            report_short_input_truncated: false,
         }
     }
 
@@ -106,6 +111,7 @@ mod tests {
     fn config_sets_cat_mode_and_stdout() {
         let opts = XzCatOpts {
             files: vec![PathBuf::from("input.xz")],
+            force: false,
             verbose: true,
             quiet: 0,
             threads: Some(4),
@@ -156,5 +162,19 @@ mod tests {
 
         assert_eq!(opts.files(), [PathBuf::from("input.xz")]);
         assert_eq!(opts.memory, Some(1024 * 1024));
+    }
+
+    /// Ensure `-f`/`--force` is accepted and enables passthrough of unrecognized input
+    /// like upstream, where xzcat is the same binary as xz.
+    #[test]
+    fn parse_force_flag() {
+        for flag in ["-f", "--force"] {
+            let opts = XzCatOpts::try_parse_from(["xzcat", flag, "input.xz"]).unwrap();
+            assert_eq!(opts.files(), [PathBuf::from("input.xz")]);
+            assert!(opts.config().force);
+        }
+
+        let opts = XzCatOpts::try_parse_from(["xzcat", "input.xz"]).unwrap();
+        assert!(!opts.config().force);
     }
 }

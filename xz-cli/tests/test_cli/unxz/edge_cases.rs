@@ -254,3 +254,40 @@ add_test!(dash_reads_stdin_in_middle, async {
     assert!(!fixture.file_exists(&format!("{FILE_1}.xz")));
     assert!(!fixture.file_exists(&format!("{FILE_2}.xz")));
 });
+
+// Test `unxz -cf` copies input that isn't compressed verbatim, while `unxz -c` rejects it.
+add_test!(stdout_force_copies_unknown_input, async {
+    const PLAIN: &str = "plain.txt";
+
+    let mut fixture = Fixture::with_file(PLAIN, b"plain\n");
+    let plain_path = fixture.path(PLAIN);
+
+    let output = fixture
+        .run_cargo_like_upstream("unxz", &["-cf", &plain_path], b"")
+        .await;
+    assert!(output.status.success(), "{}", output.stderr);
+    assert_eq!(output.stdout_raw, b"plain\n");
+
+    let output = fixture
+        .run_cargo_like_upstream("unxz", &["-cf"], b"data")
+        .await;
+    assert!(output.status.success(), "{}", output.stderr);
+    assert_eq!(output.stdout_raw, b"data");
+
+    let output = fixture
+        .run_cargo_like_upstream("unxz", &["-c"], b"data")
+        .await;
+    assert!(!output.status.success());
+    assert!(output.stdout_raw.is_empty());
+    assert_eq!(output.stderr, "unxz: (stdin): File format not recognized\n");
+
+    let output = fixture
+        .run_cargo_like_upstream("unxz", &["-c", &plain_path], b"")
+        .await;
+    assert!(!output.status.success());
+    assert!(output.stdout_raw.is_empty());
+    assert_eq!(
+        output.stderr,
+        format!("unxz: {plain_path}: File format not recognized\n")
+    );
+});

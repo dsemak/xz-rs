@@ -93,6 +93,9 @@ impl XzDecOpts {
             synchronous: false,
             // Unlike xz, upstream xzdec reads compressed data from a terminal too.
             refuse_terminal: false,
+            // Upstream xzdec leaves recognizing the format to its `.xz` decoder, which needs
+            // the whole stream header first.
+            report_short_input_truncated: true,
         }
     }
 
@@ -133,6 +136,7 @@ mod tests {
         assert_eq!(config.memory_limit, Some(1024));
         // Like upstream xzdec, compressed data is read from a terminal too.
         assert!(!config.refuse_terminal);
+        assert!(config.report_short_input_truncated);
     }
 
     /// Test memory limit parsing

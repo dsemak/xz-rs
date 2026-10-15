@@ -299,3 +299,45 @@ add_test!(dash_reads_stdin_in_middle, async {
         .collect();
     assert!(output.stdout_raw == expected);
 });
+
+// Test `xzcat -f` copies input that isn't compressed verbatim, like `xz -dcf`.
+add_test!(force_copies_unknown_input, async {
+    const PLAIN: &str = "plain.txt";
+    const COMPRESSED: &str = "data.txt";
+
+    let mut fixture = Fixture::with_files(&[PLAIN, COMPRESSED], &[b"plain\n", b"compressed\n"]);
+    let plain_path = fixture.path(PLAIN);
+    let compressed_path = fixture.compressed_path(COMPRESSED);
+    let output = fixture.run_cargo("xz", &[&fixture.path(COMPRESSED)]).await;
+    assert!(output.status.success());
+
+    let output = fixture
+        .run_cargo_like_upstream("xzcat", &["-f", &plain_path, &compressed_path], b"")
+        .await;
+    assert!(output.status.success(), "{}", output.stderr);
+    assert_eq!(output.stdout_raw, b"plain\ncompressed\n");
+    assert!(output.stderr.is_empty());
+
+    let output = fixture
+        .run_cargo_like_upstream("xzcat", &["--force"], b"data")
+        .await;
+    assert!(output.status.success(), "{}", output.stderr);
+    assert_eq!(output.stdout_raw, b"data");
+
+    let output = fixture.run_cargo_like_upstream("xzcat", &[], b"data").await;
+    assert!(!output.status.success());
+    assert!(output.stdout_raw.is_empty());
+    assert_eq!(
+        output.stderr,
+        "xzcat: (stdin): File format not recognized\n"
+    );
+
+    let output = fixture
+        .run_cargo_like_upstream("xzcat", &[&plain_path], b"")
+        .await;
+    assert!(!output.status.success());
+    assert_eq!(
+        output.stderr,
+        format!("xzcat: {plain_path}: File format not recognized\n")
+    );
+});

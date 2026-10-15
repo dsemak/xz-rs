@@ -459,7 +459,7 @@ impl DecompressionOptions {
         self
     }
 
-    /// Controls how auto-detect mode handles input that doesn't look like a supported container.
+    /// Controls how input that doesn't look like a container of the selected mode is handled.
     #[must_use]
     pub fn with_unknown_input_policy(mut self, policy: UnknownInputPolicy) -> Self {
         self.unknown_input_policy = policy;

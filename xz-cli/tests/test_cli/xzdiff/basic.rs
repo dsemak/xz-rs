@@ -1,5 +1,5 @@
 use crate::add_test;
-use crate::common::Fixture;
+use crate::common::{BinaryType, Fixture};
 
 // Test xzdiff exit codes for equal and different contents.
 add_test!(exit_codes_equal_and_different, async {
@@ -49,4 +49,29 @@ add_test!(single_operand_comparison, async {
     let file_xz = fixture.compressed_path(FILE);
     let out = fixture.run_cargo("xzdiff", &[&file_xz]).await;
     assert!(out.status.success());
+});
+
+// Uncompressed stdin must be compared as is, like upstream `xz -cdf`.
+add_test!(stdin_plain_passes_through_to_diff, async {
+    const FILE: &str = "plain.txt";
+    let contents = b"hello world\n";
+
+    let mut fixture = Fixture::with_file(FILE, contents);
+    let file_path = fixture.path(FILE);
+
+    let out = fixture
+        .run_with_stdin_raw(BinaryType::cargo("xzdiff"), &["-", &file_path], contents)
+        .await;
+    assert!(out.status.success(), "{}", out.stderr);
+    assert!(out.stdout.is_empty());
+
+    let out = fixture
+        .run_with_stdin_raw(
+            BinaryType::cargo("xzdiff"),
+            &["-", &file_path],
+            b"hello there\n",
+        )
+        .await;
+    assert_eq!(out.status.code(), Some(1), "{}", out.stderr);
+    assert!(out.stdout.contains("hello there"));
 });

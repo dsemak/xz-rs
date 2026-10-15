@@ -266,3 +266,26 @@ add_test!(dash_reads_stdin_in_middle, async {
         .collect();
     assert!(output.stdout_raw == expected);
 });
+
+// Test that unrecognized standard input is reported like upstream xzdec: input too short
+// to hold an `.xz` stream header as truncated, longer input as in an unknown format.
+add_test!(unrecognized_stdin_like_upstream, async {
+    let mut fixture = Fixture::with_files(&[], &[]);
+
+    for input in [b"".as_slice(), b"data", b"\xfd7zXZ", b"data0123456"] {
+        let output = fixture.run_cargo_like_upstream("xzdec", &[], input).await;
+        assert!(!output.status.success());
+        assert!(output.stdout_raw.is_empty());
+        assert_eq!(output.stderr, "xzdec: (stdin): Unexpected end of input\n");
+    }
+
+    let output = fixture
+        .run_cargo_like_upstream("xzdec", &[], b"data01234567")
+        .await;
+    assert!(!output.status.success());
+    assert!(output.stdout_raw.is_empty());
+    assert_eq!(
+        output.stderr,
+        "xzdec: (stdin): File format not recognized\n"
+    );
+});

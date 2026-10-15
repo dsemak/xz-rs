@@ -23,6 +23,10 @@ pub struct LzCatOpts {
     #[arg(value_name = "FILE")]
     files: Vec<PathBuf>,
 
+    /// Copy input that isn't in a recognized format to standard output unchanged
+    #[arg(short = 'f', long = "force")]
+    force: bool,
+
     /// Verbose mode
     #[arg(short = 'v', long = "verbose", conflicts_with = "quiet")]
     verbose: bool,
@@ -65,7 +69,7 @@ impl LzCatOpts {
     pub fn config(&self) -> CliConfig {
         CliConfig {
             mode: OperationMode::Cat,
-            force: false,
+            force: self.force,
             keep: true,
             stdout: true,
             verbose: self.verbose,
@@ -89,6 +93,7 @@ impl LzCatOpts {
             sparse: false,
             synchronous: false,
             refuse_terminal: true,
+            report_short_input_truncated: false,
         }
     }
 
@@ -107,6 +112,7 @@ mod tests {
     fn config_uses_lzma_decode_mode() {
         let opts = LzCatOpts {
             files: vec![PathBuf::from("input.lzma")],
+            force: false,
             verbose: false,
             quiet: 0,
             threads: Some(4),
@@ -138,5 +144,19 @@ mod tests {
 
         assert_eq!(opts.files(), [PathBuf::from("input.lzma")]);
         assert_eq!(opts.memory, Some(1024 * 1024));
+    }
+
+    /// Ensure `-f`/`--force` is accepted and enables passthrough of unrecognized input
+    /// like upstream, where lzcat is the same binary as lzma.
+    #[test]
+    fn parse_force_flag() {
+        for flag in ["-f", "--force"] {
+            let opts = LzCatOpts::try_parse_from(["lzcat", flag, "input.lzma"]).unwrap();
+            assert_eq!(opts.files(), [PathBuf::from("input.lzma")]);
+            assert!(opts.config().force);
+        }
+
+        let opts = LzCatOpts::try_parse_from(["lzcat", "input.lzma"]).unwrap();
+        assert!(!opts.config().force);
     }
 }
