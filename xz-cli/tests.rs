@@ -811,3 +811,64 @@ fn diagnostic_for_output_warning_names_output_file() {
         "xz: dir/file.xz: Cannot set the file permissions: Operation not permitted"
     );
 }
+
+/// A writer that fails with an error of `kind`.
+#[derive(Clone, Copy)]
+struct FailingWriter {
+    kind: std::io::ErrorKind,
+}
+
+impl std::io::Write for FailingWriter {
+    fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+        Err(self.kind.into())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Err(self.kind.into())
+    }
+}
+
+/// Writing the output failing with a broken pipe is kept as a write error to standard
+/// output, which is reported like upstream `xzdec` does, while other write errors are
+/// reported as failures of the operation.
+#[test]
+fn broken_pipe_is_reported_as_stdout_write_error() {
+    let compressed = compress_to_xz_bytes(b"data");
+    let compress_config = CliConfig {
+        mode: OperationMode::Compress,
+        ..Default::default()
+    };
+    let broken_pipe = FailingWriter {
+        kind: std::io::ErrorKind::BrokenPipe,
+    };
+    let other = FailingWriter {
+        kind: std::io::ErrorKind::Other,
+    };
+
+    for err in [
+        compress_file(&b"data"[..], broken_pipe, &compress_config).unwrap_err(),
+        decompress_file(&compressed[..], broken_pipe, &CliConfig::default()).unwrap_err(),
+    ] {
+        let kind = match err.as_error() {
+            Some(Error::WriteCodedOutput { source }) => source.kind(),
+            _ => panic!("unexpected error: {err:?}"),
+        };
+        assert_eq!(kind, std::io::ErrorKind::BrokenPipe);
+        let message = Diagnostic::new(err, "xz", Some(Path::new("file.xz"))).to_string();
+        assert!(
+            message.starts_with("xz: Cannot write to standard output: "),
+            "unexpected message: {message}"
+        );
+    }
+
+    let err = compress_file(&b"data"[..], other, &compress_config).unwrap_err();
+    assert!(
+        matches!(err.as_error(), Some(Error::Compression { .. })),
+        "unexpected error: {err:?}"
+    );
+    let err = decompress_file(&compressed[..], other, &CliConfig::default()).unwrap_err();
+    assert!(
+        matches!(err.as_error(), Some(Error::Decompression { .. })),
+        "unexpected error: {err:?}"
+    );
+}

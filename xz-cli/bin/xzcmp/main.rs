@@ -14,8 +14,8 @@ use std::process::{self, Command, Stdio};
 use tempfile::NamedTempFile;
 
 use xz_cli::{
-    caught_signal, decompress_file, has_compression_extension, install_signal_handlers, open_input,
-    CliConfig, OperationMode,
+    caught_signal, decompress_file, has_compression_extension, inherit_ignored_sigpipe,
+    install_signal_handlers, open_input, shell_exit_status, CliConfig, OperationMode,
 };
 
 const PROGRAM_NAME: &str = "xzcmp";
@@ -55,6 +55,7 @@ fn main() {
 /// - `0`: no differences
 /// - `1`: differences found
 /// - `2`: error (including decompression failures)
+/// - `128` plus the signal number: `cmp` was terminated by a signal
 fn run() -> Result<i32, String> {
     let args: Vec<OsString> = env::args_os().skip(1).collect();
     let parsed = opts::parse_args(&args);
@@ -92,7 +93,7 @@ fn run() -> Result<i32, String> {
     let status = run_cmp(&parsed.cmp_program, &parsed.cmp_args, &path1, &path2)
         .map_err(|e| e.to_string())?;
 
-    Ok(status.code().unwrap_or(2))
+    Ok(shell_exit_status(status).unwrap_or(2))
 }
 
 /// Print usage text to stdout.
@@ -164,5 +165,6 @@ fn run_cmp(
     cmd.stdin(Stdio::inherit());
     cmd.stdout(Stdio::inherit());
     cmd.stderr(Stdio::inherit());
+    inherit_ignored_sigpipe(&mut cmd);
     cmd.status()
 }

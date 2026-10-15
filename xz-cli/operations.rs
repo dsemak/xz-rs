@@ -41,6 +41,23 @@ fn xz_message_from_core_error(err: &CoreError) -> String {
     }
 }
 
+/// Converts an error of the compression or decompression pipeline into a diagnostic, wrapping
+/// its message with `to_error`.
+///
+/// A broken pipe is kept as [`Error::WriteCodedOutput`] instead, so that it can be handled
+/// like upstream `xz` and `xzdec` do. Only writing to standard output can fail with it, as
+/// output files are regular files and reading never does.
+fn diagnostic_from_core_error(err: CoreError, to_error: fn(String) -> Error) -> DiagnosticCause {
+    match err {
+        CoreError::Io(source) if source.kind() == io::ErrorKind::BrokenPipe => {
+            DiagnosticCause::from(Error::WriteCodedOutput {
+                source: IoErrorNoCode::new(source),
+            })
+        }
+        err => DiagnosticCause::from(to_error(xz_message_from_core_error(&err))),
+    }
+}
+
 /// Compute the effective compression level, applying `--extreme` when requested.
 fn resolve_compression_level(config: &CliConfig) -> Result<Compression> {
     // Extreme is a modifier that applies to the selected preset level, not a separate level.
@@ -420,10 +437,8 @@ pub fn compress_file(
     let options = apply_threads_for_compression(options, config, encode_format)?;
 
     // Perform compression and handle errors
-    let summary = compress(&mut input, &mut output, &options).map_err(|e| {
-        let message = xz_message_from_core_error(&e);
-        DiagnosticCause::from(Error::Compression { message })
-    })?;
+    let summary = compress(&mut input, &mut output, &options)
+        .map_err(|e| diagnostic_from_core_error(e, |message| Error::Compression { message }))?;
 
     emit_compress_summary(config, summary.bytes_read, summary.bytes_written);
 
@@ -516,10 +531,8 @@ fn decompress_raw(
 
     options = apply_memlimit(options, config);
 
-    let outcome = decompress(input, output, &options).map_err(|e| {
-        let message = xz_message_from_core_error(&e);
-        DiagnosticCause::from(Error::Decompression { message })
-    })?;
+    let outcome = decompress(input, output, &options)
+        .map_err(|e| diagnostic_from_core_error(e, |message| Error::Decompression { message }))?;
 
     emit_decompress_summary(config, outcome.bytes_read, outcome.bytes_written);
     Ok(())
@@ -596,10 +609,8 @@ pub fn decompress_file(
     let options = apply_threads_for_decompression(options, config)?;
     let options = apply_memlimit(options, config);
 
-    let outcome = decompress(&mut input, &mut output, &options).map_err(|e| {
-        let message = xz_message_from_core_error(&e);
-        DiagnosticCause::from(Error::Decompression { message })
-    })?;
+    let outcome = decompress(&mut input, &mut output, &options)
+        .map_err(|e| diagnostic_from_core_error(e, |message| Error::Decompression { message }))?;
 
     emit_decompress_summary(config, outcome.bytes_read, outcome.bytes_written);
 

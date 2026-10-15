@@ -397,13 +397,17 @@ pub fn parse_memory_limit(s: &str) -> Result<u64> {
 ///
 /// # Returns
 ///
-/// Returns `Ok(())` on success, or an error if any file operation fails.
-/// Gracefully handles `BrokenPipe` errors by returning `Ok(())`.
+/// Returns the [`Report`] of listing the files. Like upstream `xz`, which writes the list
+/// with stdio and checks for a write error only at exit (see `tuklib_exit()`), the remaining
+/// files are still listed if writing to standard output fails, e.g. with a broken pipe if
+/// `SIGPIPE` is ignored. The first such failure is reported once at the end, and only if no
+/// other error has been reported.
 fn process_list_files(files: &[PathBuf], config: &CliConfig, program: &str) -> Report {
     let mut report = Report::default();
     let total = files.len();
     let mut header_printed = false;
     let mut totals = ListSummary::default();
+    let mut stdout_error = None;
 
     for (idx, file) in files.iter().enumerate() {
         let ctx = ListOutputContext {
@@ -421,22 +425,26 @@ fn process_list_files(files: &[PathBuf], config: &CliConfig, program: &str) -> R
                 totals.uncompressed += summary.uncompressed;
                 totals.checks_mask |= summary.checks_mask;
             }
-            Err(err) => {
-                // Handle broken pipe gracefully (e.g., when piping to `head`).
-                if is_broken_pipe(&err) {
-                    return report;
-                }
-                report.record(err, program, Some(file));
+            Err(err) if is_stdout_write_error(&err) => {
+                stdout_error.get_or_insert(err);
             }
+            Err(err) => report.record(err, program, Some(file)),
         }
     }
 
     // Print summary line for multiple files (non-verbose, non-robot mode)
     if total > 1 && !config.robot && !config.verbose {
         if let Err(err) = print_list_totals(totals, total) {
-            if is_broken_pipe(&err) {
-                return report;
+            if is_stdout_write_error(&err) {
+                stdout_error.get_or_insert(err);
+            } else {
+                report.record(err, program, None);
             }
+        }
+    }
+
+    if let Some(err) = stdout_error {
+        if report.status != ExitStatus::Error {
             report.record(err, program, None);
         }
     }
@@ -483,10 +491,11 @@ fn process_files(files: &[PathBuf], config: &CliConfig, program: &str) -> Report
 ///
 /// # Returns
 ///
-/// [`ControlFlow::Break`] if writing to stdout failed with a broken pipe or if a signal
-/// aborted the operation, in which case no further files must be processed. The error is not
-/// recorded if it is the broken pipe or the failure to read or write caused by the signal.
-/// Like upstream, warnings about removing the output file are still recorded after a signal.
+/// [`ControlFlow::Break`] if a signal aborted the operation or if writing to stdout failed with
+/// a broken pipe that ends processing (see [`broken_pipe_ends_processing`]), in which case no
+/// further files must be processed. The error is not recorded if it is the failure to read or
+/// write caused by the signal, or a broken pipe that upstream doesn't report. Like upstream,
+/// warnings about removing the output file are still recorded after a signal.
 fn process_and_record(
     input_path: &Path,
     config: &CliConfig,
@@ -502,18 +511,22 @@ fn process_and_record(
     }
 
     if let Err(FileFailure { error, warnings }) = result {
-        if is_broken_pipe(&error) {
-            return ControlFlow::Break(());
-        }
-        // Like upstream, failing because a signal aborted reading or writing is not reported,
-        // but another error that occurred meanwhile is.
-        if !signals::io_aborted() {
+        let broken_pipe = is_broken_pipe(&error);
+        if broken_pipe && !broken_pipe_is_reported() {
+            // Like upstream on Windows, where there is no `SIGPIPE`, the exit status still
+            // indicates an error.
+            if cfg!(not(unix)) {
+                report.status = ExitStatus::Error;
+            }
+        } else if !signals::io_aborted() {
+            // Like upstream, failing because a signal aborted reading or writing is not
+            // reported, but another error that occurred meanwhile is.
             report.record(error, program, file);
         }
         for warning in warnings {
             report.record(DiagnosticCause::from(warning), program, file);
         }
-        if signals::user_abort() {
+        if signals::user_abort() || (broken_pipe && broken_pipe_ends_processing()) {
             return ControlFlow::Break(());
         }
     }
@@ -566,14 +579,45 @@ pub fn run_cli(files: &[PathBuf], config: &CliConfig, program: &str) -> Report {
     report
 }
 
-/// Returns `true` if the diagnostic cause is a `BrokenPipe` write error.
+/// Returns `true` if writing to stdout having failed with a broken pipe is reported as an
+/// error.
+///
+/// On Unix, see [`signals::reports_broken_pipe`]. On Windows, where there is no `SIGPIPE`,
+/// upstream xz and xzdec don't report it.
+fn broken_pipe_is_reported() -> bool {
+    #[cfg(unix)]
+    {
+        signals::reports_broken_pipe()
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
+}
+
+/// Returns `true` if writing to stdout having failed with a broken pipe ends processing by
+/// itself, so that no further files are processed.
+///
+/// On Unix, a broken pipe that is not reported ends processing only if `SIGPIPE` has been
+/// caught (see [`signals::reports_broken_pipe`]). On Windows, upstream gives up like after
+/// `SIGPIPE`.
+fn broken_pipe_ends_processing() -> bool {
+    cfg!(not(unix)) || broken_pipe_is_reported()
+}
+
+/// Returns `true` if the diagnostic cause is writing the compressed or decompressed data to
+/// stdout having failed with a broken pipe.
 fn is_broken_pipe(err: &DiagnosticCause) -> bool {
     match err.as_error() {
-        Some(crate::error::Error::WriteOutput { source }) => {
-            source.kind() == io::ErrorKind::BrokenPipe
-        }
+        Some(Error::WriteCodedOutput { source }) => source.kind() == io::ErrorKind::BrokenPipe,
         _ => false,
     }
+}
+
+/// Returns `true` if the diagnostic cause is writing the output of `--list` to stdout having
+/// failed.
+fn is_stdout_write_error(err: &DiagnosticCause) -> bool {
+    matches!(err.as_error(), Some(Error::WriteOutput { .. }))
 }
 
 #[cfg(test)]

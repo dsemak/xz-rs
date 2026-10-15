@@ -13,7 +13,7 @@ use opts::XzOpts;
 use xz_cli::argfiles::{Delimiter, FileList};
 use xz_cli::{
     check_compressed_output, exit_if_signaled, format_diagnostic_for_stderr,
-    install_signal_handlers, print_usage_error, run_cli, OperationMode,
+    install_signal_handlers, print_usage_error, restore_default_sigpipe, run_cli, OperationMode,
 };
 use xz_cli::{CliConfig, Diagnostic, DiagnosticCause, Error, IoErrorNoCode};
 
@@ -55,8 +55,11 @@ fn main() {
         }
     }
 
-    // Like upstream, signals are not handled in --list mode, which creates no files.
-    if config.mode != OperationMode::List && install_signal_handlers().is_err() {
+    // Like upstream, signals are not handled in --list mode, which creates no files, so a
+    // closed pipe on stdout terminates xz.
+    if config.mode == OperationMode::List {
+        restore_default_sigpipe();
+    } else if install_signal_handlers().is_err() {
         if config.quiet < 2 {
             eprintln!("{PROGRAM_NAME}: Cannot establish signal handlers");
         }

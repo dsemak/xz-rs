@@ -12,8 +12,9 @@ use std::process::{self, Command, Stdio};
 use tempfile::NamedTempFile;
 
 use xz_cli::{
-    caught_signal, decompress_file, exit_if_signaled, has_compression_extension,
-    install_signal_handlers, open_input, CliConfig, OperationMode,
+    caught_signal, decompress_file, exit_if_signaled, exit_if_terminated_by_signal,
+    has_compression_extension, inherit_ignored_sigpipe, install_signal_handlers, open_input,
+    CliConfig, OperationMode,
 };
 
 const PROGRAM_NAME: &str = "xzmore";
@@ -49,8 +50,10 @@ fn main() {
 ///
 /// # Returns
 ///
-/// Returns the exit code from the selected pager, or `None` if the pager was terminated by a
-/// signal or if a signal was caught before it was started.
+/// Returns the exit code from the selected pager, or `None` if a signal was caught before it
+/// was started. Like upstream, which executes the pager in place of itself, this process is
+/// terminated by the signal that terminated the pager, once the temporary files have been
+/// removed.
 fn run() -> Result<Option<i32>, String> {
     let args: Vec<OsString> = env::args_os().skip(1).collect();
     let parsed = opts::parse_args(&args);
@@ -104,8 +107,11 @@ fn run() -> Result<Option<i32>, String> {
     cmd.stdin(Stdio::inherit());
     cmd.stdout(Stdio::inherit());
     cmd.stderr(Stdio::inherit());
+    inherit_ignored_sigpipe(&mut cmd);
 
     let status = cmd.status().map_err(|err| err.to_string())?;
+    drop(temps);
+    exit_if_terminated_by_signal(status);
     Ok(status.code())
 }
 

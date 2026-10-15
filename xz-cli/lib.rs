@@ -28,6 +28,9 @@ pub use io::{
 };
 pub use operations::{compress_file, decompress_file};
 pub use process::{cleanup_input_file, parse_memory_limit, process_file, run_cli};
-pub use signals::{caught_signal, exit_if_signaled, install_signal_handlers};
+pub use signals::{
+    caught_signal, exit_if_signaled, exit_if_terminated_by_signal, inherit_ignored_sigpipe,
+    install_signal_handlers, restore_default_sigpipe, shell_exit_status,
+};
 pub use terminal::check_compressed_output;
 pub use utils::argfiles;

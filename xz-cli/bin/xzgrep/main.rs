@@ -9,7 +9,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{self, Command, Stdio};
 
-use xz_cli::{has_compression_extension, open_input};
+use xz_cli::{has_compression_extension, inherit_ignored_sigpipe, open_input, shell_exit_status};
 use xz_core::{
     config::DecodeMode,
     options::{DecompressionOptions, Flags},
@@ -40,6 +40,7 @@ fn main() {
 /// - `0`: at least one match was found and no errors occurred
 /// - `1`: no matches were found and no errors occurred
 /// - `2`: error (including decompression failures)
+/// - `128` plus the signal number: `grep` was terminated by a signal
 fn run() -> Result<i32, String> {
     let argv0 = env::args_os()
         .next()
@@ -227,6 +228,7 @@ fn run_grep_on_stdin(
     cmd.stdin(Stdio::piped());
     cmd.stdout(Stdio::inherit());
     cmd.stderr(Stdio::inherit());
+    inherit_ignored_sigpipe(&mut cmd);
 
     let mut child = cmd.spawn().map_err(|e| e.to_string())?;
 
@@ -254,7 +256,7 @@ fn run_grep_on_stdin(
 
     drop(child_stdin);
     let status = child.wait().map_err(|e| e.to_string())?;
-    Ok(status.code().unwrap_or(2))
+    Ok(shell_exit_status(status).unwrap_or(2))
 }
 
 /// Run `grep` on a plain (uncompressed) file path.
@@ -276,8 +278,9 @@ fn run_grep_on_file(
     cmd.stdin(Stdio::inherit());
     cmd.stdout(Stdio::inherit());
     cmd.stderr(Stdio::inherit());
+    inherit_ignored_sigpipe(&mut cmd);
     let status = cmd.status().map_err(|e| e.to_string())?;
-    Ok(status.code().unwrap_or(2))
+    Ok(shell_exit_status(status).unwrap_or(2))
 }
 
 /// Decompress `path` and stream the output into `grep` via stdin.
@@ -311,6 +314,7 @@ fn run_grep_on_compressed_file(
     cmd.stdin(Stdio::piped());
     cmd.stdout(Stdio::inherit());
     cmd.stderr(Stdio::inherit());
+    inherit_ignored_sigpipe(&mut cmd);
 
     let mut child = cmd.spawn().map_err(|e| e.to_string())?;
 
@@ -341,5 +345,5 @@ fn run_grep_on_compressed_file(
     // Close grep stdin and wait for grep to complete.
     drop(child_stdin);
     let status = child.wait().map_err(|e| e.to_string())?;
-    Ok(status.code().unwrap_or(2))
+    Ok(shell_exit_status(status).unwrap_or(2))
 }

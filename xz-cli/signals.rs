@@ -1,11 +1,11 @@
 //! Handling signals that abort the operation.
 //!
 //! Mirrors `signals.c` from upstream xz. Once [`install_signal_handlers`] has been called,
-//! `SIGINT`, `SIGTERM`, `SIGHUP`, `SIGXCPU` and `SIGXFSZ` no longer terminate the process right
-//! away. The signal handler only records the signal, and reading and writing through
-//! [`AbortOnSignal`] fail from then on, so that the operation stops and the incomplete output
-//! is removed. [`exit_if_signaled`] then terminates the process with the caught signal, so
-//! that the parent sees the same exit status as without the handler.
+//! `SIGINT`, `SIGTERM`, `SIGHUP`, `SIGPIPE`, `SIGXCPU` and `SIGXFSZ` no longer terminate the
+//! process right away. The signal handler only records the signal, and reading and writing
+//! through [`AbortOnSignal`] fail from then on, so that the operation stops and the incomplete
+//! output is removed. [`exit_if_signaled`] then terminates the process with the caught signal,
+//! so that the parent sees the same exit status as without the handler.
 //!
 //! A signal that is caught after [`AbortOnSignal`] has checked for one but before the read or
 //! write has started doesn't interrupt it. If the read or write then blocks, e.g. on an idle
@@ -13,8 +13,11 @@
 //! self-pipe, which its signal handler writes to, together with non-blocking file
 //! descriptors.
 //!
-//! `SIGPIPE` is left ignored, as the Rust runtime sets it up, and a broken pipe is handled
-//! as an error when writing.
+//! The Rust runtime ignores `SIGPIPE` before `main()` is called. Whether the parent process
+//! had left it ignored is therefore recorded before the runtime is initialized, so that it
+//! can be kept ignored like the other signals, in which case writing to a closed pipe fails
+//! with a broken pipe error instead. Programs that don't handle signals, like upstream `xzdec`
+//! and `xz --list`, restore its default action with [`restore_default_sigpipe`].
 //!
 //! On non-Unix platforms no handlers are installed and nothing is ever caught.
 
@@ -31,12 +34,60 @@ static IO_ABORTED: AtomicBool = AtomicBool::new(false);
 #[cfg(unix)]
 static INSTALLED: AtomicBool = AtomicBool::new(false);
 
-/// The signals for which a handler is installed, like upstream xz except for `SIGPIPE`.
+/// Whether `SIGPIPE` was ignored when the process was started, before the Rust runtime
+/// ignored it. On platforms where this isn't recorded, it is assumed not to have been.
 #[cfg(unix)]
-const HOOKED_SIGNALS: [libc::c_int; 5] = [
+static SIGPIPE_IGNORED_AT_START: AtomicBool = AtomicBool::new(false);
+
+/// Records in [`SIGPIPE_IGNORED_AT_START`] whether `SIGPIPE` is ignored, before `main()` is
+/// called, as a constructor of the executable.
+#[cfg(any(
+    target_vendor = "apple",
+    target_os = "linux",
+    target_os = "android",
+    target_os = "freebsd",
+    target_os = "dragonfly",
+    target_os = "netbsd",
+    target_os = "openbsd",
+    target_os = "illumos",
+    target_os = "solaris",
+))]
+mod sigpipe_at_start {
+    use std::sync::atomic::Ordering;
+
+    use super::SIGPIPE_IGNORED_AT_START;
+
+    /// Makes [`record`] run when the executable is loaded.
+    #[used]
+    #[cfg_attr(
+        target_vendor = "apple",
+        link_section = "__DATA,__mod_init_func,mod_init_funcs"
+    )]
+    #[cfg_attr(not(target_vendor = "apple"), link_section = ".init_array")]
+    static RECORD: extern "C" fn() = record;
+
+    /// Records whether `SIGPIPE` is ignored.
+    ///
+    /// This is run by the dynamic loader or the C runtime before the Rust runtime is
+    /// initialized, so it uses only `sigaction()` and an atomic store, which don't depend on
+    /// the runtime.
+    extern "C" fn record() {
+        // SAFETY: an all-zero sigaction is a valid value to be overwritten.
+        let mut old: libc::sigaction = unsafe { std::mem::zeroed() };
+        // SAFETY: `old` is a valid sigaction to store the current action in.
+        if unsafe { libc::sigaction(libc::SIGPIPE, std::ptr::null(), &mut old) } == 0 {
+            SIGPIPE_IGNORED_AT_START.store(old.sa_sigaction == libc::SIG_IGN, Ordering::Relaxed);
+        }
+    }
+}
+
+/// The signals for which a handler is installed, like upstream xz.
+#[cfg(unix)]
+const HOOKED_SIGNALS: [libc::c_int; 6] = [
     libc::SIGINT,
     libc::SIGTERM,
     libc::SIGHUP,
+    libc::SIGPIPE,
     libc::SIGXCPU,
     libc::SIGXFSZ,
 ];
@@ -63,12 +114,15 @@ fn hooked_signal_set() -> libc::sigset_t {
     }
 }
 
-/// Installs handlers that make `SIGINT`, `SIGTERM`, `SIGHUP`, `SIGXCPU` and `SIGXFSZ` abort the
-/// operation instead of terminating the process.
+/// Installs handlers that make `SIGINT`, `SIGTERM`, `SIGHUP`, `SIGPIPE`, `SIGXCPU` and `SIGXFSZ`
+/// abort the operation instead of terminating the process.
 ///
 /// Mirrors `signals_init()` from upstream xz: signals that the parent process has left
 /// ignored stay ignored, and `SA_RESTART` is not used, so that blocking reads and writes are
 /// interrupted. Child processes get the default action for these signals.
+///
+/// Writing to a closed pipe then still fails with a broken pipe error, which is not reported
+/// like in upstream xz, and `SIGPIPE` has been caught unless it is ignored.
 ///
 /// Does nothing on non-Unix platforms.
 ///
@@ -86,12 +140,7 @@ pub fn install_signal_handlers() -> io::Result<()> {
         action.sa_flags = 0;
 
         for sig in HOOKED_SIGNALS {
-            // SAFETY: an all-zero sigaction is a valid value to be overwritten.
-            let mut old: libc::sigaction = unsafe { std::mem::zeroed() };
-            // SAFETY: `old` is a valid sigaction to store the current action in.
-            let ignored = unsafe { libc::sigaction(sig, std::ptr::null(), &mut old) } == 0
-                && old.sa_sigaction == libc::SIG_IGN;
-            if ignored {
+            if is_ignored(sig) {
                 continue;
             }
 
@@ -105,6 +154,99 @@ pub fn install_signal_handlers() -> io::Result<()> {
     }
 
     Ok(())
+}
+
+/// Returns `true` if the parent process has left `sig` ignored.
+///
+/// The current action of `SIGPIPE` has been set by the Rust runtime, so the action it had
+/// when the process was started is used for it.
+#[cfg(unix)]
+fn is_ignored(sig: libc::c_int) -> bool {
+    if sig == libc::SIGPIPE {
+        return SIGPIPE_IGNORED_AT_START.load(Ordering::Relaxed);
+    }
+
+    // SAFETY: an all-zero sigaction is a valid value to be overwritten.
+    let mut old: libc::sigaction = unsafe { std::mem::zeroed() };
+    // SAFETY: `old` is a valid sigaction to store the current action in.
+    let queried = unsafe { libc::sigaction(sig, std::ptr::null(), &mut old) } == 0;
+    queried && old.sa_sigaction == libc::SIG_IGN
+}
+
+/// Restores the default action of `SIGPIPE`, which terminates the process, unless the parent
+/// process has left it ignored.
+///
+/// This is for programs that don't call [`install_signal_handlers`]. The Rust runtime ignores
+/// `SIGPIPE`, but like upstream `xzdec` and `xz --list`, they are then terminated by it
+/// without an error message when standard output is a pipe that has been closed.
+///
+/// Does nothing on non-Unix platforms.
+pub fn restore_default_sigpipe() {
+    #[cfg(unix)]
+    if !is_ignored(libc::SIGPIPE) {
+        // SAFETY: SIG_DFL is a valid action for SIGPIPE. signal() fails only for an invalid
+        // signal number.
+        unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
+    }
+}
+
+/// Makes `command` start its program with `SIGPIPE` ignored if the parent process of this
+/// one has left it ignored.
+///
+/// The Rust standard library restores the default action of `SIGPIPE` in child processes,
+/// while the commands that the upstream scripts run inherit it being ignored. Then, e.g.,
+/// `grep` reports writing to a closed pipe instead of being terminated by `SIGPIPE`.
+///
+/// Does nothing on non-Unix platforms.
+pub fn inherit_ignored_sigpipe(command: &mut std::process::Command) {
+    #[cfg(unix)]
+    if is_ignored(libc::SIGPIPE) {
+        use std::os::unix::process::CommandExt;
+
+        // SAFETY: the closure only calls signal(), which is async-signal-safe, so it can be
+        // run in the child process between fork() and exec().
+        unsafe {
+            command.pre_exec(|| {
+                libc::signal(libc::SIGPIPE, libc::SIG_IGN);
+                Ok(())
+            });
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = command;
+}
+
+/// Returns `true` if writing to standard output that failed with a broken pipe must be
+/// reported as an error.
+///
+/// Like in upstream xz, it is not reported once [`install_signal_handlers`] has been called:
+/// `SIGPIPE` has then been caught and aborts the operation like the other signals, unless it
+/// was ignored, in which case the operation of the current file fails silently and the next
+/// files are processed. Programs that don't handle signals, like upstream `xzdec`, are
+/// terminated by `SIGPIPE` (see [`restore_default_sigpipe`]) or report the error if it is
+/// ignored.
+#[cfg(unix)]
+pub(crate) fn reports_broken_pipe() -> bool {
+    !INSTALLED.load(Ordering::Relaxed)
+}
+
+/// Returns the exit status of a child process like a POSIX shell's `$?`: its exit code, or
+/// 128 plus the number of the signal that terminated it.
+///
+/// Like the upstream scripts, the wrappers use this to pass on that `grep`, `diff` or `cmp`
+/// was terminated by a signal, e.g. by `SIGPIPE` when standard output is a closed pipe.
+/// Returns `None` if neither is known.
+pub fn shell_exit_status(status: std::process::ExitStatus) -> Option<i32> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+
+        status
+            .code()
+            .or_else(|| status.signal().map(|sig| 128 + sig))
+    }
+    #[cfg(not(unix))]
+    status.code()
 }
 
 /// Returns the signal that has been caught by a handler of [`install_signal_handlers`], if
@@ -145,22 +287,49 @@ pub(crate) fn io_aborted() -> bool {
 pub fn exit_if_signaled() {
     #[cfg(unix)]
     if let Some(sig) = caught_signal() {
-        // SAFETY: an all-zero sigaction is a valid value, whose fields are set below.
-        let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
-        action.sa_sigaction = libc::SIG_DFL;
-        // SAFETY: `action.sa_mask` is a valid sigset_t to fill.
-        unsafe { libc::sigfillset(&mut action.sa_mask) };
-        action.sa_flags = 0;
-
-        // SAFETY: `action` is a valid sigaction, and `sig` is one of the hooked signals.
-        unsafe {
-            libc::sigaction(sig, &action, std::ptr::null_mut());
-            libc::raise(sig);
-        }
+        raise_with_default_action(sig);
 
         // The default action of all the hooked signals terminates the process, so this is
         // reached only if raising the signal failed. Don't exit successfully anyway.
         std::process::exit(1);
+    }
+}
+
+/// Terminates the process with the signal that terminated a child process, if it was
+/// terminated by one.
+///
+/// This is for wrappers that run a program like upstream does with `exec`, so that the parent
+/// sees the same exit status as if this process had been replaced by the child. Returns if
+/// the child exited normally, or if the default action of its signal doesn't terminate this
+/// process.
+pub fn exit_if_terminated_by_signal(status: std::process::ExitStatus) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+
+        if let Some(sig) = status.signal() {
+            raise_with_default_action(sig);
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = status;
+}
+
+/// Restores the default action of `sig` and raises it.
+#[cfg(unix)]
+fn raise_with_default_action(sig: libc::c_int) {
+    // SAFETY: an all-zero sigaction is a valid value, whose fields are set below.
+    let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+    action.sa_sigaction = libc::SIG_DFL;
+    // SAFETY: `action.sa_mask` is a valid sigset_t to fill.
+    unsafe { libc::sigfillset(&mut action.sa_mask) };
+    action.sa_flags = 0;
+
+    // SAFETY: `action` is a valid sigaction. sigaction() and raise() fail without side
+    // effects for a signal whose action cannot be changed or that doesn't exist.
+    unsafe {
+        libc::sigaction(sig, &action, std::ptr::null_mut());
+        libc::raise(sig);
     }
 }
 

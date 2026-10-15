@@ -108,7 +108,12 @@ fn entry_count(dir: &Path) -> usize {
 
 /// Compresses `data` to `path` with our xz.
 fn write_xz(path: &Path, data: &[u8]) {
-    let mut child = Command::new(BinaryType::cargo("xz").get_path())
+    write_compressed("xz", path, data);
+}
+
+/// Compresses `data` to `path` with our `program` (`xz` or `lzma`).
+fn write_compressed(program: &str, path: &Path, data: &[u8]) {
+    let mut child = Command::new(BinaryType::cargo(program).get_path())
         .arg("-c")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -381,6 +386,220 @@ fn signal_removes_temporary_files_of_xzless_and_xzmore() {
                 assert_eq!(stderr, "", "{what}");
                 assert_eq!(entry_count(&fixture.tmp), 0, "{what}");
             }
+        }
+    }
+}
+
+/// Returns a pipe whose reading end has been closed, so that writing to it raises `SIGPIPE`
+/// or, if that is ignored, fails with a broken pipe.
+fn closed_pipe() -> Stdio {
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    Stdio::from(writer)
+}
+
+/// Files for testing writing to standard output when it is a closed pipe. `missing` doesn't
+/// exist, so that processing it would be reported.
+struct BrokenPipeFixture {
+    dir: tempfile::TempDir,
+}
+
+impl BrokenPipeFixture {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("plain"), b"plain\n").unwrap();
+        write_xz(&dir.path().join("a.xz"), b"a\n");
+        write_xz(&dir.path().join("b.xz"), b"b\n");
+        write_compressed("lzma", &dir.path().join("a.lzma"), b"a\n");
+        Self { dir }
+    }
+
+    /// Runs the cargo binary `name` with `args` in the directory of the files and with
+    /// standard output being a closed pipe, after setting the action of `SIGPIPE` to
+    /// `action`.
+    ///
+    /// Returns the exit status and standard error.
+    fn run(&self, name: &str, args: &[&str], action: libc::sighandler_t) -> (ExitStatus, String) {
+        let args: Vec<&Path> = args.iter().map(Path::new).collect();
+        let mut command = ChildGuard::command(name, &args, &[], libc::SIGPIPE, action);
+        command.current_dir(self.dir.path()).stdout(closed_pipe());
+        ChildGuard::spawn(&mut command).wait()
+    }
+}
+
+/// Like upstream, writing to a closed pipe terminates the tools by `SIGPIPE` without an error
+/// message and before further files are processed: xz and the tools based on it catch it and
+/// then raise it again, while xzdec and `xz --list` don't handle it.
+#[test]
+fn closed_stdout_terminates_with_sigpipe() {
+    let fixture = BrokenPipeFixture::new();
+
+    for (name, args) in [
+        ("xz", &["-dc", "a.xz", "missing"][..]),
+        ("xz", &["-c", "plain", "missing"]),
+        ("xz", &["-dcf", "plain", "missing"]),
+        ("xz", &["-l", "a.xz", "b.xz"]),
+        ("unxz", &["-c", "a.xz", "missing"]),
+        ("xzcat", &["a.xz", "missing"]),
+        ("lzma", &["-c", "plain", "missing"]),
+        ("unlzma", &["-c", "a.lzma", "missing"]),
+        ("lzcat", &["a.lzma", "missing"]),
+        ("xzdec", &["a.xz", "missing"]),
+    ] {
+        let (status, stderr) = fixture.run(name, args, libc::SIG_DFL);
+        let what = format!("{name} {args:?}");
+        assert_eq!(status.signal(), Some(libc::SIGPIPE), "{what}: {status:?}");
+        assert_eq!(stderr, "", "{what}");
+    }
+}
+
+/// Like upstream, if the parent has left `SIGPIPE` ignored, xz and the tools based on it
+/// don't report writing to a closed pipe and process the further files, without the broken
+/// pipe affecting the exit status. xzdec reports it and exits with status 1 at once. `xz
+/// --list` lists the further files and, like `tuklib_exit()`, reports it once at the end and
+/// only if no other error has been reported.
+#[test]
+fn closed_stdout_with_sigpipe_ignored() {
+    let fixture = BrokenPipeFixture::new();
+
+    for (name, args, code, expected_stderr) in [
+        (
+            "xz",
+            &["-dc", "a.xz", "missing", "b.xz"][..],
+            1,
+            "xz: missing: No such file or directory\n",
+        ),
+        ("xz", &["-c", "plain"], 0, ""),
+        ("xzcat", &["a.xz", "b.xz"], 0, ""),
+        (
+            "xz",
+            &["-l", "a.xz", "b.xz"],
+            1,
+            "xz: Writing to standard output failed: Broken pipe\n",
+        ),
+        (
+            "xz",
+            &["-l", "a.xz", "missing", "b.xz"],
+            1,
+            "xz: missing: No such file or directory\n",
+        ),
+        (
+            "xz",
+            &["--robot", "-l", "a.xz", "b.xz"],
+            1,
+            "xz: Writing to standard output failed: Broken pipe\n",
+        ),
+        (
+            "xzdec",
+            &["a.xz", "b.xz"],
+            1,
+            "xzdec: Cannot write to standard output: Broken pipe\n",
+        ),
+    ] {
+        let (status, stderr) = fixture.run(name, args, libc::SIG_IGN);
+        let what = format!("{name} {args:?}");
+        assert_eq!(status.code(), Some(code), "{what}: {status:?}: {stderr}");
+        assert_eq!(stderr, expected_stderr, "{what}");
+    }
+}
+
+/// Like `xz -dc file.xz | head -c 1`: once the reader has closed the pipe, xz is terminated
+/// by `SIGPIPE` without an error message and doesn't process the next file.
+#[test]
+fn reader_closing_stdout_early_terminates_xz() {
+    let dir = tempfile::tempdir().unwrap();
+    let compressed = dir.path().join("zeros.xz");
+    // The decompressed data doesn't fit into the pipe, so xz writes after the reader is gone.
+    write_xz(&compressed, &vec![0; 4 * MB]);
+    let missing = dir.path().join("missing");
+
+    let mut command = ChildGuard::command(
+        "xz",
+        &[Path::new("-dc"), &compressed, &missing],
+        &[],
+        libc::SIGPIPE,
+        libc::SIG_DFL,
+    );
+    command.stdout(Stdio::piped());
+    let mut child = ChildGuard::spawn(&mut command);
+    let mut stdout = child.0.stdout.take().unwrap();
+    let mut byte = [0; 1];
+    stdout.read_exact(&mut byte).unwrap();
+    drop(stdout);
+
+    let (status, stderr) = child.wait();
+    assert_eq!(status.signal(), Some(libc::SIGPIPE), "{status:?}");
+    assert_eq!(stderr, "");
+}
+
+/// Like the upstream scripts, xzgrep, xzdiff and xzcmp exit with 128 plus the signal number
+/// if grep, diff or cmp is terminated by a signal, such as `SIGPIPE` when standard output is a
+/// closed pipe.
+#[test]
+fn closed_stdout_of_wrapper_children() {
+    let fixture = BrokenPipeFixture::new();
+
+    for (name, args) in [
+        ("xzgrep", &["a", "a.xz", "b.xz"][..]),
+        ("xzdiff", &["a.xz", "b.xz"]),
+        ("xzcmp", &["a.xz", "b.xz"]),
+    ] {
+        let (status, stderr) = fixture.run(name, args, libc::SIG_DFL);
+        let what = format!("{name} {args:?}");
+        assert_eq!(
+            status.code(),
+            Some(128 + libc::SIGPIPE),
+            "{what}: {status:?}: {stderr}"
+        );
+        assert_eq!(stderr, "", "{what}");
+    }
+}
+
+/// Like the upstream scripts, the programs that xzgrep, xzdiff, xzcmp, xzless and xzmore run
+/// keep `SIGPIPE` ignored if the parent has left it ignored, and otherwise get its default
+/// action. Like upstream, which executes the pager in its place, xzless and xzmore are
+/// terminated by the signal that terminated the pager.
+#[test]
+fn wrapper_children_inherit_sigpipe_action() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("script");
+    // A shell started with SIGPIPE ignored can't restore its action, so the script survives
+    // raising it only in that case. The tools run it as `sh [ARG]... -- script ...`, with the
+    // script as the pattern of xzgrep.
+    std::fs::write(&script, b"kill -s PIPE $$\nexit 3\n").unwrap();
+    std::fs::write(dir.path().join("plain"), b"plain\n").unwrap();
+
+    for (name, program_var, args) in [
+        ("xzgrep", "GREP", &["script", "plain"][..]),
+        ("xzdiff", "DIFF", &["script", "plain"]),
+        ("xzcmp", "CMP", &["script", "plain"]),
+        ("xzless", "PAGER", &["script"]),
+        ("xzmore", "PAGER", &["script"]),
+    ] {
+        let args: Vec<&Path> = args.iter().map(Path::new).collect();
+        for action in [libc::SIG_DFL, libc::SIG_IGN] {
+            let mut command = ChildGuard::command(
+                name,
+                &args,
+                &[(program_var, Path::new("sh"))],
+                libc::SIGPIPE,
+                action,
+            );
+            command.current_dir(dir.path());
+            let (status, stderr) = ChildGuard::spawn(&mut command).wait();
+            let what = format!("{name}, ignored {}", action == libc::SIG_IGN);
+            if action == libc::SIG_IGN {
+                assert_eq!(status.code(), Some(3), "{what}: {status:?}: {stderr}");
+            } else if name == "xzless" || name == "xzmore" {
+                assert_eq!(status.signal(), Some(libc::SIGPIPE), "{what}: {status:?}");
+            } else {
+                assert_eq!(
+                    status.code(),
+                    Some(128 + libc::SIGPIPE),
+                    "{what}: {status:?}: {stderr}"
+                );
+            }
+            assert_eq!(stderr, "", "{what}");
         }
     }
 }

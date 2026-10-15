@@ -497,9 +497,18 @@ pub enum Error {
     #[error("Compressed data cannot be read from a terminal")]
     CompressedInputFromTerminal,
 
-    /// Failed to write to stdout/stderr.
-    #[error("{source}")]
+    /// Failed to write to stdout.
+    #[error("Writing to standard output failed: {source}")]
     WriteOutput {
+        /// Underlying I/O error.
+        #[source]
+        source: IoErrorNoCode,
+    },
+
+    /// Failed to write the compressed or decompressed data to stdout, worded like upstream
+    /// `xzdec` does.
+    #[error("Cannot write to standard output: {source}")]
+    WriteCodedOutput {
         /// Underlying I/O error.
         #[source]
         source: IoErrorNoCode,
@@ -528,6 +537,8 @@ impl Error {
             Error::ListModeStdinUnsupported
                 | Error::CompressedOutputToTerminal
                 | Error::CompressedInputFromTerminal
+                | Error::WriteOutput { .. }
+                | Error::WriteCodedOutput { .. }
         )
     }
 }
