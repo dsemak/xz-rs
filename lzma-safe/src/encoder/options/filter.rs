@@ -269,6 +269,18 @@ impl RawFilters {
     }
 }
 
+/// Calculates the memory usage of a raw encoder with the given filter chain.
+///
+/// This is also the memory usage of a single-threaded `.xz` or `.lzma` encoder using the
+/// chain, apart from a small constant overhead.
+///
+/// # Returns
+///
+/// The memory usage in bytes, or `None` if liblzma rejects the filter chain.
+pub fn raw_encoder_memusage(configs: &[FilterConfig]) -> Option<u64> {
+    crate::ffi::lzma_raw_encoder_memusage(&prepare_filters(configs))
+}
+
 /// Prepares a single-filter raw LZMA1 chain using already-validated encoder options.
 pub fn prepare_lzma1_filters(options: &super::Lzma1Options, filter_type: FilterType) -> RawFilters {
     debug_assert!(matches!(

@@ -12,8 +12,9 @@ use opts::XzOpts;
 
 use xz_cli::argfiles::{Delimiter, FileList};
 use xz_cli::{
-    check_compressed_output, exit_if_signaled, format_diagnostic_for_stderr,
-    install_signal_handlers, print_usage_error, restore_default_sigpipe, run_cli, OperationMode,
+    check_compressed_output, check_compression_settings, exit_if_signaled,
+    format_diagnostic_for_stderr, install_signal_handlers, print_usage_error,
+    restore_default_sigpipe, run_cli, OperationMode,
 };
 use xz_cli::{CliConfig, Diagnostic, DiagnosticCause, Error, IoErrorNoCode};
 
@@ -34,6 +35,12 @@ fn main() {
             process::exit(1);
         }
     };
+
+    // Like upstream, the compression settings are checked against the memory usage limit
+    // before anything else is done.
+    if let Err(err) = check_compression_settings(&config, PROGRAM_NAME) {
+        exit_with_error(&config, &Diagnostic::new(err, PROGRAM_NAME, None));
+    }
 
     let name_list = match NameList::open(&opts) {
         Ok(name_list) => name_list,

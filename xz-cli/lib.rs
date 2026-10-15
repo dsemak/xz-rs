@@ -26,7 +26,7 @@ pub use error::{
 pub use io::{
     generate_output_filename, has_compression_extension, open_input, open_output, validate_suffix,
 };
-pub use operations::{compress_file, decompress_file};
+pub use operations::{check_compression_settings, compress_file, decompress_file};
 pub use process::{cleanup_input_file, parse_memory_limit, process_file, run_cli};
 pub use signals::{
     caught_signal, exit_if_signaled, exit_if_terminated_by_signal, inherit_ignored_sigpipe,

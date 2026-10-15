@@ -47,6 +47,41 @@ pub(crate) fn lzma_stream_encoder_mt(
     result_from_lzma_ret(ret, raw_filters)
 }
 
+/// Initialise a single-threaded `.xz` encoder with a custom filter chain via
+/// `lzma_stream_encoder`.
+pub(crate) fn lzma_stream_encoder(
+    filters: &encoder::options::RawFilters,
+    check: encoder::options::IntegrityCheck,
+    stream: &mut Stream,
+) -> Result<()> {
+    // SAFETY: The stream is valid and not already initialized. `filters` is a terminated
+    // filter chain whose option buffers stay valid for the duration of this call.
+    let ret = unsafe {
+        liblzma_sys::lzma_stream_encoder(stream.lzma_stream(), filters.as_ptr(), check.into())
+    };
+    result_from_lzma_ret(ret, ())
+}
+
+/// Calculate the memory usage of the multithreaded encoder via
+/// `lzma_stream_encoder_mt_memusage`, or `None` if the options are invalid.
+pub(crate) fn lzma_stream_encoder_mt_memusage(config: &encoder::Options) -> Option<u64> {
+    // Build mt options and prepare filter chain in this scope so pointers stay valid.
+    let (mt, _raw_filters) = config.to_lzma_options();
+
+    // SAFETY: `mt` and its filter chain memory are valid for the duration of this call.
+    let memusage = unsafe { liblzma_sys::lzma_stream_encoder_mt_memusage(&raw const mt) };
+    (memusage != u64::MAX).then_some(memusage)
+}
+
+/// Calculate the memory usage of a raw encoder filter chain via `lzma_raw_encoder_memusage`,
+/// or `None` if the filter chain is invalid.
+pub(crate) fn lzma_raw_encoder_memusage(filters: &encoder::options::RawFilters) -> Option<u64> {
+    // SAFETY: `filters` is a terminated filter chain whose option buffers stay valid for the
+    // duration of this call.
+    let memusage = unsafe { liblzma_sys::lzma_raw_encoder_memusage(filters.as_ptr()) };
+    (memusage != u64::MAX).then_some(memusage)
+}
+
 /// Initialise an XZ decoder with `lzma_stream_decoder`.
 pub(crate) fn lzma_stream_decoder(
     memlimit: u64,
@@ -417,4 +452,10 @@ pub(crate) fn lzma_check_is_supported(check_id: u32) -> bool {
     // SAFETY: `lzma_check_is_supported` is a pure function that doesn't keep the
     // pointer; it only inspects the passed check ID.
     unsafe { liblzma_sys::lzma_check_is_supported(check_id) != 0 }
+}
+
+/// Returns the amount of physical memory (RAM) in bytes, or 0 if it cannot be determined.
+pub(crate) fn lzma_physmem() -> u64 {
+    // SAFETY: `lzma_physmem` takes no arguments and has no preconditions.
+    unsafe { liblzma_sys::lzma_physmem() }
 }

@@ -1,5 +1,5 @@
 use crate::add_test;
-use crate::common::{Fixture, SAMPLE_TEXT};
+use crate::common::{generated_text, BinaryType, Fixture, SAMPLE_TEXT};
 
 // Test `--lzma1` option.
 add_test!(lzma1_option, async {
@@ -124,4 +124,61 @@ add_test!(decompress_stdout_force_copies_unknown_input, async {
         .await;
     assert!(!output.status.success());
     assert_eq!(output.stderr, "lzma: (stdin): File format not recognized\n");
+});
+
+// Test that the LZMA1 dictionary size is adjusted for the `.lzma` format like upstream.
+add_test!(lzma1_dictionary_size_is_adjusted_to_limit, async {
+    let data = generated_text();
+    let mut fixture = Fixture::with_file("input", b"");
+
+    let output = fixture
+        .run_cargo_like_upstream("lzma", &["-9", "-M", "50MiB", "-c"], &data)
+        .await;
+    assert!(output.status.success());
+    assert_eq!(
+        output.stderr,
+        "lzma: Adjusted LZMA1 dictionary size from 64 MiB to 4 MiB to not exceed the memory \
+         usage limit of 50 MiB\n"
+    );
+
+    let explicit = fixture
+        .run_with_stdin_raw(
+            BinaryType::cargo("lzma"),
+            &["--lzma1=preset=9,dict=4MiB", "-c"],
+            &data,
+        )
+        .await;
+    assert!(explicit.status.success(), "{}", explicit.stderr);
+    assert!(explicit.stdout_raw == output.stdout_raw);
+});
+
+// Test that `--memlimit-compress` and `--no-adjust` are accepted and applied like upstream.
+add_test!(no_adjust_fails_if_limit_is_too_low, async {
+    let data = generated_text();
+    let mut fixture = Fixture::with_file("input", b"");
+
+    let output = fixture
+        .run_cargo_like_upstream(
+            "lzma",
+            &["--no-adjust", "-9", "--memlimit-compress=50MiB", "-c"],
+            &data,
+        )
+        .await;
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout_raw.is_empty());
+    assert_eq!(
+        output.stderr,
+        "lzma: Memory usage limit is too low for the given filter setup.\n\
+         lzma: 674 MiB of memory is required. The limit is 50 MiB.\n"
+    );
+
+    let output = fixture
+        .run_cargo_like_upstream("lzma", &["-9", "--memlimit-compress=50MiB", "-c"], &data)
+        .await;
+    assert!(output.status.success(), "{}", output.stderr);
+    assert_eq!(
+        output.stderr,
+        "lzma: Adjusted LZMA1 dictionary size from 64 MiB to 4 MiB to not exceed the memory \
+         usage limit of 50 MiB\n"
+    );
 });

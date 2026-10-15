@@ -68,6 +68,45 @@ impl Encoder {
         })
     }
 
+    /// Creates a new single-threaded encoder with a custom filter chain and integrity check.
+    ///
+    /// # Parameters
+    ///
+    /// * `filters` - Filter chain to use (see [`options::FilterConfig`]).
+    /// * `check` - Integrity check type (see [`options::IntegrityCheck`]).
+    /// * `stream` - An initialized [`Stream`] for LZMA operations.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::OptionsError`] if the filter chain is invalid.
+    /// Returns [`crate::Error::MemError`] if memory allocation fails.
+    /// Returns [`crate::Error::UnsupportedCheck`] if the integrity check type is not supported.
+    /// Returns [`crate::Error::ProgError`] if the encoder is misused.
+    ///
+    /// # Returns
+    ///
+    /// Returns the new encoder if successful.
+    pub fn new_with_filters(
+        filters: Vec<options::FilterConfig>,
+        check: options::IntegrityCheck,
+        mut stream: Stream,
+    ) -> Result<Self> {
+        let prepared_filters = options::prepare_filters(&filters);
+        crate::ffi::lzma_stream_encoder(&prepared_filters, check, &mut stream)?;
+
+        Ok(Encoder {
+            options: Options {
+                check,
+                filters,
+                ..Default::default()
+            },
+            stream: Some(stream),
+            total_in: 0,
+            total_out: 0,
+            _prepared_filters: Some(prepared_filters),
+        })
+    }
+
     /// Creates a new multi-threaded encoder with the specified options.
     ///
     /// # Parameters

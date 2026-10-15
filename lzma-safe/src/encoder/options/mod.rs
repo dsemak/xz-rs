@@ -6,9 +6,10 @@ mod lzma1;
 mod present;
 
 pub use check::IntegrityCheck;
+pub(crate) use filter::prepare_filters;
 pub use filter::{
-    prepare_lzma1_filters, BcjOptions, DeltaOptions, FilterConfig, FilterOptions, FilterType,
-    LzmaOptions, OwnedFilterOptions, RawFilters,
+    prepare_lzma1_filters, raw_encoder_memusage, BcjOptions, DeltaOptions, FilterConfig,
+    FilterOptions, FilterType, LzmaOptions, OwnedFilterOptions, RawFilters,
 };
 pub use lzma1::{Lzma1Options, MatchFinder, Mode};
 pub use present::Compression;
@@ -108,6 +109,15 @@ impl Options {
     pub fn with_filter(mut self, filter: FilterConfig) -> Self {
         self.filters.push(filter);
         self
+    }
+
+    /// Calculates the memory usage of the multithreaded encoder with these options.
+    ///
+    /// # Returns
+    ///
+    /// The memory usage in bytes, or `None` if liblzma rejects the options.
+    pub fn memusage(&self) -> Option<u64> {
+        crate::ffi::lzma_stream_encoder_mt_memusage(self)
     }
 
     /// Convert to the raw `lzma_mt` structure and keep filter buffers alive if needed.

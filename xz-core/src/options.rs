@@ -23,6 +23,10 @@ use crate::config::{EncodeFormat, UnknownInputPolicy};
 use crate::error::{Error, Result};
 use crate::threading::{sanitize_threads, Threading};
 
+mod memlimit;
+
+pub use memlimit::MemlimitAdjustment;
+
 const DEFAULT_INPUT_BUFFER: usize = 64 * 1024;
 const DEFAULT_OUTPUT_BUFFER: usize = 64 * 1024;
 
@@ -37,6 +41,8 @@ pub struct CompressionOptions {
     filters: Vec<FilterConfig>,
     format: EncodeFormat,
     lzma1: Option<lzma1::Lzma1Options>,
+    memlimit: Option<NonZeroU64>,
+    auto_adjust: bool,
     input_buffer_size: NonZeroUsize,
     output_buffer_size: NonZeroUsize,
 }
@@ -52,6 +58,8 @@ impl Default for CompressionOptions {
             filters: Vec::new(),
             format: EncodeFormat::Xz,
             lzma1: None,
+            memlimit: None,
+            auto_adjust: true,
             input_buffer_size: NonZeroUsize::new(DEFAULT_INPUT_BUFFER).unwrap(),
             output_buffer_size: NonZeroUsize::new(DEFAULT_OUTPUT_BUFFER).unwrap(),
         }
@@ -214,6 +222,37 @@ impl CompressionOptions {
         self
     }
 
+    /// Sets the memory usage limit for compression.
+    ///
+    /// Like upstream `xz`, if the multi-threaded encoder would need more memory, the number of
+    /// threads is reduced first. If even one thread needs too much, the single-threaded
+    /// encoder is used instead, and if that is not enough either, the dictionary size of the
+    /// LZMA1 or LZMA2 filter is reduced. Both of these change the compressed output, so they
+    /// can be disabled with [`Self::with_auto_adjust`]. The single-threaded encoder ignores
+    /// the block size and timeout settings. With [`EncodeFormat::Raw`], the settings are
+    /// never adjusted.
+    ///
+    /// If `None` (default), the memory usage isn't limited, except that with
+    /// [`Threading::Auto`] the number of threads is reduced to keep the memory usage of the
+    /// multi-threaded encoder within a quarter of the physical memory if possible.
+    ///
+    /// Use [`Self::memlimit_adjustments`] to find out how the settings are adjusted.
+    #[must_use]
+    pub fn with_memlimit(mut self, limit: Option<NonZeroU64>) -> Self {
+        self.memlimit = limit;
+        self
+    }
+
+    /// Sets whether settings that change the compressed output may be adjusted to meet the
+    /// memory usage limit set with [`Self::with_memlimit`] (default `true`).
+    ///
+    /// The number of threads of the multi-threaded encoder is reduced either way.
+    #[must_use]
+    pub fn with_auto_adjust(mut self, auto_adjust: bool) -> Self {
+        self.auto_adjust = auto_adjust;
+        self
+    }
+
     /// Sets the input buffer size for reading source data.
     ///
     /// Larger buffers can improve performance by reducing the number of read
@@ -243,21 +282,28 @@ impl CompressionOptions {
     }
 
     fn build_xz_encoder(&self) -> Result<Encoder> {
-        let threads = match sanitize_threads(self.threads) {
-            Ok(count) => count.max(1),
-            Err(Error::InvalidThreadCount { maximum, .. }) => maximum.max(1),
-            Err(other) => return Err(other),
-        };
+        let setup = self.xz_setup()?;
         let stream = Stream::default();
 
-        if threads <= 1
-            && self.block_size.is_none()
-            && self.timeout.is_none()
-            && self.filters.is_empty()
-        {
-            return Encoder::new(self.level, self.check, stream).map_err(Error::from);
-        }
+        let result = match (setup.threads, setup.filters) {
+            (Some(threads), _) => Encoder::new_mt(self.mt_options(threads), stream),
+            (None, Some(filters)) => Encoder::new_with_filters(filters, self.check, stream),
+            (None, None) => Encoder::new(self.level, self.check, stream),
+        };
+        result.map_err(Error::from)
+    }
 
+    /// Returns the number of threads to use, which is at least one.
+    fn thread_count(&self) -> Result<u32> {
+        match sanitize_threads(self.threads) {
+            Ok(count) => Ok(count.max(1)),
+            Err(Error::InvalidThreadCount { maximum, .. }) => Ok(maximum.max(1)),
+            Err(other) => Err(other),
+        }
+    }
+
+    /// Returns the options of the multi-threaded `.xz` encoder using `threads` threads.
+    fn mt_options(&self, threads: u32) -> EncoderMtOptions {
         let mut options = EncoderMtOptions::default()
             .with_level(self.level)
             .with_check(self.check)
@@ -275,7 +321,7 @@ impl CompressionOptions {
             options = options.with_filters(self.filters.clone());
         }
 
-        Encoder::new_mt(options, stream).map_err(Error::from)
+        options
     }
 
     fn build_lzma_encoder(&self) -> Result<AloneEncoder> {
@@ -308,11 +354,16 @@ impl CompressionOptions {
             ));
         }
 
-        let options = match self.lzma1.clone() {
-            Some(v) => v,
-            None => lzma1::Lzma1Options::from_preset(self.level).map_err(Error::from)?,
-        };
+        let (options, _) = self.fit_lzma1_to_memlimit(self.alone_lzma1_options()?, true)?;
         AloneEncoder::new(options, Stream::default()).map_err(Error::from)
+    }
+
+    /// Returns the LZMA1 options of the `.lzma` encoder.
+    fn alone_lzma1_options(&self) -> Result<lzma1::Lzma1Options> {
+        match self.lzma1.clone() {
+            Some(options) => Ok(options),
+            None => lzma1::Lzma1Options::from_preset(self.level).map_err(Error::from),
+        }
     }
 
     fn build_raw_encoder(&self) -> Result<RawEncoder> {
@@ -344,10 +395,15 @@ impl CompressionOptions {
             ));
         }
 
-        let options = self.lzma1.clone().ok_or_else(|| {
-            Error::InvalidOption("raw format requires explicit LZMA1 filter options".into())
-        })?;
+        let (options, _) = self.fit_lzma1_to_memlimit(self.raw_lzma1_options()?, false)?;
         RawEncoder::new_lzma1(options, Stream::default()).map_err(Error::from)
+    }
+
+    /// Returns the LZMA1 options of the raw encoder.
+    fn raw_lzma1_options(&self) -> Result<lzma1::Lzma1Options> {
+        self.lzma1.clone().ok_or_else(|| {
+            Error::InvalidOption("raw format requires explicit LZMA1 filter options".into())
+        })
     }
 
     pub(crate) fn input_capacity(&self) -> usize {

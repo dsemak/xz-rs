@@ -1,5 +1,12 @@
 //! Byte-size formatting helpers.
 
+/// Convert a byte count to mebibytes, rounding up like upstream `round_up_to_mib()`.
+pub(crate) fn round_up_to_mib(bytes: u64) -> u64 {
+    const MIB: u64 = 1024 * 1024;
+
+    bytes / MIB + u64::from(!bytes.is_multiple_of(MIB))
+}
+
 /// Format a byte count like upstream `xz -l`.
 ///
 /// Uses `KiB` for values >= 1024 bytes and `MiB` for values >= 1 MiB.

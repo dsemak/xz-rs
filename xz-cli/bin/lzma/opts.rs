@@ -98,7 +98,15 @@ pub struct LzmaOpts {
     #[arg(short = 'T', long = "threads", value_name = "NUM")]
     pub threads: Option<usize>,
 
-    /// Memory usage limit for decompression
+    /// Memory usage limit for compression
+    #[arg(
+        long = "memlimit-compress",
+        value_name = "LIMIT",
+        value_parser = parse_memory_limit
+    )]
+    pub memlimit_compress: Option<u64>,
+
+    /// Memory usage limit for compression and decompression
     #[arg(
         short = 'M',
         long = "memory",
@@ -107,6 +115,18 @@ pub struct LzmaOpts {
         value_parser = parse_memory_limit
     )]
     pub memory: Option<u64>,
+
+    /// Memory usage limit for decompression
+    #[arg(
+        long = "memlimit-decompress",
+        value_name = "LIMIT",
+        value_parser = parse_memory_limit
+    )]
+    pub memlimit_decompress: Option<u64>,
+
+    /// Disable automatic memory limit adjustment
+    #[arg(long = "no-adjust")]
+    pub no_adjust: bool,
 
     /// Decompress only the first stream, ignore remaining input
     #[arg(long = "single-stream")]
@@ -178,8 +198,8 @@ impl LzmaOpts {
             no_warn: false,
             level: self.compression_level(),
             threads: self.threads,
-            compression_memory_limit: self.memory,
-            memory_limit: self.memory,
+            compression_memory_limit: self.memlimit_compress.or(self.memory),
+            memory_limit: self.memlimit_decompress.or(self.memory),
             extreme: self.extreme,
             format: xz_core::config::DecodeMode::Lzma,
             check: xz_core::options::IntegrityCheck::None,
@@ -190,7 +210,7 @@ impl LzmaOpts {
             suffix: self.suffix.clone(),
             single_stream: self.single_stream,
             ignore_check: self.ignore_check,
-            no_adjust: false,
+            no_adjust: self.no_adjust,
             sparse: !self.no_sparse,
             synchronous: !self.no_sync,
             refuse_terminal: true,

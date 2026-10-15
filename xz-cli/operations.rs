@@ -9,7 +9,7 @@ use xz_core::{
     options::lzma1::Lzma1Options,
     options::{
         BcjOptions, Compression, CompressionOptions, DecompressionOptions, DeltaOptions,
-        FilterConfig, FilterOptions, FilterType, Flags, LzmaOptions,
+        FilterConfig, FilterOptions, FilterType, Flags, LzmaOptions, MemlimitAdjustment,
     },
     pipeline::{compress, decompress},
     ratio, Error as CoreError, UnknownInputPolicy,
@@ -20,6 +20,7 @@ use crate::error::{DiagnosticCause, Error, IoErrorNoCode, Result, Warning};
 use crate::format::list::{self, ListOutputContext, ListSummary};
 use crate::lzma1::parse_lzma1_options;
 use crate::terminal::check_stdin_processing;
+use crate::utils::bytes::round_up_to_mib;
 
 /// Resolve the output container format for compression.
 fn resolve_encode_format(config: &CliConfig) -> EncodeFormat {
@@ -376,6 +377,104 @@ fn apply_threads_for_compression(
     Ok(options)
 }
 
+/// Returns the memory usage limit for compression, or `None` if it is not limited.
+///
+/// Like upstream, a limit of zero means the default, which is no limit.
+fn compression_memory_limit(config: &CliConfig) -> Option<std::num::NonZeroU64> {
+    config
+        .compression_memory_limit
+        .and_then(std::num::NonZeroU64::new)
+}
+
+/// Build the compression options from the CLI configuration.
+fn build_compression_options(config: &CliConfig) -> Result<CompressionOptions> {
+    let encode_format = resolve_encode_format(config);
+
+    let compression_level = resolve_compression_level(config)?;
+
+    let options = CompressionOptions::default()
+        .with_format(encode_format)
+        .with_check(config.check)
+        .with_level(compression_level)
+        .with_memlimit(compression_memory_limit(config))
+        .with_auto_adjust(!config.no_adjust);
+    let options = apply_lzma1_overrides(options, config, encode_format, compression_level)?;
+    let options = apply_lzma2_overrides(options, config, encode_format, compression_level)?;
+    let options = apply_filters_override(options, config, encode_format, compression_level)?;
+    apply_threads_for_compression(options, config, encode_format)
+}
+
+/// Checks the compression settings against the memory usage limit like upstream `xz` does
+/// before processing any file.
+///
+/// If the settings have to be adjusted to meet the limit (see
+/// [`CompressionOptions::with_memlimit`]), a warning about each change is printed to stderr
+/// unless `--quiet` is used. Like upstream, the warnings don't affect the exit status.
+///
+/// Nothing is checked unless compressing. Invalid options are not reported here but when
+/// compressing each file.
+///
+/// # Parameters
+///
+/// * `config` - CLI configuration specifying the compression settings and the limit
+/// * `program` - Program name to prefix the warnings with
+///
+/// # Errors
+///
+/// Returns [`Error::MemlimitTooLow`] if the settings cannot be adjusted to meet the limit.
+pub fn check_compression_settings(config: &CliConfig, program: &str) -> Result<()> {
+    if config.mode != crate::config::OperationMode::Compress {
+        return Ok(());
+    }
+    let Ok(options) = build_compression_options(config) else {
+        return Ok(());
+    };
+
+    let (adjustments, result) = match options.memlimit_adjustments() {
+        Ok(adjustments) => (adjustments, Ok(())),
+        Err(CoreError::MemlimitTooLow {
+            required,
+            limit,
+            adjustments,
+        }) => {
+            let err = DiagnosticCause::from(Error::MemlimitTooLow { required, limit });
+            (adjustments, Err(err))
+        }
+        Err(_) => return Ok(()),
+    };
+
+    if config.quiet == 0 {
+        let limit = compression_memory_limit(config).map_or(u64::MAX, std::num::NonZeroU64::get);
+        for adjustment in adjustments {
+            eprintln!(
+                "{program}: {}",
+                memlimit_adjustment_message(adjustment, limit)
+            );
+        }
+    }
+    result
+}
+
+/// Returns the warning upstream `xz` prints about `adjustment` made to meet `limit`.
+fn memlimit_adjustment_message(adjustment: MemlimitAdjustment, limit: u64) -> String {
+    let limit = round_up_to_mib(limit);
+    match adjustment {
+        MemlimitAdjustment::SingleThreaded => format!(
+            "Switching to single-threaded mode to not exceed the memory usage limit of \
+             {limit} MiB"
+        ),
+        MemlimitAdjustment::DictSize { filter, from, to } => {
+            let lzma = if filter == FilterType::Lzma1 { 1 } else { 2 };
+            format!(
+                "Adjusted LZMA{lzma} dictionary size from {} MiB to {} MiB to not exceed the \
+                 memory usage limit of {limit} MiB",
+                from >> 20,
+                to >> 20
+            )
+        }
+    }
+}
+
 /// Emit verbose/robot output for a completed compression operation.
 fn emit_compress_summary(config: &CliConfig, bytes_read: u64, bytes_written: u64) {
     if !(config.verbose || config.robot) {
@@ -412,6 +511,7 @@ fn emit_compress_summary(config: &CliConfig, bytes_read: u64, bytes_written: u64
 ///
 /// - Invalid compression level (must be 0-9)
 /// - Invalid thread count (too large for [`u32`])
+/// - Memory usage limit too low for the compression settings
 /// - Compression operation failure from the underlying XZ library
 /// - I/O errors during read or write operations
 ///
@@ -423,18 +523,7 @@ pub fn compress_file(
     mut output: impl io::Write,
     config: &CliConfig,
 ) -> Result<()> {
-    let encode_format = resolve_encode_format(config);
-
-    let compression_level = resolve_compression_level(config)?;
-
-    let options = CompressionOptions::default()
-        .with_format(encode_format)
-        .with_check(config.check)
-        .with_level(compression_level);
-    let options = apply_lzma1_overrides(options, config, encode_format, compression_level)?;
-    let options = apply_lzma2_overrides(options, config, encode_format, compression_level)?;
-    let options = apply_filters_override(options, config, encode_format, compression_level)?;
-    let options = apply_threads_for_compression(options, config, encode_format)?;
+    let options = build_compression_options(config)?;
 
     // Perform compression and handle errors
     let summary = compress(&mut input, &mut output, &options)

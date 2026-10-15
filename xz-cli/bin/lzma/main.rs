@@ -11,8 +11,8 @@ mod opts;
 use opts::LzmaOpts;
 
 use xz_cli::{
-    check_compressed_output, exit_if_signaled, format_diagnostic_for_stderr,
-    install_signal_handlers, print_usage_error, run_cli, Diagnostic,
+    check_compressed_output, check_compression_settings, exit_if_signaled,
+    format_diagnostic_for_stderr, install_signal_handlers, print_usage_error, run_cli, Diagnostic,
 };
 
 const PROGRAM_NAME: &str = "lzma";
@@ -28,6 +28,16 @@ fn main() {
             process::exit(1);
         }
     };
+    // Like upstream, the compression settings are checked against the memory usage limit
+    // before anything else is done.
+    if let Err(err) = check_compression_settings(&config, PROGRAM_NAME) {
+        if let Some(msg) =
+            format_diagnostic_for_stderr(config.quiet, &Diagnostic::new(err, PROGRAM_NAME, None))
+        {
+            eprintln!("{msg}");
+        }
+        process::exit(1);
+    }
     if let Err(err) = check_compressed_output(&config, opts.files(), false) {
         print_usage_error(config.quiet, &Diagnostic::new(err, PROGRAM_NAME, None));
         process::exit(1);

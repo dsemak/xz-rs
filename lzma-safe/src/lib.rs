@@ -102,3 +102,9 @@ impl From<Action> for liblzma_sys::lzma_action {
 pub fn lzma_check_is_supported(check_id: u32) -> bool {
     ffi::lzma_check_is_supported(check_id)
 }
+
+/// Returns the amount of physical memory (RAM) in bytes, or 0 if the linked liblzma cannot
+/// determine it.
+pub fn lzma_physmem() -> u64 {
+    ffi::lzma_physmem()
+}

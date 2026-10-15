@@ -5,6 +5,8 @@ use std::path::{Path, PathBuf};
 
 use thiserror::Error;
 
+use crate::utils::bytes::round_up_to_mib;
+
 /// Formats `std::io::Error` similar to `strerror(3)` output, without the trailing
 /// `"(os error N)"` suffix that Rust includes by default.
 #[derive(Debug)]
@@ -155,16 +157,18 @@ impl Diagnostic {
 
 impl std::fmt::Display for Diagnostic {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        if self
-            .cause
-            .as_error()
-            .is_some_and(Error::is_file_independent)
-        {
-            return write!(f, "{}: {}", self.program, self.cause);
+        let error = self.cause.as_error();
+        if error.is_some_and(Error::is_file_independent) {
+            write!(f, "{}: {}", self.program, self.cause)?;
+        } else {
+            match self.file.as_deref() {
+                Some(file) => write!(f, "{}: {}: {}", self.program, file.display(), self.cause)?,
+                None => write!(f, "{}: (stdin): {}", self.program, self.cause)?,
+            }
         }
-        match self.file.as_deref() {
-            Some(file) => write!(f, "{}: {}: {}", self.program, file.display(), self.cause),
-            None => write!(f, "{}: (stdin): {}", self.program, self.cause),
+        match error.and_then(Error::detail) {
+            Some(detail) => write!(f, "\n{}: {detail}", self.program),
+            None => Ok(()),
         }
     }
 }
@@ -185,7 +189,8 @@ impl std::error::Error for Diagnostic {
 /// # Returns
 ///
 /// Returns `None` when the message should be suppressed by `quiet`,
-/// otherwise returns a formatted single-line message suitable for stderr.
+/// otherwise returns a formatted message suitable for stderr, which has a second line if
+/// upstream prints one (see [`Error::detail`]).
 pub fn format_diagnostic_for_stderr(quiet: u8, diagnostic: &Diagnostic) -> Option<String> {
     if quiet >= 2 || quiet >= 1 && diagnostic.cause.severity() == Severity::Warning {
         return None;
@@ -476,6 +481,15 @@ pub enum Error {
     #[error("Invalid memory limit: {0}")]
     InvalidMemoryLimit(String),
 
+    /// The memory usage limit for compression is too low for the compression settings
+    #[error("Memory usage limit is too low for the given filter setup.")]
+    MemlimitTooLow {
+        /// Memory usage of the encoder in bytes with the settings closest to the limit
+        required: u64,
+        /// Memory usage limit in bytes
+        limit: u64,
+    },
+
     /// Failed to extract file information
     #[error("File format not recognized ({message})")]
     FileInfoExtraction {
@@ -535,11 +549,33 @@ impl Error {
         matches!(
             self,
             Error::ListModeStdinUnsupported
+                | Error::MemlimitTooLow { .. }
                 | Error::CompressedOutputToTerminal
                 | Error::CompressedInputFromTerminal
                 | Error::WriteOutput { .. }
                 | Error::WriteCodedOutput { .. }
         )
+    }
+
+    /// Returns the additional line upstream `xz` prints after the message of this error, if
+    /// any.
+    pub fn detail(&self) -> Option<String> {
+        match self {
+            Error::MemlimitTooLow { required, limit } => {
+                // Like upstream, the limit is shown in bytes if it is less than one MiB, so
+                // that a forgotten suffix is easy to notice.
+                let limit = if *limit < 1024 * 1024 {
+                    format!("{limit} B")
+                } else {
+                    format!("{} MiB", round_up_to_mib(*limit))
+                };
+                Some(format!(
+                    "{} MiB of memory is required. The limit is {limit}.",
+                    round_up_to_mib(*required)
+                ))
+            }
+            _ => None,
+        }
     }
 }
 

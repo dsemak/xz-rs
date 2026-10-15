@@ -3,6 +3,7 @@
 use std::fmt;
 
 use crate::config::DecodeMode;
+use crate::options::MemlimitAdjustment;
 
 pub use lzma_safe::Error as BackendError;
 
@@ -43,6 +44,17 @@ pub enum Error {
         version: String,
     },
 
+    /// The memory usage limit for compression is too low for the compression settings.
+    MemlimitTooLow {
+        /// Memory usage of the encoder in bytes with the settings closest to the limit
+        required: u64,
+        /// Memory usage limit in bytes
+        limit: u64,
+        /// Adjustments made to the settings before the limit turned out to be impossible to
+        /// meet, which upstream `xz` reports before the error
+        adjustments: Vec<MemlimitAdjustment>,
+    },
+
     /// Requested buffer could not be allocated.
     AllocationFailed {
         /// Size in bytes of the buffer that failed to allocate
@@ -67,6 +79,13 @@ impl fmt::Display for Error {
             Error::CompromisedBackend { version } => write!(
                 f,
                 "refusing to use compromised liblzma release {version}; update your system",
+            ),
+            Error::MemlimitTooLow {
+                required, limit, ..
+            } => write!(
+                f,
+                "memory usage limit of {limit} bytes is too low for the given filter setup, \
+                 {required} bytes are required",
             ),
             Error::AllocationFailed { capacity } => {
                 write!(f, "unable to allocate temporary buffer of {capacity} bytes")

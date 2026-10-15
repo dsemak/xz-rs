@@ -124,8 +124,9 @@ add_test!(memory_limited_compression, async {
     let file_path = fixture.path(FILE_NAME);
     let compressed_path = fixture.compressed_path(FILE_NAME);
 
-    // Compress with memory limit
-    let output = fixture.run_cargo("xz", &["-M", "1M", &file_path]).await;
+    // Compress with a memory limit that the default preset meets only with a smaller
+    // dictionary.
+    let output = fixture.run_cargo("xz", &["-M", "50MiB", &file_path]).await;
     assert!(output.status.success());
 
     // xzdec should decompress

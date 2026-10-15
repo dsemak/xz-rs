@@ -68,9 +68,9 @@ add_test!(memory_limit_option, async {
     let file_path = fixture.path(FILE_NAME);
     let compressed_path = fixture.compressed_path(FILE_NAME);
 
-    // Test with memory limit
+    // Test with a memory limit that the default preset meets only with a smaller dictionary.
     let output = fixture
-        .run_cargo("xz", &["-M", "1M", "-k", &file_path])
+        .run_cargo("xz", &["-M", "50MiB", "-k", &file_path])
         .await;
     assert!(output.status.success());
 
