@@ -76,10 +76,14 @@ fn main() -> Result<()> {
 
 ## Async Pipeline
 
-The async functions must run inside a Tokio runtime. liblzma does its work on Tokio's
-blocking thread pool, so the executor keeps running other tasks even on a current-thread
-runtime, while the reader and the writer are driven by the calling task. Dropping the
-future cancels the operation promptly; the output already written is left in place.
+The async functions take Tokio's `AsyncRead` and `AsyncWrite`. liblzma does its work on a
+thread of its own for each operation, so the executor keeps running other tasks even on a
+current-thread runtime, while the reader and the writer are driven by the calling task.
+That thread isn't taken from Tokio's blocking thread pool, so readers and writers that
+need the pool themselves, like `tokio::fs::File`, work whatever its size. The number of
+these threads isn't limited, so callers that need a bound should limit how many operations
+run at once, for example with a semaphore. Dropping the future cancels the operation
+promptly; the output already written is left in place.
 
 ```rust
 use std::io::Cursor;

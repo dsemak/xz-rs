@@ -2,17 +2,27 @@
 //!
 //! liblzma codes synchronously: a coder call can keep the CPU busy for a long time, and the
 //! multithreaded coders block while they wait for their worker threads. So that the
-//! executor isn't stalled, the coder runs on Tokio's blocking thread pool (see
-//! [`tokio::task::spawn_blocking`]), while the reader and the writer stay on the calling
-//! task. The coder sends its reads and writes to that task over bounded channels: it asks
-//! for input only when it needs some, like the synchronous pipeline does, and it waits for
-//! the writer once it is [`OUTPUT_QUEUE_DEPTH`] output chunks ahead. Each operation keeps
-//! one thread of the blocking pool until it ends or its future is dropped.
+//! executor isn't stalled, the coder runs on a thread of its own, while the reader and the
+//! writer stay on the calling task. The coder sends its reads and writes to that task over
+//! bounded channels: it asks for input only when it needs some, like the synchronous
+//! pipeline does, and it waits for the writer once it is [`OUTPUT_QUEUE_DEPTH`] output
+//! chunks ahead. Each operation keeps its thread until it ends or its future is dropped.
+//!
+//! The coder doesn't run on Tokio's blocking thread pool (see
+//! [`tokio::task::spawn_blocking`]) because it spends most of its time there waiting for
+//! the reader and the writer, which may need that pool themselves, like
+//! [`tokio::fs::File`] does. Once waiting coders held every thread of the pool, their
+//! reads and writes would never run.
+//!
+//! The number of these threads isn't limited: every concurrent operation has a thread of
+//! its own. Callers that need a bound should limit how many operations run at once, for
+//! example with a [`tokio::sync::Semaphore`].
 
 use std::io;
+use std::panic::{self, AssertUnwindSafe};
 
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 use crate::config::{DecompressionOutcome, StreamSummary};
 use crate::error::Result;
@@ -27,8 +37,8 @@ const OUTPUT_QUEUE_DEPTH: usize = 4;
 
 /// Compresses data asynchronously from a reader into a writer using the provided options.
 ///
-/// The encoder runs on Tokio's blocking thread pool, while `reader` and `writer` are used
-/// by the calling task.
+/// The encoder runs on a thread of its own, while `reader` and `writer` are used by the
+/// calling task.
 ///
 /// # Parameters
 ///
@@ -45,8 +55,8 @@ const OUTPUT_QUEUE_DEPTH: usize = 4;
 ///
 /// Dropping the returned future cancels compression. The output written so far is left
 /// in `writer`, which then holds an incomplete stream. The encoder stops at its next read or
-/// write and is released on its blocking thread, so dropping the future doesn't wait for
-/// the threads of the multithreaded encoder to stop.
+/// write and is released on its thread, so dropping the future doesn't wait for the threads
+/// of the multithreaded encoder to stop.
 ///
 /// # Errors
 ///
@@ -56,10 +66,7 @@ const OUTPUT_QUEUE_DEPTH: usize = 4;
 /// - Async I/O operations on reader or writer fail
 /// - Invalid compression parameters are specified
 /// - Threading limits are exceeded
-///
-/// # Panics
-///
-/// Panics if called outside of a Tokio runtime.
+/// - The thread of the encoder cannot be created
 pub async fn compress_async<R, W>(
     reader: R,
     writer: W,
@@ -69,17 +76,13 @@ where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    let options = options.clone();
-    run_coder(reader, writer, move |input, output| {
-        compress(input, output, &options)
-    })
-    .await
+    run_coder(reader, writer, compression_coder(options.clone())).await
 }
 
 /// Decompresses data asynchronously from a reader into a writer using the provided options.
 ///
-/// The decoder runs on Tokio's blocking thread pool, while `reader` and `writer` are used
-/// by the calling task.
+/// The decoder runs on a thread of its own, while `reader` and `writer` are used by the
+/// calling task.
 ///
 /// # Parameters
 ///
@@ -96,8 +99,8 @@ where
 ///
 /// Dropping the returned future cancels decompression. The output written so far is left
 /// in `writer`, which then holds only part of the decompressed data. The decoder stops at
-/// its next read or write and is released on its blocking thread, so dropping the future
-/// doesn't wait for the threads of the multithreaded decoder to stop.
+/// its next read or write and is released on its thread, so dropping the future doesn't
+/// wait for the threads of the multithreaded decoder to stop.
 ///
 /// # Errors
 ///
@@ -108,11 +111,7 @@ where
 /// - The compressed data is corrupted or invalid
 /// - Memory limits are exceeded during decompression
 /// - Threading is requested for unsupported decode modes
-///
-/// # Panics
-///
-/// Panics if called outside of a Tokio runtime, unless the input is passed through
-/// unchanged.
+/// - The thread of the decoder cannot be created
 pub async fn decompress_async<R, W>(
     mut reader: R,
     mut writer: W,
@@ -128,17 +127,33 @@ where
         return Ok(probe.build_outcome(summary, Vec::new()));
     }
 
-    let format = probe.check_format();
-    let options = options.clone();
+    let coder = decompression_coder(options.clone(), probe.check_format());
     let reader = PrefixedAsyncReader::new(probe.prefix().to_vec(), reader);
-    let (summary, unsupported_check_ids) = run_coder(reader, writer, move |input, output| {
+    let (summary, unsupported_check_ids) = run_coder(reader, writer, coder).await?;
+    Ok(probe.build_outcome(summary, unsupported_check_ids))
+}
+
+/// Returns the coder of [`compress_async`], which compresses with `options`.
+fn compression_coder(
+    options: CompressionOptions,
+) -> impl FnOnce(ChannelReader, ChannelWriter) -> Result<StreamSummary> + Send + 'static {
+    move |input, output| compress(input, output, &options)
+}
+
+/// Returns the coder of [`decompress_async`], which decompresses with `options` the input
+/// whose format check gave `format`, and also returns the IDs of the unsupported integrity
+/// checks that it met.
+fn decompression_coder(
+    options: DecompressionOptions,
+    format: Result<()>,
+) -> impl FnOnce(ChannelReader, ChannelWriter) -> Result<(StreamSummary, Vec<u32>)> + Send + 'static
+{
+    move |input, output| {
         let mut session = DecoderSession::new(&options)?;
         format?;
         let summary = decompress_stream(&mut session, input, output, &options)?;
         Ok((summary, session.into_unsupported_check_ids()))
-    })
-    .await?;
-    Ok(probe.build_outcome(summary, unsupported_check_ids))
+    }
 }
 
 /// Request of the coder to the task that owns the reader and the writer.
@@ -150,22 +165,23 @@ enum Request {
     Read(Vec<u8>),
 }
 
-/// Runs `coder` on Tokio's blocking thread pool, serving its reads from `reader` and its
-/// writes to `writer`, and flushes `writer` once `coder` has succeeded.
+/// Runs `coder` on a new thread, serving its reads from `reader` and its writes to
+/// `writer`, and flushes `writer` once `coder` has succeeded.
 ///
 /// The requests of `coder` are served in order, so the output that it has produced is
 /// written before it gets more input, like in the synchronous pipeline. Serving stops at
 /// the first I/O error, which is returned without waiting for `coder`: its next read or
 /// write then fails, as it does when the returned future is dropped, and `coder` is
-/// dropped on its blocking thread.
+/// dropped on its thread.
 ///
 /// # Errors
 ///
-/// Returns the I/O errors of `reader` and `writer`, or the error returned by `coder`.
+/// Returns the I/O errors of `reader` and `writer`, the error returned by `coder`, or the
+/// error of creating the thread.
 ///
 /// # Panics
 ///
-/// Panics if called outside of a Tokio runtime, and resumes the panics of `coder`.
+/// Resumes the panics of `coder`.
 async fn run_coder<R, W, T, F>(mut reader: R, mut writer: W, coder: F) -> Result<T>
 where
     R: AsyncRead + Unpin,
@@ -183,7 +199,14 @@ where
     let output = ChannelWriter {
         requests: request_tx,
     };
-    let worker = tokio::task::spawn_blocking(move || coder(input, output));
+    let (result_tx, result_rx) = oneshot::channel();
+    std::thread::Builder::new()
+        .name("xz-core-coder".to_owned())
+        .spawn(move || {
+            let result = panic::catch_unwind(AssertUnwindSafe(|| coder(input, output)));
+            // The receiver is gone only if the future has been dropped.
+            let _ = result_tx.send(result);
+        })?;
 
     // The requests end once `coder` has returned and dropped its senders.
     while let Some(request) = request_rx.recv().await {
@@ -204,20 +227,19 @@ where
     drop(request_rx);
     drop(input_tx);
 
-    let value = match worker.await {
+    // The thread sends the result of `coder` even when it panics.
+    let result = result_rx
+        .await
+        .map_err(|_| io::Error::other("the coder thread ended without a result"))?;
+    let value = match result {
         Ok(result) => result?,
-        Err(err) => match err.try_into_panic() {
-            Ok(payload) => std::panic::resume_unwind(payload),
-            // The runtime is shutting down and has dropped `coder` before running it.
-            Err(err) => return Err(io::Error::other(err).into()),
-        },
+        Err(payload) => panic::resume_unwind(payload),
     };
     writer.flush().await?;
     Ok(value)
 }
 
-/// Input of a coder running on the blocking thread pool, read by the task that owns the
-/// reader.
+/// Input of a coder running on its own thread, read by the task that owns the reader.
 struct ChannelReader {
     requests: mpsc::Sender<Request>,
     input: mpsc::Receiver<Vec<u8>>,
@@ -243,8 +265,7 @@ impl io::Read for ChannelReader {
     }
 }
 
-/// Output of a coder running on the blocking thread pool, written by the task that owns
-/// the writer.
+/// Output of a coder running on its own thread, written by the task that owns the writer.
 struct ChannelWriter {
     requests: mpsc::Sender<Request>,
 }
@@ -1348,26 +1369,32 @@ mod tests {
         }
     }
 
-    /// Runs `operation` on a new current-thread runtime of its own thread, cancels it after
-    /// a short time and drops the runtime, which waits for its blocking threads.
+    /// Runs `coder` like the pipelines do, reading from `reader` and discarding the output,
+    /// on a new current-thread runtime of its own thread, and cancels it after a short time.
     ///
-    /// Panics unless the operation was cancelled and its coder has stopped in time.
-    fn assert_cancellation_stops_coder<F>(operation: impl FnOnce() -> F + Send + 'static)
-    where
-        F: std::future::Future,
-    {
+    /// Panics unless the operation was cancelled and `coder` has stopped in time.
+    fn assert_cancellation_stops_coder<T: Send + 'static>(
+        reader: impl AsyncRead + Unpin + Send + 'static,
+        coder: impl FnOnce(ChannelReader, ChannelWriter) -> Result<T> + Send + 'static,
+    ) {
         const CANCEL_AFTER: Duration = Duration::from_millis(200);
 
+        // `stopped_tx` is dropped with `coder` once it has stopped.
+        let (stopped_tx, stopped_rx) = std_mpsc::channel::<()>();
+        let coder = move |input, output| {
+            let _stopped = stopped_tx;
+            coder(input, output)
+        };
         let (done_tx, done_rx) = std_mpsc::channel();
         std::thread::spawn(move || {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
                 .unwrap();
+            let operation = run_coder(reader, DiscardingWriter, coder);
             let cancelled = runtime
-                .block_on(async { tokio::time::timeout(CANCEL_AFTER, operation()).await })
+                .block_on(async { tokio::time::timeout(CANCEL_AFTER, operation).await })
                 .is_err();
-            drop(runtime);
             let _ = done_tx.send(cancelled);
         });
 
@@ -1375,6 +1402,64 @@ mod tests {
             .recv_timeout(MAX_DURATION)
             .expect("the cancelled operation didn't stop");
         assert!(cancelled, "the endless operation finished");
+        assert_eq!(
+            stopped_rx.recv_timeout(MAX_DURATION),
+            Err(std_mpsc::RecvTimeoutError::Disconnected),
+            "the coder of the cancelled operation didn't stop"
+        );
+    }
+
+    /// Temporary directory, removed with its contents when dropped.
+    struct TempDir(std::path::PathBuf);
+
+    impl TempDir {
+        /// Creates a new directory named after `name` in the temporary directory.
+        fn new(name: &str) -> Self {
+            let path = std::env::temp_dir().join(format!("xz-core-{name}-{}", std::process::id()));
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            // Files may still be open after a failure, so that removal can fail on Windows;
+            // the failure of the test is what matters then.
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Compresses and decompresses a file on `runtime`, with [`tokio::fs::File`] as the
+    /// reader and the writer, in a new directory named after `name`.
+    ///
+    /// Panics unless the round trip ends in time and gives back the original data.
+    fn assert_file_round_trip_works(runtime: tokio::runtime::Runtime, name: &str) {
+        let dir = TempDir::new(name);
+        let plain = dir.0.join("plain");
+        let compressed = dir.0.join("plain.xz");
+        let decompressed = dir.0.join("decompressed");
+        let input = pseudo_random_text(MB);
+        std::fs::write(&plain, &input).unwrap();
+
+        let round_trip = async {
+            let reader = tokio::fs::File::open(&plain).await?;
+            let writer = tokio::fs::File::create(&compressed).await?;
+            let options = CompressionOptions::default().with_level(Compression::Level1);
+            compress_async(reader, writer, &options).await?;
+
+            let reader = tokio::fs::File::open(&compressed).await?;
+            let writer = tokio::fs::File::create(&decompressed).await?;
+            let options = DecompressionOptions::default();
+            decompress_async(reader, writer, &options).await
+        };
+        let result =
+            runtime.block_on(async { tokio::time::timeout(MAX_DURATION, round_trip).await });
+        // Don't wait for the blocking tasks of a stuck round trip.
+        runtime.shutdown_background();
+
+        let outcome = result.expect("the round trip is stuck").unwrap();
+        assert_eq!(outcome.bytes_written, input.len() as u64);
+        assert!(std::fs::read(&decompressed).unwrap() == input);
     }
 
     // Test that the futures can be spawned on a multi-threaded runtime.
@@ -1429,13 +1514,11 @@ mod tests {
     // encoder.
     #[test]
     fn cancelled_compression_stops_encoder() {
-        assert_cancellation_stops_coder(|| async {
-            let options = CompressionOptions::default()
-                .with_threads(Threading::Exact(2))
-                .with_block_size(NonZeroU64::new(TIMEOUT_BLOCK_SIZE));
-            let input = EndlessReader::new(pseudo_random_text(MB));
-            compress_async(input, DiscardingWriter, &options).await
-        });
+        let options = CompressionOptions::default()
+            .with_threads(Threading::Exact(2))
+            .with_block_size(NonZeroU64::new(TIMEOUT_BLOCK_SIZE));
+        let input = EndlessReader::new(pseudo_random_text(MB));
+        assert_cancellation_stops_coder(input, compression_coder(options));
     }
 
     // Test that dropping the future of an endless decompression stops the multithreaded
@@ -1449,14 +1532,46 @@ mod tests {
         crate::pipeline::compress(pseudo_random_text(MB).as_slice(), &mut compressed, &options)
             .unwrap();
 
-        assert_cancellation_stops_coder(move || async move {
-            let options = DecompressionOptions::default()
-                .with_mode(DecodeMode::Xz)
-                .with_threads(Threading::Exact(2));
-            let input = EndlessReader::new(compressed);
-            decompress_async(input, DiscardingWriter, &options).await
-        });
+        let options = DecompressionOptions::default()
+            .with_mode(DecodeMode::Xz)
+            .with_threads(Threading::Exact(2));
+        let input = EndlessReader::new(compressed);
+        assert_cancellation_stops_coder(input, decompression_coder(options, Ok(())));
     }
+
+    // Test that file I/O, which needs Tokio's blocking thread pool, works when the pool has
+    // a single thread, on a current-thread runtime.
+    #[test]
+    fn file_io_works_with_one_blocking_thread_on_current_thread_runtime() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        assert_file_round_trip_works(runtime, "current-thread-file-io");
+    }
+
+    // Test that file I/O, which needs Tokio's blocking thread pool, works when the pool has
+    // a single thread, on a multi-thread runtime.
+    #[test]
+    fn file_io_works_with_one_blocking_thread_on_multi_thread_runtime() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        assert_file_round_trip_works(runtime, "multi-thread-file-io");
+    }
+
+    // Test that a panic of the coder is resumed by the task that awaits it.
+    async_test!(coder_panics_are_resumed, {
+        let operation = run_coder(SAMPLE, Vec::new(), |_, _| -> Result<()> {
+            panic!("coder panic");
+        });
+        let payload = tokio::spawn(operation).await.unwrap_err().into_panic();
+        assert_eq!(payload.downcast_ref::<&str>(), Some(&"coder panic"));
+    });
 
     // Test a multithreaded round trip of large input on a multi-threaded runtime.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
