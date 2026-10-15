@@ -1,0 +1,743 @@
+//! Writing, synchronizing and closing output files.
+
+use std::fs::{File, Metadata};
+use std::io;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use crate::config::{CliConfig, DEFAULT_BUFFER_SIZE};
+use crate::error::{DiagnosticCause, Error, FileFailure, IoErrorNoCode, Result, Warning};
+
+use super::{copy_attributes, open_output_file, SparseFileWriter};
+
+/// An output file that is being written.
+///
+/// Once all data has been written, [`OutputFile::finish`] must be called to copy the
+/// attributes of the input, synchronize the file to permanent storage if requested and
+/// close it, checking for errors at every step. If the operation writing the file fails,
+/// [`OutputFile::abort`] must be called instead to remove the incomplete output.
+pub(crate) struct OutputFile {
+    writer: OutputFileWriter,
+    path: PathBuf,
+    directory: Option<OutputDirectory>,
+    identity: FileIdentity,
+    force: bool,
+    write_error: Option<io::Error>,
+}
+
+impl OutputFile {
+    /// Creates the output file at `path`, applying `--force` overwrite semantics.
+    ///
+    /// # Parameters
+    ///
+    /// * `path` - Path to the output file
+    /// * `config` - CLI configuration
+    /// * `sparse` - Attempt to create a sparse file by turning long runs of zeros into holes
+    /// * `synchronous` - Synchronize the file and its directory to permanent storage in
+    ///   [`OutputFile::finish`]. Like upstream xz, the directory is opened before the file is
+    ///   created, so that there is nothing to clean up if that fails.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the directory cannot be opened or if [`open_output_file`] fails.
+    pub(crate) fn create(
+        path: &Path,
+        config: &CliConfig,
+        sparse: bool,
+        synchronous: bool,
+    ) -> Result<Self> {
+        let directory = if synchronous {
+            Some(OutputDirectory::open(path)?)
+        } else {
+            None
+        };
+        let file = open_output_file(path, config)?;
+        let identity = FileIdentity::of(&file);
+
+        let writer = if sparse {
+            OutputFileWriter::Sparse(SparseFileWriter::new(file))
+        } else {
+            OutputFileWriter::Buffered(io::BufWriter::with_capacity(DEFAULT_BUFFER_SIZE, file))
+        };
+
+        Ok(Self {
+            writer,
+            path: path.to_path_buf(),
+            directory,
+            identity,
+            force: config.force,
+            write_error: None,
+        })
+    }
+
+    /// Completes the output file after all data has been written to it.
+    ///
+    /// Mirrors `io_close()` from upstream xz: buffered data is written out, the attributes
+    /// of the input are copied, the file and its directory are synchronized if requested and
+    /// the file is closed. The input must not be removed unless this succeeds, so if any step
+    /// fails the output file is removed, since its contents cannot be trusted.
+    ///
+    /// # Parameters
+    ///
+    /// * `input_metadata` - Metadata of the input file, taken when it was opened
+    /// * `warnings` - Receives warnings about attributes that could not be copied (see
+    ///   [`copy_attributes`]). Like upstream, they are reported even if a later step fails.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if writing, synchronizing or closing the file fails, together with
+    /// warnings about removing the output file.
+    pub(crate) fn finish(
+        self,
+        input_metadata: &Metadata,
+        warnings: &mut Vec<Warning>,
+    ) -> std::result::Result<(), FileFailure> {
+        let Self {
+            writer,
+            path,
+            directory,
+            identity,
+            force,
+            write_error: _,
+        } = self;
+
+        finish_file(writer, &path, directory, input_metadata, warnings).map_err(|error| {
+            FileFailure {
+                error,
+                warnings: identity.remove(&path, force),
+            }
+        })
+    }
+
+    /// Removes the incomplete output file after the operation writing it has failed.
+    ///
+    /// Mirrors `io_close()` from upstream xz for an unsuccessful operation. If writing to
+    /// this file failed, the operation failed because of that, so like upstream a write error
+    /// about the output file is reported instead of `error`.
+    ///
+    /// # Parameters
+    ///
+    /// * `error` - The error that made the operation fail
+    ///
+    /// # Returns
+    ///
+    /// The error to report, together with warnings about removing the output file.
+    pub(crate) fn abort(self, error: DiagnosticCause) -> FileFailure {
+        let Self {
+            writer,
+            path,
+            directory,
+            identity,
+            force,
+            write_error,
+        } = self;
+
+        // Close the files before removing the output; there is no point in writing out
+        // buffered data that is going to be removed.
+        writer.discard();
+        drop(directory);
+
+        let error = match write_error {
+            Some(source) => DiagnosticCause::from(Error::WriteOutputFile {
+                path: path.clone(),
+                source: IoErrorNoCode::new(source),
+            }),
+            None => error,
+        };
+
+        FileFailure {
+            error,
+            warnings: identity.remove(&path, force),
+        }
+    }
+
+    /// Opens the existing file `path` like [`OutputFile::create`] would create it, but only
+    /// for reading, so that writing to it fails.
+    #[cfg(test)]
+    pub(crate) fn open_read_only_for_test(path: &Path) -> Self {
+        let file = File::open(path).unwrap();
+        Self {
+            identity: FileIdentity::of(&file),
+            writer: OutputFileWriter::Buffered(io::BufWriter::new(file)),
+            path: path.to_path_buf(),
+            directory: None,
+            force: false,
+            write_error: None,
+        }
+    }
+
+    /// Remembers the first error from writing to the file, so that [`OutputFile::abort`] can
+    /// report it.
+    fn track<T>(&mut self, result: io::Result<T>) -> io::Result<T> {
+        if let Err(err) = &result {
+            if self.write_error.is_none() && err.kind() != io::ErrorKind::Interrupted {
+                self.write_error = Some(copy_io_error(err));
+            }
+        }
+        result
+    }
+}
+
+impl Write for OutputFile {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let result = self.writer.write(buf);
+        self.track(result)
+    }
+
+    fn write_all(&mut self, buf: &[u8]) -> io::Result<()> {
+        let result = self.writer.write_all(buf);
+        self.track(result)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        let result = self.writer.flush();
+        self.track(result)
+    }
+}
+
+/// Returns an equivalent of `err`, which cannot be cloned but is also returned to the caller.
+fn copy_io_error(err: &io::Error) -> io::Error {
+    match err.raw_os_error() {
+        Some(code) => io::Error::from_raw_os_error(code),
+        None => io::Error::new(err.kind(), err.to_string()),
+    }
+}
+
+/// Performs the steps of [`OutputFile::finish`] except removing the output on failure.
+///
+/// The files are closed when this returns, so the output can then be removed.
+fn finish_file(
+    writer: OutputFileWriter,
+    path: &Path,
+    directory: Option<OutputDirectory>,
+    input_metadata: &Metadata,
+    warnings: &mut Vec<Warning>,
+) -> Result<()> {
+    // Seeking or setting the length of a sparse file can fail here too. Unlike upstream,
+    // which reports a failed seek as "Seeking failed when trying to create a sparse file",
+    // every failure is reported as a write error, since the sparse writer doesn't tell
+    // which step failed.
+    let file = writer.into_file().map_err(|source| {
+        DiagnosticCause::from(Error::WriteOutputFile {
+            path: path.to_path_buf(),
+            source: IoErrorNoCode::new(source),
+        })
+    })?;
+
+    warnings.extend(copy_attributes(input_metadata, &file, path));
+
+    if let Some(directory) = directory {
+        directory.sync(&file, path)?;
+    }
+
+    close_output(file, path)
+}
+
+/// Identifies the output file that was created, so that a file that has replaced it is not
+/// removed.
+struct FileIdentity {
+    /// Device and inode numbers, or `None` if they could not be determined
+    #[cfg(unix)]
+    dev_ino: Option<(u64, u64)>,
+}
+
+impl FileIdentity {
+    /// Returns the identity of the open file `file`.
+    #[cfg(unix)]
+    fn of(file: &File) -> Self {
+        use std::os::unix::fs::MetadataExt;
+
+        Self {
+            dev_ino: file
+                .metadata()
+                .ok()
+                .map(|metadata| (metadata.dev(), metadata.ino())),
+        }
+    }
+
+    /// Files are not identified on non-Unix platforms, like upstream does on Windows.
+    #[cfg(not(unix))]
+    fn of(_file: &File) -> Self {
+        Self {}
+    }
+
+    /// Removes the (closed) output file `path` if it still is the file that was created.
+    ///
+    /// Mirrors `io_unlink()` from upstream xz, including following a symbolic link with
+    /// `--force`. Failures are only warnings.
+    #[cfg_attr(not(unix), allow(unused_variables))]
+    fn remove(&self, path: &Path, force: bool) -> Vec<Warning> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+
+            let current = if force {
+                std::fs::metadata(path)
+            } else {
+                std::fs::symlink_metadata(path)
+            };
+            let current = current
+                .ok()
+                .map(|metadata| (metadata.dev(), metadata.ino()));
+            // If the identity of the created file is unknown, it cannot be verified, so the
+            // file is not removed.
+            if current.is_none() || current != self.dev_ino {
+                return vec![Warning::OutputMoved {
+                    path: path.to_path_buf(),
+                }];
+            }
+        }
+
+        // Like upstream, there is a race condition between checking the file and removing
+        // it, but at least an attempt has been made to avoid removing the wrong file.
+        match std::fs::remove_file(path) {
+            Ok(()) => Vec::new(),
+            Err(source) => vec![Warning::CannotRemoveOutput {
+                path: path.to_path_buf(),
+                reason: IoErrorNoCode::new(source).to_string(),
+            }],
+        }
+    }
+}
+
+/// Buffered writer for an output file that gives the file back once the output is complete.
+enum OutputFileWriter {
+    /// Writes all data as is.
+    Buffered(io::BufWriter<File>),
+    /// Turns long runs of zeros into holes.
+    Sparse(SparseFileWriter),
+}
+
+impl OutputFileWriter {
+    /// Writes out all buffered data and returns the file.
+    fn into_file(self) -> io::Result<File> {
+        match self {
+            Self::Buffered(writer) => writer.into_inner().map_err(io::IntoInnerError::into_error),
+            Self::Sparse(writer) => writer.into_inner(),
+        }
+    }
+
+    /// Closes the file without writing out buffered data.
+    fn discard(self) {
+        match self {
+            Self::Buffered(writer) => drop(writer.into_parts()),
+            Self::Sparse(writer) => writer.discard(),
+        }
+    }
+}
+
+impl Write for OutputFileWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            Self::Buffered(writer) => writer.write(buf),
+            Self::Sparse(writer) => writer.write(buf),
+        }
+    }
+
+    fn write_all(&mut self, buf: &[u8]) -> io::Result<()> {
+        match self {
+            Self::Buffered(writer) => writer.write_all(buf),
+            Self::Sparse(writer) => writer.write_all(buf),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Self::Buffered(writer) => writer.flush(),
+            Self::Sparse(writer) => writer.flush(),
+        }
+    }
+}
+
+/// `O_SEARCH` where it is available and usable with `fsync()`, like upstream xz.
+///
+/// It allows synchronizing a directory that lacks read permission. On Linux it is not
+/// defined by glibc and musl defines it as `O_PATH`, which cannot be used with `fsync()`,
+/// so `O_RDONLY` is used instead.
+#[cfg(any(
+    target_vendor = "apple",
+    target_os = "freebsd",
+    target_os = "netbsd",
+    target_os = "solaris",
+    target_os = "illumos",
+    target_os = "aix",
+    target_os = "cygwin"
+))]
+const O_SEARCH: libc::c_int = libc::O_SEARCH;
+#[cfg(all(
+    unix,
+    not(any(
+        target_vendor = "apple",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "solaris",
+        target_os = "illumos",
+        target_os = "aix",
+        target_os = "cygwin"
+    ))
+))]
+const O_SEARCH: libc::c_int = libc::O_RDONLY;
+
+/// The directory of an output file, kept open so that it can be synchronized after the file
+/// has been written.
+///
+/// Like upstream xz, only the file itself is synchronized on non-Unix platforms.
+struct OutputDirectory {
+    #[cfg(unix)]
+    dir: File,
+}
+
+impl OutputDirectory {
+    /// Opens the directory in which the output file `dest_path` is going to be created.
+    #[cfg(unix)]
+    fn open(dest_path: &Path) -> Result<Self> {
+        use std::fs::OpenOptions;
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let dir_path = match dest_path.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent,
+            _ => Path::new("."),
+        };
+
+        // O_NOCTTY and O_NONBLOCK are there in case O_DIRECTORY is ignored and the path no
+        // longer refers to a directory. Read access is requested only because the standard
+        // library requires an access mode; O_RDONLY is zero, so it doesn't affect O_SEARCH.
+        OpenOptions::new()
+            .read(true)
+            .custom_flags(O_SEARCH | libc::O_DIRECTORY | libc::O_NOCTTY | libc::O_NONBLOCK)
+            .open(dir_path)
+            .map(|dir| Self { dir })
+            .map_err(|source| {
+                DiagnosticCause::from(Error::OpenOutputDirectory {
+                    path: dir_path.to_path_buf(),
+                    source: IoErrorNoCode::new(source),
+                })
+            })
+    }
+
+    /// Directories are not synchronized on non-Unix platforms, so nothing is opened.
+    #[cfg(not(unix))]
+    #[allow(clippy::unnecessary_wraps)]
+    fn open(_dest_path: &Path) -> Result<Self> {
+        Ok(Self {})
+    }
+
+    /// Synchronizes the output file `dest` and this directory to permanent storage.
+    ///
+    /// Mirrors `io_sync_dest()` from upstream xz.
+    #[cfg_attr(not(unix), allow(clippy::unused_self))]
+    fn sync(self, dest: &File, dest_path: &Path) -> Result<()> {
+        fsync(dest).map_err(|source| {
+            DiagnosticCause::from(Error::SyncOutput {
+                path: dest_path.to_path_buf(),
+                source: IoErrorNoCode::new(source),
+            })
+        })?;
+
+        #[cfg(unix)]
+        fsync(&self.dir).map_err(|source| {
+            DiagnosticCause::from(Error::SyncOutputDirectory {
+                path: dest_path.to_path_buf(),
+                source: IoErrorNoCode::new(source),
+            })
+        })?;
+
+        Ok(())
+    }
+}
+
+/// Calls `fsync()` like upstream xz.
+///
+/// [`File::sync_all`] is not used because on Apple platforms it requests `F_FULLFSYNC`,
+/// which upstream does not do and which is much slower.
+#[cfg(unix)]
+fn fsync(file: &File) -> io::Result<()> {
+    use std::os::unix::io::AsRawFd;
+
+    // SAFETY: the file descriptor is owned by `file`, which keeps it open during the call.
+    if unsafe { libc::fsync(file.as_raw_fd()) } == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+/// Flushes the file to permanent storage like `_commit()` does in upstream xz.
+#[cfg(not(unix))]
+fn fsync(file: &File) -> io::Result<()> {
+    file.sync_all()
+}
+
+/// Closes the output file, reporting errors that dropping a [`File`] would ignore.
+///
+/// Some file systems (e.g. NFS) report write errors only when the file is closed, so the
+/// output cannot be trusted if closing fails. Errors are not detected on non-Unix platforms.
+#[cfg_attr(not(unix), allow(unused_variables, clippy::unnecessary_wraps))]
+fn close_output(dest: File, dest_path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::IntoRawFd;
+
+        // SAFETY: into_raw_fd() transfers the ownership of the open file descriptor, so it
+        // is closed exactly once.
+        if unsafe { libc::close(dest.into_raw_fd()) } != 0 {
+            return Err(DiagnosticCause::from(Error::CloseOutput {
+                path: dest_path.to_path_buf(),
+                source: IoErrorNoCode::new(io::Error::last_os_error()),
+            }));
+        }
+    }
+    #[cfg(not(unix))]
+    drop(dest);
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write;
+    use std::path::Path;
+
+    use crate::config::CliConfig;
+    use crate::error::{Diagnostic, DiagnosticCause, Error, Warning};
+
+    use super::OutputFile;
+
+    /// Creates `name` in `dir` with `data` and returns its metadata.
+    fn input_metadata(dir: &Path, name: &str, data: &[u8]) -> std::fs::Metadata {
+        let path = dir.join(name);
+        std::fs::write(&path, data).unwrap();
+        std::fs::metadata(&path).unwrap()
+    }
+
+    /// The output is complete after `finish`, with and without synchronizing it and with
+    /// and without sparse output (including a trailing hole).
+    #[test]
+    fn finish_completes_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut data = b"ABC".to_vec();
+        data.extend(std::iter::repeat_n(0u8, 64 * 1024));
+        let metadata = input_metadata(dir.path(), "input", &data);
+
+        for sparse in [false, true] {
+            for synchronous in [false, true] {
+                let path = dir.path().join(format!("out-{sparse}-{synchronous}"));
+                let mut output =
+                    OutputFile::create(&path, &CliConfig::default(), sparse, synchronous).unwrap();
+                output.write_all(&data).unwrap();
+                let mut warnings = Vec::new();
+                output.finish(&metadata, &mut warnings).unwrap();
+
+                assert!(warnings.is_empty(), "{warnings:?}");
+                assert_eq!(std::fs::read(&path).unwrap(), data);
+                assert_eq!(
+                    std::fs::metadata(&path).unwrap().modified().unwrap(),
+                    metadata.modified().unwrap()
+                );
+            }
+        }
+    }
+
+    /// Like upstream, the directory is opened before the output is created only when
+    /// synchronizing, and an error about it is attributed to the directory.
+    #[cfg(unix)]
+    #[test]
+    fn create_reports_directory_that_cannot_be_opened() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing_dir = dir.path().join("missing");
+        let path = missing_dir.join("out.xz");
+
+        let err = match OutputFile::create(&path, &CliConfig::default(), false, true) {
+            Ok(_) => panic!("creating the output in a missing directory succeeded"),
+            Err(err) => err,
+        };
+        match err.as_error() {
+            Some(Error::OpenOutputDirectory { path, .. }) => assert_eq!(path, &missing_dir),
+            other => panic!("unexpected error: {other:?}"),
+        }
+        let diagnostic = Diagnostic::new(err, "xz", Some(Path::new("input")));
+        assert_eq!(
+            diagnostic.to_string(),
+            format!(
+                "xz: {}: Opening the directory failed: No such file or directory",
+                missing_dir.display()
+            )
+        );
+
+        let err = match OutputFile::create(&path, &CliConfig::default(), false, false) {
+            Ok(_) => panic!("creating the output in a missing directory succeeded"),
+            Err(err) => err,
+        };
+        assert!(
+            matches!(err.as_error(), Some(Error::CreateOutput { .. })),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    /// The directory of an output file without a directory part is the current directory.
+    #[cfg(unix)]
+    #[test]
+    fn directory_of_bare_file_name_is_current_directory() {
+        use std::os::unix::fs::MetadataExt;
+
+        let dir = super::OutputDirectory::open(Path::new("out.xz")).unwrap();
+        let current = std::fs::metadata(".").unwrap();
+        let opened = dir.dir.metadata().unwrap();
+        assert_eq!((opened.dev(), opened.ino()), (current.dev(), current.ino()));
+    }
+
+    /// If the output cannot be completed, an error about the output file is returned and
+    /// the incomplete output is removed.
+    #[test]
+    fn finish_removes_output_on_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let metadata = input_metadata(dir.path(), "input", b"data");
+        let path = dir.path().join("out");
+        std::fs::write(&path, b"").unwrap();
+
+        // Writing the buffered data fails because the file is open only for reading.
+        let mut output = OutputFile::open_read_only_for_test(&path);
+        output.write_all(b"data").unwrap();
+
+        let mut warnings = Vec::new();
+        let failure = match output.finish(&metadata, &mut warnings) {
+            Ok(()) => panic!("finishing the output succeeded"),
+            Err(failure) => failure,
+        };
+        assert!(
+            matches!(
+                failure.error.as_error(),
+                Some(Error::WriteOutputFile { .. })
+            ),
+            "unexpected error: {:?}",
+            failure.error
+        );
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert!(failure.warnings.is_empty(), "{:?}", failure.warnings);
+        assert!(!path.exists());
+
+        let diagnostic = Diagnostic::new(failure.error, "xz", Some(Path::new("input")));
+        assert!(
+            diagnostic
+                .to_string()
+                .starts_with(&format!("xz: {}: Write error: ", path.display())),
+            "{diagnostic}"
+        );
+    }
+
+    /// If the operation fails, the incomplete output is removed and the error of the
+    /// operation is reported, unless writing to the output failed, which is then reported as
+    /// a write error about the output file like upstream does.
+    #[test]
+    fn abort_removes_output_and_reports_write_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let operation_error = || {
+            DiagnosticCause::from(Error::Decompression {
+                message: "Compressed data is corrupt".into(),
+            })
+        };
+
+        let path = dir.path().join("out");
+        let mut output = OutputFile::create(&path, &CliConfig::default(), false, false).unwrap();
+        output.write_all(b"partial").unwrap();
+        let failure = output.abort(operation_error());
+        assert!(
+            matches!(failure.error.as_error(), Some(Error::Decompression { .. })),
+            "unexpected error: {:?}",
+            failure.error
+        );
+        assert!(failure.warnings.is_empty(), "{:?}", failure.warnings);
+        assert!(!path.exists());
+
+        // Writing more than the buffer holds fails right away because the file is open only
+        // for reading.
+        std::fs::write(&path, b"").unwrap();
+        let mut output = OutputFile::open_read_only_for_test(&path);
+        assert!(output.write_all(&[1; 1024 * 1024]).is_err());
+        let failure = output.abort(operation_error());
+        match failure.error.as_error() {
+            Some(Error::WriteOutputFile {
+                path: error_path, ..
+            }) => assert_eq!(error_path, &path),
+            other => panic!("unexpected error: {other:?}"),
+        }
+        assert!(failure.warnings.is_empty(), "{:?}", failure.warnings);
+        assert!(!path.exists());
+    }
+
+    /// Like upstream, the incomplete output is not removed if its name no longer refers to
+    /// the file that was created, which is reported as a warning about the output file.
+    #[cfg(unix)]
+    #[test]
+    fn abort_keeps_output_that_has_been_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out");
+        let mut output = OutputFile::create(&path, &CliConfig::default(), false, false).unwrap();
+        output.write_all(b"partial").unwrap();
+
+        std::fs::rename(&path, dir.path().join("moved")).unwrap();
+        std::fs::write(&path, b"other").unwrap();
+
+        let failure = output.abort(DiagnosticCause::from(Error::Decompression {
+            message: "Compressed data is corrupt".into(),
+        }));
+        assert_eq!(
+            failure.warnings,
+            [Warning::OutputMoved { path: path.clone() }]
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), b"other");
+
+        let diagnostic = Diagnostic::new(
+            DiagnosticCause::from(failure.warnings[0].clone()),
+            "xz",
+            Some(Path::new("input")),
+        );
+        assert_eq!(
+            diagnostic.to_string(),
+            format!(
+                "xz: {}: File seems to have been moved, not removing",
+                path.display()
+            )
+        );
+    }
+
+    /// Errors about synchronizing and closing the output are attributed to the output file
+    /// with the messages of upstream xz.
+    #[test]
+    fn output_errors_are_attributed_to_output_file() {
+        let source = || crate::error::IoErrorNoCode::new(std::io::Error::other("I/O error"));
+        let output = Path::new("dir/out.xz");
+        let cases = [
+            (
+                Error::SyncOutput {
+                    path: output.to_path_buf(),
+                    source: source(),
+                },
+                "Synchronizing the file failed: I/O error",
+            ),
+            (
+                Error::SyncOutputDirectory {
+                    path: output.to_path_buf(),
+                    source: source(),
+                },
+                "Synchronizing the directory of the file failed: I/O error",
+            ),
+            (
+                Error::CloseOutput {
+                    path: output.to_path_buf(),
+                    source: source(),
+                },
+                "Closing the file failed: I/O error",
+            ),
+        ];
+
+        for (error, message) in cases {
+            let diagnostic = Diagnostic::new(
+                DiagnosticCause::from(error),
+                "xz",
+                Some(Path::new("dir/in")),
+            );
+            assert_eq!(diagnostic.to_string(), format!("xz: dir/out.xz: {message}"));
+        }
+    }
+}

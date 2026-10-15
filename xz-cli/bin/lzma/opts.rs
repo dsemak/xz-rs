@@ -119,6 +119,10 @@ pub struct LzmaOpts {
     /// Don't create sparse files when decompressing.
     #[arg(long = "no-sparse")]
     pub no_sparse: bool,
+
+    /// Don't synchronize the output file to the storage device before removing the input file
+    #[arg(long = "no-sync")]
+    pub no_sync: bool,
 }
 
 impl LzmaOpts {
@@ -188,6 +192,7 @@ impl LzmaOpts {
             ignore_check: self.ignore_check,
             no_adjust: false,
             sparse: !self.no_sparse,
+            synchronous: !self.no_sync,
         })
     }
 

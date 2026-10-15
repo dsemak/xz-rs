@@ -8,8 +8,10 @@ use std::path::{Path, PathBuf};
 use crate::config::{CliConfig, OperationMode, DEFAULT_BUFFER_SIZE, LZMA_EXTENSION, XZ_EXTENSION};
 use crate::error::{DiagnosticCause, Error, IoErrorNoCode, Result, Warning};
 
+mod output_file;
 mod sparse_writer;
 
+pub(crate) use output_file::OutputFile;
 pub(crate) use sparse_writer::SparseFileWriter;
 
 #[cfg(test)]

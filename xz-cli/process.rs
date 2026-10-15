@@ -1,15 +1,16 @@
 //! High-level file processing and CLI orchestration.
 
+use std::fs::Metadata;
 use std::io;
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 
 use crate::config::{CliConfig, OperationMode, DEFAULT_BUFFER_SIZE};
-use crate::error::{DiagnosticCause, Error, ExitStatus, IoErrorNoCode, Report, Result, Warning};
-use crate::format::list::{print_list_totals, ListOutputContext, ListSummary};
-use crate::io::{
-    copy_attributes, generate_output_filename, open_input, open_input_file, open_output,
-    open_output_file, SparseFileWriter,
+use crate::error::{
+    DiagnosticCause, Error, ExitStatus, FileFailure, IoErrorNoCode, Report, Result, Warning,
 };
+use crate::format::list::{print_list_totals, ListOutputContext, ListSummary};
+use crate::io::{generate_output_filename, open_input, open_input_file, open_output, OutputFile};
 use crate::operations::{compress_file, decompress_file, list_file, list_file_with_context};
 
 /// Returns `true` if the input path is stdin.
@@ -65,7 +66,8 @@ pub fn cleanup_input_file(input_path: &Path, config: &CliConfig) -> Result<()> {
 /// 2. Generates the output filename (if needed)
 /// 3. Opens the output destination (file or stdout)
 /// 4. Performs the requested operation (compress/decompress/cat/test)
-/// 5. Copies the owner, permissions and timestamps of the input to the output file
+/// 5. Copies the owner, permissions and timestamps of the input to the output file and,
+///    unless `--keep` or `--no-sync` is used, synchronizes it to permanent storage
 /// 6. Cleans up the input file if configured to do so
 ///
 /// # Parameters
@@ -94,8 +96,31 @@ pub fn cleanup_input_file(input_path: &Path, config: &CliConfig) -> Result<()> {
 /// - Output file creation fails (permissions, disk space, etc.)
 /// - Output file exists and `force` flag is not set
 /// - Compression/decompression operation fails
+/// - Writing, synchronizing or closing the output file fails
 /// - Input file removal fails (when cleanup is enabled)
+///
+/// If an output file was created, it is removed when processing fails. Warnings that were
+/// produced before the error, or about removing the output file, are not returned then;
+/// [`run_cli`] reports them too.
 pub fn process_file(input_path: &Path, config: &CliConfig) -> Result<Vec<Warning>> {
+    let mut warnings = Vec::new();
+    match process_file_with_warnings(input_path, config, &mut warnings) {
+        Ok(()) => Ok(warnings),
+        Err(failure) => Err(failure.error),
+    }
+}
+
+/// Performs [`process_file`], adding the warnings to `warnings` as they are produced.
+///
+/// # Errors
+///
+/// Returns the error that made processing fail, together with warnings that upstream xz
+/// reports after the error.
+fn process_file_with_warnings(
+    input_path: &Path,
+    config: &CliConfig,
+    warnings: &mut Vec<Warning>,
+) -> std::result::Result<(), FileFailure> {
     let is_stdin = is_stdin_path(input_path);
 
     if matches!(config.format, xz_core::config::DecodeMode::Raw)
@@ -107,9 +132,11 @@ pub fn process_file(input_path: &Path, config: &CliConfig) -> Result<Vec<Warning
         && !config.stdout
         && config.suffix.is_none()
     {
-        return Err(DiagnosticCause::from(Error::InvalidOption {
-            message: "--format=raw requires --suffix in file mode".into(),
-        }));
+        return Err(FileFailure::from(DiagnosticCause::from(
+            Error::InvalidOption {
+                message: "--format=raw requires --suffix in file mode".into(),
+            },
+        )));
     }
 
     let input_file = if is_stdin {
@@ -140,39 +167,35 @@ pub fn process_file(input_path: &Path, config: &CliConfig) -> Result<Vec<Warning
         )?)
     };
 
-    // Open output. When writing to a file, keep a handle to it together with the metadata
-    // the input had before it was read, so that the attributes can be copied once the
-    // output is complete.
-    let mut attributes_target = None;
-    let output: Box<dyn io::Write> = match (config.mode, output_path.as_deref(), &input_file) {
+    // Open output. When writing to a file, keep the metadata the input had before it was
+    // read, so that the attributes can be copied once the output is complete.
+    let mut output_file = match (config.mode, output_path.as_deref(), &input_file) {
         (OperationMode::Compress | OperationMode::Decompress, Some(path), Some(input_file)) => {
             let input_metadata = input_file.metadata().map_err(|source| {
                 DiagnosticCause::from(Error::OpenInput {
                     source: IoErrorNoCode::new(source),
                 })
             })?;
-            let file = open_output_file(path, config)?;
-            let handle = file.try_clone().map_err(|source| {
-                // Don't leave the empty output behind; it has just been created by us.
-                let _ = std::fs::remove_file(path);
-                DiagnosticCause::from(Error::CreateOutput {
-                    path: path.to_path_buf(),
-                    source: IoErrorNoCode::new(source),
-                })
-            })?;
-            attributes_target = Some((input_metadata, handle, path));
-
-            if config.mode == OperationMode::Decompress && config.sparse {
-                // When decompressing to a file, attempt to create sparse output by seeking over
-                // long zero runs
-                Box::new(SparseFileWriter::new(file))
-            } else {
-                Box::new(io::BufWriter::with_capacity(DEFAULT_BUFFER_SIZE, file))
-            }
+            // When decompressing to a file, attempt to create sparse output by seeking over
+            // long zero runs.
+            let sparse = config.mode == OperationMode::Decompress && config.sparse;
+            // Like upstream, the output is synchronized only if the input is going to be
+            // removed.
+            let synchronous = config.synchronous && !config.keep;
+            let file = OutputFile::create(path, config, sparse, synchronous)?;
+            Some((file, input_metadata))
         }
         // Only the output of compress and decompress goes to a file; everything else is
         // written to stdout.
-        _ => open_output(None, config)?,
+        _ => None,
+    };
+    let mut stdout_output;
+    let output: &mut dyn io::Write = match output_file.as_mut() {
+        Some((file, _)) => file,
+        None => {
+            stdout_output = open_output(None, config)?;
+            &mut stdout_output
+        }
     };
 
     let input: Box<dyn io::Read> = match input_file {
@@ -180,10 +203,64 @@ pub fn process_file(input_path: &Path, config: &CliConfig) -> Result<Vec<Warning
         None => open_input(input_path)?,
     };
 
-    let mut warnings = Vec::new();
+    let result = run_operation(input, output, input_path, config, is_stdin, warnings);
+    complete_file(result, output_file, input_path, config, warnings)
+}
 
-    // Process based on mode. The output writer is consumed and dropped by the operation, so
-    // all data has been written before the attributes are copied.
+/// Completes processing a file after the operation has finished with `result`.
+///
+/// Like upstream, the output file (if any) is completed (the attributes are copied and it is
+/// synchronized and closed) before the input is removed, and the input is kept if this
+/// fails. If the operation failed, the incomplete output is removed instead.
+///
+/// # Parameters
+///
+/// * `result` - Result of the operation
+/// * `output_file` - The output file and the metadata of the input, unless the output is
+///   written to stdout
+/// * `input_path` - Path to the input file, or empty string for stdin
+/// * `config` - CLI configuration
+/// * `warnings` - Receives warnings about attributes that could not be copied
+///
+/// # Errors
+///
+/// Returns an error if the operation failed, if the output file cannot be completed or if
+/// the input cannot be removed.
+fn complete_file(
+    result: Result<()>,
+    output_file: Option<(OutputFile, Metadata)>,
+    input_path: &Path,
+    config: &CliConfig,
+    warnings: &mut Vec<Warning>,
+) -> std::result::Result<(), FileFailure> {
+    match output_file {
+        Some((file, input_metadata)) => match result {
+            Ok(()) => file.finish(&input_metadata, warnings)?,
+            Err(error) => return Err(file.abort(error)),
+        },
+        None => result?,
+    }
+
+    // Remove input file if allowed
+    cleanup_input_file(input_path, config)?;
+
+    Ok(())
+}
+
+/// Performs the operation of `config.mode` for [`process_file`], adding warnings to
+/// `warnings`.
+///
+/// # Errors
+///
+/// Returns an error if the operation fails.
+fn run_operation(
+    input: Box<dyn io::Read>,
+    output: &mut dyn io::Write,
+    input_path: &Path,
+    config: &CliConfig,
+    is_stdin: bool,
+    warnings: &mut Vec<Warning>,
+) -> Result<()> {
     match config.mode {
         OperationMode::Compress => {
             compress_file(input, output, config)?;
@@ -216,16 +293,7 @@ pub fn process_file(input_path: &Path, config: &CliConfig) -> Result<Vec<Warning
         }
     }
 
-    // Like upstream, copy the attributes after the output is complete but before the input
-    // is removed. Failures are only warnings.
-    if let Some((input_metadata, output_file, path)) = attributes_target {
-        warnings.extend(copy_attributes(&input_metadata, &output_file, path));
-    }
-
-    // Remove input file if allowed
-    cleanup_input_file(input_path, config)?;
-
-    Ok(warnings)
+    Ok(())
 }
 
 /// Parses a memory limit string with an optional size suffix.
@@ -371,21 +439,53 @@ fn process_list_files(files: &[PathBuf], config: &CliConfig, program: &str) -> R
 fn process_files(files: &[PathBuf], config: &CliConfig, program: &str) -> Report {
     let mut report = Report::default();
     for file in files {
-        match process_file(file, config) {
-            Ok(warnings) => {
-                for warning in warnings {
-                    report.record(DiagnosticCause::from(warning), program, Some(file));
-                }
-            }
-            Err(err) => {
-                if is_broken_pipe(&err) {
-                    return report;
-                }
-                report.record(err, program, Some(file));
-            }
+        if process_and_record(file, config, program, Some(file), &mut report).is_break() {
+            break;
         }
     }
     report
+}
+
+/// Processes one file with [`process_file`] and records its diagnostics in `report` in the
+/// order upstream `xz` reports them.
+///
+/// # Parameters
+///
+/// * `input_path` - Path to the input file, or empty string to read from stdin
+/// * `config` - CLI configuration
+/// * `program` - Program name for error messages
+/// * `file` - File to attribute the diagnostics to, or `None` for stdin
+/// * `report` - Report receiving the diagnostics
+///
+/// # Returns
+///
+/// [`ControlFlow::Break`] if writing to stdout failed with a broken pipe, in which case no
+/// further files must be processed and the error is not recorded.
+fn process_and_record(
+    input_path: &Path,
+    config: &CliConfig,
+    program: &str,
+    file: Option<&Path>,
+    report: &mut Report,
+) -> ControlFlow<()> {
+    let mut warnings = Vec::new();
+    let result = process_file_with_warnings(input_path, config, &mut warnings);
+
+    for warning in warnings {
+        report.record(DiagnosticCause::from(warning), program, file);
+    }
+
+    if let Err(FileFailure { error, warnings }) = result {
+        if is_broken_pipe(&error) {
+            return ControlFlow::Break(());
+        }
+        report.record(error, program, file);
+        for warning in warnings {
+            report.record(DiagnosticCause::from(warning), program, file);
+        }
+    }
+
+    ControlFlow::Continue(())
 }
 
 /// Runs a CLI command over multiple input files with error context.
@@ -422,18 +522,8 @@ pub fn run_cli(files: &[PathBuf], config: &CliConfig, program: &str) -> Report {
     }
 
     if files.is_empty() {
-        match process_file(Path::new(""), config) {
-            Ok(warnings) => {
-                for warning in warnings {
-                    report.record(DiagnosticCause::from(warning), program, None);
-                }
-            }
-            Err(err) => {
-                if !is_broken_pipe(&err) {
-                    report.record(err, program, None);
-                }
-            }
-        }
+        // A broken pipe ends processing anyway, as there is only one input.
+        let _ = process_and_record(Path::new(""), config, program, None, &mut report);
     } else if config.mode == OperationMode::List {
         report = process_list_files(files, config, program);
     } else {
@@ -450,5 +540,95 @@ fn is_broken_pipe(err: &DiagnosticCause) -> bool {
             source.kind() == io::ErrorKind::BrokenPipe
         }
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write;
+
+    use crate::config::{CliConfig, OperationMode};
+    use crate::error::{DiagnosticCause, Error};
+    use crate::io::OutputFile;
+
+    use super::complete_file;
+
+    /// The input is removed only after the output file has been completed successfully, and
+    /// it is kept if the operation or completing the output fails.
+    #[test]
+    fn input_is_kept_if_output_cannot_be_completed() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("input");
+        std::fs::write(&input, b"data").unwrap();
+        let metadata = std::fs::metadata(&input).unwrap();
+        let output = dir.path().join("input.xz");
+        let config = CliConfig {
+            mode: OperationMode::Compress,
+            ..CliConfig::default()
+        };
+
+        // Writing the buffered data fails because the output is open only for reading.
+        std::fs::write(&output, b"").unwrap();
+        let mut file = OutputFile::open_read_only_for_test(&output);
+        file.write_all(b"compressed").unwrap();
+        let mut warnings = Vec::new();
+        let failure = match complete_file(
+            Ok(()),
+            Some((file, metadata.clone())),
+            &input,
+            &config,
+            &mut warnings,
+        ) {
+            Ok(()) => panic!("completing the output succeeded"),
+            Err(failure) => failure,
+        };
+        assert!(
+            matches!(
+                failure.error.as_error(),
+                Some(Error::WriteOutputFile { .. })
+            ),
+            "unexpected error: {:?}",
+            failure.error
+        );
+        assert!(input.exists());
+        assert!(!output.exists());
+
+        // If the operation fails, the incomplete output is removed too.
+        let mut file = OutputFile::create(&output, &config, false, true).unwrap();
+        file.write_all(b"partial").unwrap();
+        let failure = match complete_file(
+            Err(DiagnosticCause::from(Error::Compression {
+                message: "Memory allocation failed".into(),
+            })),
+            Some((file, metadata.clone())),
+            &input,
+            &config,
+            &mut warnings,
+        ) {
+            Ok(()) => panic!("completing a failed operation succeeded"),
+            Err(failure) => failure,
+        };
+        assert!(
+            matches!(failure.error.as_error(), Some(Error::Compression { .. })),
+            "unexpected error: {:?}",
+            failure.error
+        );
+        assert!(input.exists());
+        assert!(!output.exists());
+
+        // If the output is completed, the input is removed.
+        let mut file = OutputFile::create(&output, &config, false, true).unwrap();
+        file.write_all(b"compressed").unwrap();
+        complete_file(
+            Ok(()),
+            Some((file, metadata)),
+            &input,
+            &config,
+            &mut warnings,
+        )
+        .unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert!(!input.exists());
+        assert_eq!(std::fs::read(&output).unwrap(), b"compressed");
     }
 }

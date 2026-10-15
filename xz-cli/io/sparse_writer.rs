@@ -32,6 +32,26 @@ impl SparseFileWriter {
         }
     }
 
+    /// Finishes the output and returns the underlying file.
+    ///
+    /// Pending zeros are turned into a hole, the file length is set to the logical length and
+    /// buffered data is written out.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if seeking, setting the file length or writing fails.
+    pub(crate) fn into_inner(mut self) -> io::Result<File> {
+        self.flush()?;
+        self.inner
+            .into_inner()
+            .map_err(io::IntoInnerError::into_error)
+    }
+
+    /// Closes the file without writing out buffered data or pending zeros.
+    pub(crate) fn discard(self) {
+        drop(self.inner.into_parts());
+    }
+
     const fn default_threshold() -> usize {
         // Upstream `xz` uses sparse output by default when possible. We keep the threshold
         // conservative to avoid excessive seeks for short zero runs.
@@ -131,12 +151,5 @@ impl io::Write for SparseFileWriter {
         self.flush_pending_zeros()?;
         self.finalize_len()?;
         self.inner.flush()
-    }
-}
-
-impl Drop for SparseFileWriter {
-    fn drop(&mut self) {
-        // Best-effort finalize; ignore errors on drop.
-        let _ = self.flush();
     }
 }

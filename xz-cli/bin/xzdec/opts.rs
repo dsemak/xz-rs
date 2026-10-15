@@ -88,8 +88,9 @@ impl XzDecOpts {
             single_stream: false,
             ignore_check: false,
             no_adjust: false,
-            // Always writes to stdout; sparse output is not applicable.
+            // Always writes to stdout; sparse output and synchronizing are not applicable.
             sparse: false,
+            synchronous: false,
         }
     }
 

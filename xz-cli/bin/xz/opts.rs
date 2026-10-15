@@ -218,6 +218,10 @@ pub struct XzOpts {
     #[arg(long = "no-sparse")]
     pub no_sparse: bool,
 
+    /// Don't synchronize the output file to the storage device before removing the input file
+    #[arg(long = "no-sync")]
+    pub no_sync: bool,
+
     /// Display long help and exit
     #[arg(short = 'H', long = "long-help", action = clap::ArgAction::Help)]
     _long_help: Option<bool>,
@@ -331,6 +335,7 @@ impl XzOpts {
             ignore_check: self.ignore_check,
             no_adjust: self.no_adjust,
             sparse: !self.no_sparse,
+            synchronous: !self.no_sync,
         })
     }
 }
@@ -381,6 +386,7 @@ mod tests {
             single_stream: false,
             ignore_check: false,
             no_sparse: false,
+            no_sync: false,
             _long_help: None,
         }
     }

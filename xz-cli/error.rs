@@ -136,19 +136,15 @@ impl Diagnostic {
     /// * `cause` - The underlying diagnostic cause to wrap
     /// * `program` - Program name to include in error messages (e.g., "xz", "unxz", "xzcat")
     /// * `file` - Optional file path associated with the error. Use `None` for stdin or
-    ///   when no specific file is associated with the error. A warning about the output
-    ///   file (see [`Warning::output_path`]) is always attributed to that file instead,
-    ///   like upstream `xz` does.
+    ///   when no specific file is associated with the error. A diagnostic about the output
+    ///   file (see [`DiagnosticCause::output_path`]) is always attributed to that file
+    ///   instead, like upstream `xz` does.
     ///
     /// # Returns
     ///
     /// Returns a new [`Diagnostic`] instance with the provided context.
     pub fn new(cause: DiagnosticCause, program: &str, file: Option<&Path>) -> Self {
-        let file = cause
-            .as_warning()
-            .and_then(Warning::output_path)
-            .or(file)
-            .map(PathBuf::from);
+        let file = cause.output_path().or(file).map(PathBuf::from);
         Self {
             program: program.to_string(),
             file,
@@ -271,6 +267,23 @@ pub enum Warning {
         /// Description of the underlying I/O error
         reason: String,
     },
+
+    /// The incomplete output file was not removed because its name no longer refers to the
+    /// file that was created
+    #[error("File seems to have been moved, not removing")]
+    OutputMoved {
+        /// Path to the output file
+        path: PathBuf,
+    },
+
+    /// The incomplete output file could not be removed
+    #[error("Cannot remove: {reason}")]
+    CannotRemoveOutput {
+        /// Path to the output file
+        path: PathBuf,
+        /// Description of the underlying I/O error
+        reason: String,
+    },
 }
 
 impl Warning {
@@ -280,7 +293,9 @@ impl Warning {
         match self {
             Warning::CannotSetOwner { path, .. }
             | Warning::CannotSetGroup { path, .. }
-            | Warning::CannotSetPermissions { path, .. } => Some(path),
+            | Warning::CannotSetPermissions { path, .. }
+            | Warning::OutputMoved { path }
+            | Warning::CannotRemoveOutput { path, .. } => Some(path),
             _ => None,
         }
     }
@@ -317,6 +332,56 @@ pub enum Error {
     /// Existing output file could not be removed for `--force`
     #[error("{}: Cannot remove: {source}", path.display())]
     RemoveOutput {
+        /// Path to the output file
+        path: PathBuf,
+        /// Underlying I/O error
+        #[source]
+        source: IoErrorNoCode,
+    },
+
+    /// The directory of the output file could not be opened for synchronizing it
+    #[error("Opening the directory failed: {source}")]
+    OpenOutputDirectory {
+        /// Path to the directory
+        path: PathBuf,
+        /// Underlying I/O error
+        #[source]
+        source: IoErrorNoCode,
+    },
+
+    /// Buffered data could not be written to the output file
+    #[error("Write error: {source}")]
+    WriteOutputFile {
+        /// Path to the output file
+        path: PathBuf,
+        /// Underlying I/O error
+        #[source]
+        source: IoErrorNoCode,
+    },
+
+    /// The output file could not be synchronized to permanent storage
+    #[error("Synchronizing the file failed: {source}")]
+    SyncOutput {
+        /// Path to the output file
+        path: PathBuf,
+        /// Underlying I/O error
+        #[source]
+        source: IoErrorNoCode,
+    },
+
+    /// The directory of the output file could not be synchronized to permanent storage
+    #[error("Synchronizing the directory of the file failed: {source}")]
+    SyncOutputDirectory {
+        /// Path to the output file
+        path: PathBuf,
+        /// Underlying I/O error
+        #[source]
+        source: IoErrorNoCode,
+    },
+
+    /// Closing the output file failed, so its contents cannot be trusted
+    #[error("Closing the file failed: {source}")]
+    CloseOutput {
         /// Path to the output file
         path: PathBuf,
         /// Underlying I/O error
@@ -407,8 +472,42 @@ pub enum Error {
     },
 }
 
+impl Error {
+    /// Returns the output file (or, for [`Error::OpenOutputDirectory`], its directory) this
+    /// error is about, if it concerns the output rather than the input.
+    pub fn output_path(&self) -> Option<&Path> {
+        match self {
+            Error::OpenOutputDirectory { path, .. }
+            | Error::WriteOutputFile { path, .. }
+            | Error::SyncOutput { path, .. }
+            | Error::SyncOutputDirectory { path, .. }
+            | Error::CloseOutput { path, .. } => Some(path),
+            _ => None,
+        }
+    }
+}
+
 /// Specialized `Result` type for XZ CLI operations.
 pub type Result<T> = std::result::Result<T, DiagnosticCause>;
+
+/// A failure to process a file, together with the warnings that upstream xz reports after
+/// the error, such as failing to remove the incomplete output file.
+#[derive(Debug)]
+pub(crate) struct FileFailure {
+    /// The error that made processing the file fail
+    pub(crate) error: DiagnosticCause,
+    /// Warnings to report after the error
+    pub(crate) warnings: Vec<Warning>,
+}
+
+impl From<DiagnosticCause> for FileFailure {
+    fn from(error: DiagnosticCause) -> Self {
+        Self {
+            error,
+            warnings: Vec::new(),
+        }
+    }
+}
 
 /// This represents both "real" failures and warning/notice conditions.
 #[derive(Debug, Error)]
@@ -436,6 +535,16 @@ impl DiagnosticCause {
         match self {
             DiagnosticCause::Warning(w) => Some(w),
             DiagnosticCause::Error(_) => None,
+        }
+    }
+
+    /// Returns the output file (or its directory) this diagnostic is about, if it concerns
+    /// the output rather than the input. See [`Warning::output_path`] and
+    /// [`Error::output_path`].
+    pub fn output_path(&self) -> Option<&Path> {
+        match self {
+            DiagnosticCause::Warning(w) => w.output_path(),
+            DiagnosticCause::Error(e) => e.output_path(),
         }
     }
 

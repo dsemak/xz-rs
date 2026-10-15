@@ -77,6 +77,9 @@ pub struct CliConfig {
     pub no_adjust: bool,
     /// Enable sparse output when decompressing to a regular file
     pub sparse: bool,
+    /// Synchronize the output file and its directory to permanent storage before removing
+    /// the input file. It has no effect when the input file is kept.
+    pub synchronous: bool,
 }
 
 impl Default for CliConfig {
@@ -105,6 +108,7 @@ impl Default for CliConfig {
             ignore_check: false,
             no_adjust: false,
             sparse: true,
+            synchronous: true,
         }
     }
 }

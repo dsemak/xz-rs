@@ -48,6 +48,11 @@ pub struct XzCatOpts {
     /// Decompress only the first stream, ignore remaining input
     #[arg(long = "single-stream")]
     single_stream: bool,
+
+    /// Accepted for compatibility with xz; the output is written to standard output, so it
+    /// is never synchronized
+    #[arg(long = "no-sync")]
+    _no_sync: bool,
 }
 
 impl XzCatOpts {
@@ -82,6 +87,7 @@ impl XzCatOpts {
             ignore_check: false,
             no_adjust: false,
             sparse: false,
+            synchronous: false,
         }
     }
 
@@ -104,6 +110,7 @@ mod tests {
             threads: Some(4),
             memory: Some(1024),
             single_stream: false,
+            _no_sync: false,
         };
 
         let config = opts.config();
@@ -131,6 +138,12 @@ mod tests {
         let opts = XzCatOpts::try_parse_from(["xzcat", "--single-stream", "input.xz"]).unwrap();
         assert_eq!(opts.files(), [PathBuf::from("input.xz")]);
         assert!(opts.single_stream);
+    }
+
+    #[test]
+    fn parse_accepts_no_sync() {
+        let opts = XzCatOpts::try_parse_from(["xzcat", "--no-sync", "input"]).unwrap();
+        assert_eq!(opts.files(), [PathBuf::from("input")]);
     }
 
     #[test]

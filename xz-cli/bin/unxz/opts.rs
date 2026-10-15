@@ -69,6 +69,10 @@ pub struct UnxzOpts {
     /// instead.
     #[arg(long = "no-sparse")]
     no_sparse: bool,
+
+    /// Don't synchronize the output file to the storage device before removing the input file
+    #[arg(long = "no-sync")]
+    no_sync: bool,
 }
 
 impl UnxzOpts {
@@ -109,6 +113,7 @@ impl UnxzOpts {
             ignore_check: false,
             no_adjust: false,
             sparse: !self.no_sparse,
+            synchronous: !self.no_sync,
         }
     }
 
@@ -135,6 +140,7 @@ mod tests {
             threads: Some(8),
             memory: Some(1024),
             no_sparse: false,
+            no_sync: false,
         };
 
         let config = opts.config();

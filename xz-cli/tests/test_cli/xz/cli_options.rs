@@ -770,3 +770,60 @@ add_test!(invalid_suffix_is_rejected, async {
         fixture.assert_files(&[FILE_NAME], &[data]);
     }
 });
+
+// Test that --no-sync is accepted and that the input is still replaced by the output, with
+// and without it. Whether the output was actually synchronized cannot be observed here.
+add_test!(no_sync_option_is_accepted, async {
+    const FILE_NAME: &str = "no_sync.txt";
+
+    let data = SAMPLE_TEXT.as_bytes();
+    let mut fixture = Fixture::with_file(FILE_NAME, data);
+    let file_path = fixture.path(FILE_NAME);
+
+    for (compressor, decompressor, suffix) in [("xz", "unxz", "xz"), ("lzma", "unlzma", "lzma")] {
+        let compressed_name = format!("{FILE_NAME}.{suffix}");
+        let compressed_path = fixture.path(&compressed_name);
+
+        for sync_args in [&[][..], &["--no-sync"][..]] {
+            let mut args = sync_args.to_vec();
+            args.push(&file_path);
+            let output = fixture.run_cargo(compressor, &args).await;
+            assert!(
+                output.status.success(),
+                "{compressor} {sync_args:?} failed: {}",
+                output.stderr
+            );
+            assert!(
+                !fixture.file_exists(FILE_NAME),
+                "{compressor} {sync_args:?}"
+            );
+            assert!(fixture.file_exists(&compressed_name));
+
+            let mut args = sync_args.to_vec();
+            args.push(&compressed_path);
+            let output = fixture.run_cargo(decompressor, &args).await;
+            assert!(
+                output.status.success(),
+                "{decompressor} {sync_args:?} failed: {}",
+                output.stderr
+            );
+            assert!(!fixture.file_exists(&compressed_name));
+            fixture.assert_files(&[FILE_NAME], &[data]);
+        }
+    }
+
+    // --no-sync is also accepted together with --keep and --stdout.
+    let output = fixture
+        .run_cargo("xz", &["-k", "--no-sync", &file_path])
+        .await;
+    assert!(output.status.success(), "xz -k failed: {}", output.stderr);
+    fixture.assert_files(&[FILE_NAME], &[data]);
+    let output = fixture
+        .run_cargo(
+            "xz",
+            &["-dc", "--no-sync", &fixture.compressed_path(FILE_NAME)],
+        )
+        .await;
+    assert!(output.status.success(), "xz -dc failed: {}", output.stderr);
+    assert_eq!(output.stdout_raw, data);
+});
