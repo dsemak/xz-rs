@@ -370,7 +370,8 @@ pub(crate) fn compare_stream_header_footer(
 
 /// Decode an XZ Index field from a buffer.
 ///
-/// Returns the decoded [`Index`] and the number of bytes consumed.
+/// Returns the decoded [`Index`] and the number of bytes consumed. The
+/// returned [`Index`] keeps `allocator` and releases its memory through it.
 pub(crate) fn decode_xz_index_field(
     memlimit: &mut u64,
     input: &[u8],
@@ -401,7 +402,7 @@ pub(crate) fn decode_xz_index_field(
     result_from_lzma_ret(ret, ())?;
 
     // SAFETY: `index_ptr` is returned by liblzma on success and ownership is transferred to `Index`.
-    let index = unsafe { Index::from_raw(index_ptr, None).ok_or(Error::MemError)? };
+    let index = unsafe { Index::from_raw(index_ptr, allocator.cloned()).ok_or(Error::MemError)? };
     Ok((index, in_pos))
 }
 

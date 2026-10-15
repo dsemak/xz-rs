@@ -16,7 +16,6 @@ use crate::{Error, Result};
 pub struct Index {
     inner: NonNull<liblzma_sys::lzma_index>,
     /// Optional custom allocator, kept alive for the stream's lifetime.
-    #[allow(unused)]
     allocator: Option<LzmaAllocator>,
 }
 
@@ -146,7 +145,12 @@ impl Index {
         let allocator = self.allocator.clone();
         let mut other = ManuallyDrop::new(other);
         match ffi::lzma_index_cat(self, &mut other, allocator.as_ref()) {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                // liblzma has taken over (and freed) the source `lzma_index`, so
+                // only the allocator handle that `other` still holds is released.
+                drop(other.allocator.take());
+                Ok(())
+            }
             Err(err) => {
                 // SAFETY: Concatenation failed, `other` still owns its resources.
                 unsafe { ManuallyDrop::drop(&mut other) };
@@ -180,12 +184,13 @@ impl Index {
 }
 
 /// Check if two allocators are compatible.
+///
+/// `None` selects liblzma's default allocator, so it is compatible with an
+/// explicit [`LzmaAllocator::default()`].
 fn allocators_are_compatible(left: Option<&LzmaAllocator>, right: Option<&LzmaAllocator>) -> bool {
-    match (left, right) {
-        (Some(left), Some(right)) => left.is_compatible_with(right),
-        (None, None) => true,
-        _ => false,
-    }
+    let default = LzmaAllocator::default();
+    left.unwrap_or(&default)
+        .is_compatible_with(right.unwrap_or(&default))
 }
 
 impl Drop for Index {
@@ -213,30 +218,21 @@ pub enum IndexEntry {
 }
 
 /// Iterator over streams and blocks stored in an [`Index`].
+///
+/// In [`IndexIterMode::Any`] mode every Stream is reported before its Blocks:
+/// the iterator yields [`IndexEntry::Stream`] followed by one
+/// [`IndexEntry::Block`] per Block in that Stream, in order. A Stream without
+/// Blocks yields only its [`IndexEntry::Stream`] entry.
 pub struct IndexIterator<'a> {
     inner: liblzma_sys::lzma_index_iter,
     mode: IndexIterMode,
-    any_state: AnyIterState,
+    /// Number of the Stream the iterator currently points to, if any.
+    stream_number: Option<u64>,
+    /// Whether the iterator points to the first Block of a Stream that has
+    /// been reported as [`IndexEntry::Stream`] but whose Block has not been
+    /// reported yet.
+    pending_block: bool,
     _owner: PhantomData<&'a Index>,
-}
-
-#[derive(Debug, Clone, Copy)]
-struct AnyIterState {
-    previous: Option<AnyEntryPosition>,
-}
-
-#[derive(Debug, Clone, Copy)]
-struct AnyEntryPosition {
-    kind: AnyEntryKind,
-    stream_number: u64,
-    stream_block_count: u64,
-    block_number_in_stream: u64,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum AnyEntryKind {
-    Stream,
-    Block,
 }
 
 impl<'a> IndexIterator<'a> {
@@ -253,15 +249,17 @@ impl<'a> IndexIterator<'a> {
         Self {
             inner,
             mode,
-            any_state: AnyIterState { previous: None },
+            stream_number: None,
+            pending_block: false,
             _owner: PhantomData,
         }
     }
 
     /// Set the iteration mode for this iterator.
+    ///
+    /// Iteration continues from the current position using the new mode.
     pub fn set_mode(&mut self, mode: IndexIterMode) {
         self.mode = mode;
-        self.any_state = AnyIterState { previous: None };
     }
 
     /// Information about the current stream entry.
@@ -294,65 +292,26 @@ impl<'a> IndexIterator<'a> {
         }
     }
 
-    /// Get the current entry based on the iteration mode.
-    fn current_entry(&mut self) -> IndexEntry {
-        match self.mode {
-            IndexIterMode::Stream => IndexEntry::Stream(self.stream()),
-            IndexIterMode::Block | IndexIterMode::NonEmptyBlock => IndexEntry::Block(self.block()),
-            IndexIterMode::Any => self.current_any_entry(),
-        }
+    /// Report the current Stream and remember whether its first Block is
+    /// still to be reported.
+    fn stream_entry(&mut self) -> IndexEntry {
+        self.pending_block = self.inner.stream.block_count > 0;
+        IndexEntry::Stream(self.stream())
     }
 
-    fn current_any_entry(&mut self) -> IndexEntry {
-        let stream_number = self.inner.stream.number;
-        let stream_block_count = self.inner.stream.block_count;
-        let block_number_in_stream = self.inner.block.number_in_stream;
-
-        let kind = match self.any_state.previous {
-            None => {
-                if stream_block_count == 0 {
-                    AnyEntryKind::Stream
-                } else {
-                    AnyEntryKind::Block
-                }
-            }
-            Some(previous) => match previous.kind {
-                AnyEntryKind::Stream => {
-                    let stream_has_unread_blocks = previous.stream_block_count > 0;
-                    let points_to_first_block_in_same_stream =
-                        stream_number == previous.stream_number && block_number_in_stream == 1;
-                    if stream_has_unread_blocks && points_to_first_block_in_same_stream {
-                        AnyEntryKind::Block
-                    } else {
-                        AnyEntryKind::Stream
-                    }
-                }
-                AnyEntryKind::Block => {
-                    let stream_has_unread_blocks =
-                        previous.block_number_in_stream < previous.stream_block_count;
-                    let points_to_next_block_in_same_stream = stream_number
-                        == previous.stream_number
-                        && block_number_in_stream == previous.block_number_in_stream + 1;
-                    if stream_has_unread_blocks && points_to_next_block_in_same_stream {
-                        AnyEntryKind::Block
-                    } else {
-                        AnyEntryKind::Stream
-                    }
-                }
-            },
-        };
-
-        self.any_state.previous = Some(AnyEntryPosition {
-            kind,
-            stream_number,
-            stream_block_count,
-            block_number_in_stream,
-        });
-
-        match kind {
-            AnyEntryKind::Stream => IndexEntry::Stream(self.stream()),
-            AnyEntryKind::Block => IndexEntry::Block(self.block()),
+    /// Report the Block that was left pending by a previous Stream entry, if
+    /// the current mode wants it.
+    fn take_pending_block(&mut self) -> Option<IndexEntry> {
+        if !std::mem::take(&mut self.pending_block) {
+            return None;
         }
+
+        let wanted = match self.mode {
+            IndexIterMode::Any | IndexIterMode::Block => true,
+            IndexIterMode::NonEmptyBlock => self.inner.block.uncompressed_size > 0,
+            IndexIterMode::Stream => false,
+        };
+        wanted.then(|| IndexEntry::Block(self.block()))
     }
 
     /// Returns a mutable reference to the underlying raw `lzma_index_iter` struct.
@@ -366,11 +325,29 @@ impl Iterator for IndexIterator<'_> {
     type Item = IndexEntry;
 
     fn next(&mut self) -> Option<Self::Item> {
-        if ffi::lzma_index_iter_next(self, self.mode) {
-            Some(self.current_entry())
-        } else {
-            None
+        if let Some(entry) = self.take_pending_block() {
+            return Some(entry);
         }
+
+        if !ffi::lzma_index_iter_next(self, self.mode) {
+            return None;
+        }
+
+        // liblzma's ANY mode moves to the next Block, or to the next Stream
+        // when the current one has no Blocks left. On entering a Stream that
+        // has Blocks it already points to the first Block, so the Stream is
+        // reported first and that Block is left pending for the next call.
+        let stream_number = self.inner.stream.number;
+        let entered_stream = self.stream_number != Some(stream_number);
+        self.stream_number = Some(stream_number);
+
+        Some(match self.mode {
+            IndexIterMode::Stream => self.stream_entry(),
+            IndexIterMode::Any if entered_stream => self.stream_entry(),
+            IndexIterMode::Any | IndexIterMode::Block | IndexIterMode::NonEmptyBlock => {
+                IndexEntry::Block(self.block())
+            }
+        })
     }
 }
 
@@ -534,6 +511,7 @@ pub struct BlockInfo {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
 
     use crate::encoder::options::{Compression, IntegrityCheck};
@@ -559,6 +537,38 @@ mod tests {
         /// Free a previously allocated memory block.
         unsafe fn free(&self, ptr: *mut std::ffi::c_void) {
             if !ptr.is_null() {
+                libc::free(ptr);
+            }
+        }
+    }
+
+    /// Allocator that counts allocations and frees going through it.
+    #[derive(Default)]
+    struct CountingAllocator {
+        allocs: AtomicUsize,
+        frees: AtomicUsize,
+    }
+
+    // SAFETY: delegates to `malloc`/`free`.
+    unsafe impl Allocator for CountingAllocator {
+        fn alloc(&self, nmemb: usize, size: usize) -> *mut std::ffi::c_void {
+            match nmemb.checked_mul(size) {
+                Some(total) if total > 0 => {
+                    // SAFETY: `total` is non-zero; the pointer is released by
+                    // `free` below.
+                    let ptr = unsafe { libc::malloc(total) };
+                    if !ptr.is_null() {
+                        self.allocs.fetch_add(1, Ordering::Relaxed);
+                    }
+                    ptr
+                }
+                _ => std::ptr::null_mut(),
+            }
+        }
+
+        unsafe fn free(&self, ptr: *mut std::ffi::c_void) {
+            if !ptr.is_null() {
+                self.frees.fetch_add(1, Ordering::Relaxed);
                 libc::free(ptr);
             }
         }
@@ -643,6 +653,58 @@ mod tests {
         create_test_decoder_from_compressed(&compressed)
     }
 
+    /// Helper function to build an [`Index`] with one Stream per element of
+    /// `blocks_per_stream`, each holding that many Blocks.
+    fn build_index(blocks_per_stream: &[u64]) -> Index {
+        let mut result: Option<Index> = None;
+        for &block_count in blocks_per_stream {
+            // SAFETY: A NULL allocator selects malloc/free; ownership of the
+            // returned pointer is transferred to `Index`.
+            let raw = unsafe { liblzma_sys::lzma_index_init(std::ptr::null()) };
+            // SAFETY: `raw` comes from `lzma_index_init` with the NULL allocator.
+            let mut index = unsafe { Index::from_raw(raw, None) }.unwrap();
+            for _ in 0..block_count {
+                // SAFETY: `index` is a valid index created with the NULL allocator.
+                let ret = unsafe {
+                    liblzma_sys::lzma_index_append(index.as_mut_ptr(), std::ptr::null(), 100, 1000)
+                };
+                assert_eq!(ret, liblzma_sys::lzma_ret_LZMA_OK);
+            }
+            match result.as_mut() {
+                Some(dest) => dest.append(index).unwrap(),
+                None => result = Some(index),
+            }
+        }
+        result.unwrap()
+    }
+
+    /// Helper function to advance `iter` and describe the entry compactly.
+    ///
+    /// Streams are written as `S<number>(<block count>)` and Blocks as
+    /// `B<stream>.<number in stream>#<number in file>`, where `<stream>` is the
+    /// Stream the iterator reports alongside the Block.
+    fn next_described(iter: &mut IndexIterator<'_>) -> Option<String> {
+        Some(match iter.next()? {
+            IndexEntry::Stream(stream) => format!("S{}({})", stream.number, stream.block_count),
+            IndexEntry::Block(block) => format!(
+                "B{}.{}#{}",
+                iter.stream().number,
+                block.number_in_stream,
+                block.number_in_file
+            ),
+        })
+    }
+
+    /// Helper function to describe all remaining entries of `iter`.
+    fn drain_described(mut iter: IndexIterator<'_>) -> Vec<String> {
+        std::iter::from_fn(|| next_described(&mut iter)).collect()
+    }
+
+    /// Helper function to describe the full Any mode sequence of `index`.
+    fn any_sequence(index: &Index) -> Vec<String> {
+        drain_described(index.iter())
+    }
+
     /// Test that `Index::append()` rejects indexes from incompatible allocators.
     #[test]
     fn append_rejects_indexes_from_incompatible_allocators() {
@@ -659,6 +721,79 @@ mod tests {
 
         let result = left.append(right);
         assert_eq!(result, Err(Error::ProgError));
+    }
+
+    /// Test that `Index::append()` releases the allocator handle of the
+    /// consumed index.
+    #[test]
+    fn append_releases_source_allocator() {
+        let allocator: Arc<dyn Allocator> = Arc::new(DummyAllocator);
+        let left_context = LzmaAllocator::from_allocator(Arc::clone(&allocator));
+        let right_context = LzmaAllocator::from_allocator(Arc::clone(&allocator));
+
+        // SAFETY: Both contexts wrap a valid allocator that outlives the call.
+        let left_raw = unsafe { liblzma_sys::lzma_index_init(left_context.as_ptr()) };
+        // SAFETY: As above.
+        let right_raw = unsafe { liblzma_sys::lzma_index_init(right_context.as_ptr()) };
+
+        // SAFETY: Each pointer comes from `lzma_index_init` with the context
+        // that is handed over alongside it.
+        let mut left = unsafe { Index::from_raw(left_raw, Some(left_context)) }.unwrap();
+        // SAFETY: As above.
+        let right = unsafe { Index::from_raw(right_raw, Some(right_context)) }.unwrap();
+        // Each `LzmaAllocator` holds two references: the shared handle and the
+        // anchor exposed to liblzma through `opaque`.
+        assert_eq!(Arc::strong_count(&allocator), 5);
+
+        left.append(right).unwrap();
+        assert_eq!(left.stream_count(), 2);
+        assert_eq!(Arc::strong_count(&allocator), 3);
+
+        drop(left);
+        assert_eq!(Arc::strong_count(&allocator), 1);
+    }
+
+    /// Test that an explicit default allocator is compatible with `None`.
+    #[test]
+    fn append_accepts_explicit_default_allocator() {
+        let mut left = build_index(&[1]);
+        // SAFETY: A NULL allocator selects malloc/free, which is what an
+        // explicit default `LzmaAllocator` selects as well.
+        let raw = unsafe { liblzma_sys::lzma_index_init(std::ptr::null()) };
+        // SAFETY: `raw` comes from `lzma_index_init` with the default allocator.
+        let right = unsafe { Index::from_raw(raw, Some(LzmaAllocator::default())) }.unwrap();
+
+        left.append(right).unwrap();
+        assert_eq!(left.stream_count(), 2);
+
+        // SAFETY: As above.
+        let raw = unsafe { liblzma_sys::lzma_index_init(std::ptr::null()) };
+        // SAFETY: As above.
+        let mut left = unsafe { Index::from_raw(raw, Some(LzmaAllocator::default())) }.unwrap();
+        left.append(build_index(&[1])).unwrap();
+        assert_eq!(left.stream_count(), 2);
+    }
+
+    /// Test that an Index decoded with a custom allocator is freed through it.
+    #[test]
+    fn decode_xz_index_field_keeps_custom_allocator() {
+        let encoded = build_index(&[2]).encode_xz_index_field().unwrap();
+
+        let counter = Arc::new(CountingAllocator::default());
+        let allocator: Arc<dyn Allocator> = counter.clone();
+        let context = LzmaAllocator::from_allocator(allocator);
+
+        let mut memlimit = u64::MAX;
+        let (index, consumed) =
+            ffi::decode_xz_index_field(&mut memlimit, &encoded, Some(&context)).unwrap();
+        assert_eq!(consumed, encoded.len());
+        assert_eq!(index.block_count(), 2);
+        assert!(index.allocator.is_some());
+
+        drop(index);
+        let allocs = counter.allocs.load(Ordering::Relaxed);
+        assert!(allocs > 0);
+        assert_eq!(counter.frees.load(Ordering::Relaxed), allocs);
     }
 
     /// Test basic Index creation and accessors.
@@ -774,15 +909,14 @@ mod tests {
         }
     }
 
-    /// Test `IndexIterator` with Any mode using Iterator trait.
+    /// Test `IndexIterator` with Any mode on a single-stream file.
     #[test]
     fn index_iterator_any_trait() {
         let test_data = b"Lazzy dog jumps over the lazy fox".repeat(50);
         let decoder = create_test_decoder(&test_data).unwrap();
         let index = decoder.index().unwrap();
 
-        let entries: Vec<_> = index.iter().collect();
-        assert!(!entries.is_empty(), "Should have at least one entry");
+        assert_eq!(any_sequence(index), ["S1(1)", "B1.1#1"]);
     }
 
     /// Test `IndexIterator` with Any mode on concatenated streams.
@@ -799,13 +933,123 @@ mod tests {
         let index = decoder.index().unwrap();
         assert_eq!(index.stream_count(), 2);
 
-        let entries: Vec<_> = index.iter().collect();
-        assert!(entries
+        assert_eq!(any_sequence(index), ["S1(1)", "B1.1#1", "S2(1)", "B2.1#2"]);
+    }
+
+    /// Test `IndexIterator` with Any mode on streams with several blocks.
+    #[test]
+    fn index_iterator_any_reports_every_block_after_its_stream() {
+        let index = build_index(&[3, 2]);
+
+        assert_eq!(
+            any_sequence(&index),
+            ["S1(3)", "B1.1#1", "B1.2#2", "B1.3#3", "S2(2)", "B2.1#4", "B2.2#5"]
+        );
+    }
+
+    /// Test `IndexIterator` with Any mode on indexes containing empty streams.
+    #[test]
+    fn index_iterator_any_reports_streams_without_blocks() {
+        assert_eq!(any_sequence(&build_index(&[0])), ["S1(0)"]);
+        assert_eq!(
+            any_sequence(&build_index(&[0, 2, 0, 1])),
+            ["S1(0)", "S2(2)", "B2.1#1", "B2.2#2", "S3(0)", "S4(1)", "B4.1#3"]
+        );
+    }
+
+    /// Test that block information reported in Any mode matches Block mode.
+    #[test]
+    fn index_iterator_any_blocks_match_block_mode() {
+        let index = build_index(&[2, 0, 3]);
+
+        let any_blocks: Vec<_> = index
             .iter()
-            .any(|entry| matches!(entry, IndexEntry::Stream(_))));
-        assert!(entries
-            .iter()
-            .any(|entry| matches!(entry, IndexEntry::Block(_))));
+            .filter_map(|entry| match entry {
+                IndexEntry::Block(block) => Some(block),
+                IndexEntry::Stream(_) => None,
+            })
+            .collect();
+        let blocks: Vec<_> = index
+            .iter_blocks()
+            .map(|entry| match entry {
+                IndexEntry::Block(block) => block,
+                IndexEntry::Stream(_) => panic!("Expected Block entry"),
+            })
+            .collect();
+
+        assert_eq!(any_blocks.len(), blocks.len());
+        for (any, block) in any_blocks.iter().zip(&blocks) {
+            assert_eq!(any.number_in_file, block.number_in_file);
+            assert_eq!(any.compressed_file_offset, block.compressed_file_offset);
+            assert_eq!(any.uncompressed_file_offset, block.uncompressed_file_offset);
+            assert_eq!(any.unpadded_size, block.unpadded_size);
+        }
+    }
+
+    /// Test that switching modes mid-iteration neither skips nor repeats entries.
+    #[test]
+    fn index_iterator_set_mode_continues_from_current_position() {
+        let index = build_index(&[2, 1]);
+
+        // A Stream reported in Stream mode leaves its first Block pending.
+        let mut iter = index.iter_streams();
+        assert_eq!(next_described(&mut iter).unwrap(), "S1(2)");
+        iter.set_mode(IndexIterMode::Any);
+        assert_eq!(
+            drain_described(iter),
+            ["B1.1#1", "B1.2#2", "S2(1)", "B2.1#3"]
+        );
+
+        // A pending Block is dropped when switching to Stream mode.
+        let mut iter = index.iter();
+        assert_eq!(next_described(&mut iter).unwrap(), "S1(2)");
+        iter.set_mode(IndexIterMode::Stream);
+        assert_eq!(drain_described(iter), ["S2(1)"]);
+
+        // A pending Block is reported when switching to Block mode.
+        let mut iter = index.iter();
+        assert_eq!(next_described(&mut iter).unwrap(), "S1(2)");
+        iter.set_mode(IndexIterMode::Block);
+        assert_eq!(drain_described(iter), ["B1.1#1", "B1.2#2", "B2.1#3"]);
+
+        // A pending empty Block is skipped when switching to NonEmptyBlock mode.
+        // SAFETY: A NULL allocator selects malloc/free.
+        let raw = unsafe { liblzma_sys::lzma_index_init(std::ptr::null()) };
+        // SAFETY: `raw` comes from `lzma_index_init` with the NULL allocator.
+        let mut empty_first = unsafe { Index::from_raw(raw, None) }.unwrap();
+        for uncompressed_size in [0, 1000] {
+            // SAFETY: `empty_first` is a valid index created with the NULL allocator.
+            let ret = unsafe {
+                liblzma_sys::lzma_index_append(
+                    empty_first.as_mut_ptr(),
+                    std::ptr::null(),
+                    100,
+                    uncompressed_size,
+                )
+            };
+            assert_eq!(ret, liblzma_sys::lzma_ret_LZMA_OK);
+        }
+        empty_first.append(build_index(&[1])).unwrap();
+        let mut iter = empty_first.iter();
+        assert_eq!(next_described(&mut iter).unwrap(), "S1(2)");
+        iter.set_mode(IndexIterMode::NonEmptyBlock);
+        assert_eq!(drain_described(iter), ["B1.2#2", "B2.1#3"]);
+
+        // Switching from Block mode to Any mode does not repeat the Stream.
+        let mut iter = index.iter_blocks();
+        assert_eq!(next_described(&mut iter).unwrap(), "B1.1#1");
+        iter.set_mode(IndexIterMode::Any);
+        assert_eq!(drain_described(iter), ["B1.2#2", "S2(1)", "B2.1#3"]);
+    }
+
+    /// Test that the Any mode iterator stays exhausted.
+    #[test]
+    fn index_iterator_any_returns_none_at_end() {
+        let index = build_index(&[1, 0]);
+        let mut iter = index.iter();
+
+        assert_eq!(iter.by_ref().count(), 3);
+        assert!(iter.next().is_none());
     }
 
     /// Test that iterator returns None when no more entries (Iterator trait).
