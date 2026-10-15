@@ -8,7 +8,11 @@ use crate::common::{generate_random_data, BinaryType, Fixture, SAMPLE_TEXT};
 use crate::MB;
 
 #[cfg(unix)]
+use std::ffi::{OsStr, OsString};
+#[cfg(unix)]
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
+#[cfg(unix)]
+use std::path::PathBuf;
 
 // Test empty file handling
 add_test!(empty_file, async {
@@ -292,23 +296,44 @@ add_test!(list_rejects_no_files_stdin, async {
     assert!(output.stderr.contains("not support"));
 });
 
+/// Creates a file with a non-UTF-8 name inside the fixture directory.
+///
+/// Returns `None` (after explaining why on stderr) when the filesystem refuses
+/// such names, so the caller can skip the test. APFS reports this as `EILSEQ`;
+/// some other filesystems with restricted name encodings (e.g. vfat) report
+/// `EINVAL` instead. Any other error fails the test.
+///
+/// Stable Rust has no runtime "ignore", so a skipped test is still reported as
+/// passing; the stderr note (visible with `--nocapture`) is the only sign that
+/// the check did not run on such a filesystem.
+#[cfg(unix)]
+fn create_non_utf8_file(fixture: &Fixture) -> Option<PathBuf> {
+    let path = fixture
+        .root_dir_path()
+        .join(OsStr::from_bytes(b"bad-\xFF-name.txt"));
+
+    match std::fs::write(&path, b"non-utf8-path-data") {
+        Ok(()) => Some(path),
+        Err(err) if matches!(err.raw_os_error(), Some(libc::EILSEQ | libc::EINVAL)) => {
+            eprintln!("skipping: filesystem rejects non-UTF-8 file names: {err}");
+            None
+        }
+        Err(err) => panic!("failed to create {}: {err}", path.display()),
+    }
+}
+
 // Test that `xz --files` accepts non-UTF8 paths.
 #[cfg(unix)]
 add_test!(files_accepts_non_utf8_paths, async {
-    use std::ffi::OsString;
-    use std::path::PathBuf;
-
     let mut fixture = Fixture::with_file("placeholder.txt", b"placeholder");
     fixture.remove_file("placeholder.txt");
 
-    let mut input_bytes = fixture.root_dir_path().as_os_str().as_bytes().to_vec();
-    input_bytes.push(b'/');
-    input_bytes.extend_from_slice(b"bad-\xFF-name.txt");
-    let input_path = PathBuf::from(OsString::from_vec(input_bytes.clone()));
-    std::fs::write(&input_path, b"non-utf8-path-data").unwrap();
+    let Some(input_path) = create_non_utf8_file(&fixture) else {
+        return;
+    };
 
     let list_path = fixture.path("files.list");
-    let mut list_content = input_bytes.clone();
+    let mut list_content = input_path.as_os_str().as_bytes().to_vec();
     list_content.push(b'\n');
     std::fs::write(&list_path, &list_content).unwrap();
 
@@ -330,19 +355,14 @@ add_test!(files_accepts_non_utf8_paths, async {
 // Test that `xz --files0` accepts non-UTF8 paths.
 #[cfg(unix)]
 add_test!(files0_accepts_non_utf8_paths, async {
-    use std::ffi::OsString;
-    use std::path::PathBuf;
-
     let mut fixture = Fixture::with_file("placeholder.txt", b"placeholder");
     fixture.remove_file("placeholder.txt");
 
-    let mut input_bytes = fixture.root_dir_path().as_os_str().as_bytes().to_vec();
-    input_bytes.push(b'/');
-    input_bytes.extend_from_slice(b"bad-\xFF-name.txt");
-    let input_path = PathBuf::from(OsString::from_vec(input_bytes.clone()));
-    std::fs::write(&input_path, b"non-utf8-path-data").unwrap();
+    let Some(input_path) = create_non_utf8_file(&fixture) else {
+        return;
+    };
 
-    let mut stdin = input_bytes;
+    let mut stdin = input_path.as_os_str().as_bytes().to_vec();
     stdin.push(0);
 
     let output = fixture
