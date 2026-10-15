@@ -25,13 +25,6 @@ pub enum ReadMode {
     Append,
 }
 
-/// Describes what the wrapper should do after a read operation.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ReadAction {
-    Run,
-    Finish,
-}
-
 /// Describes what the wrapper should do after advancing the decoder.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RunAction {
@@ -309,6 +302,7 @@ pub struct DecoderSession {
     detected_lzip_input: bool,
     lzip_decoder_options: Option<DecompressionOptions>,
     bootstrapped: bool,
+    finishing: bool,
 }
 
 impl DecoderSession {
@@ -325,11 +319,27 @@ impl DecoderSession {
             detected_lzip_input: false,
             lzip_decoder_options: None,
             bootstrapped: false,
+            finishing: false,
         })
     }
 
     /// Advances the decoder until it produces output, needs more input, or finishes.
+    ///
+    /// Once the input has ended (see [`Self::commit_read`]), each call makes a single
+    /// [`Action::Finish`] step instead and may return [`RunAction::Continue`] without output.
+    ///
+    /// A call that makes no progress is retried instead of being taken as a request for
+    /// more input: the multithreaded decoder returns without progress whenever its timeout
+    /// expires (liblzma reports `LZMA_TIMED_OUT` as `LZMA_OK`), even though it still has
+    /// pending input to consume. Any other stall makes liblzma fail with `LZMA_BUF_ERROR` on
+    /// the second consecutive call without progress. While decoding, that means the decoder
+    /// needs more input than is pending, so the pending input is kept and more is appended
+    /// to it. Once the input has ended, it is reported as an error.
     pub fn run(&mut self, options: &DecompressionOptions) -> Result<RunOutcome> {
+        if self.finishing {
+            return self.finish(options);
+        }
+
         loop {
             if self.pending_len == 0 {
                 self.consumed = 0;
@@ -344,13 +354,21 @@ impl DecoderSession {
 
             let consumed = self.consumed;
             let pending_len = self.pending_len;
-            let (used, written) = {
+            let result = {
                 let Some(decoder) = self.decoder.as_mut() else {
                     unreachable!("decoder session always retains a decoder")
                 };
                 let input = &self.input[consumed..pending_len];
                 let output = &mut self.output;
-                decoder.process(input, output, Action::Run)?
+                decoder.process(input, output, Action::Run)
+            };
+            let (used, written) = match result {
+                Ok(progress) => progress,
+                Err(BackendError::BufError) => {
+                    self.prepare_append_window();
+                    return Ok(RunOutcome::new(0, RunAction::Read(ReadMode::Append)));
+                }
+                Err(err) => return Err(err.into()),
             };
 
             self.consumed += used;
@@ -383,11 +401,6 @@ impl DecoderSession {
             if written > 0 {
                 return Ok(RunOutcome::new(written, RunAction::Continue));
             }
-
-            if used == 0 {
-                self.prepare_append_window();
-                return Ok(RunOutcome::new(0, RunAction::Read(ReadMode::Append)));
-            }
         }
     }
 
@@ -406,18 +419,20 @@ impl DecoderSession {
         }
     }
 
-    /// Commits newly read bytes and reports the next orchestration step.
+    /// Commits newly read bytes; zero means end of input, after which [`Self::run`] drives
+    /// the decoder to the end of the stream.
     pub fn commit_read(
         &mut self,
         options: &DecompressionOptions,
         mode: ReadMode,
         read: usize,
-    ) -> Result<ReadAction> {
+    ) -> Result<()> {
         if read == 0 {
             if mode == ReadMode::Replace && self.total_in == 0 {
                 return Err(BackendError::DataError.into());
             }
-            return Ok(ReadAction::Finish);
+            self.finishing = true;
+            return Ok(());
         }
 
         match mode {
@@ -432,12 +447,7 @@ impl DecoderSession {
             }
         }
 
-        Ok(ReadAction::Run)
-    }
-
-    /// Returns the current pending input bytes.
-    pub fn pending_bytes(&self) -> &[u8] {
-        &self.input[..self.pending_len]
+        Ok(())
     }
 
     /// Returns the output bytes produced by the last decoder step.
@@ -450,19 +460,45 @@ impl DecoderSession {
         self.total_out += written as u64;
     }
 
-    /// Returns the mutable parts needed by the finish path.
-    pub fn finish_parts(&mut self) -> (&mut BuiltDecoder, &mut [u8], &mut u64) {
-        let Some(decoder) = self.decoder.as_mut() else {
-            unreachable!("decoder session always retains a decoder")
-        };
-        let output = &mut self.output[..];
-        let total_out = &mut self.total_out;
-        (decoder, output, total_out)
-    }
-
     /// Builds the final stream summary.
     pub fn summary(&self) -> StreamSummary {
         StreamSummary::new(self.total_in, self.total_out)
+    }
+
+    /// Advances the decoder by one call once the input has ended, feeding it the input that
+    /// is still pending.
+    ///
+    /// Calls without progress are retried like in [`Self::run`]: a stall of a decoder that
+    /// can't reach the end of the stream (truncated or corrupt input) is reported by liblzma
+    /// as an error rather than by an endless series of calls without progress.
+    ///
+    /// When the decoder reaches the end of a stream while input is still pending, that input
+    /// is handled like in [`Self::run`]: it either ends decoding or is fed to a new decoder
+    /// for the next concatenated stream or member.
+    fn finish(&mut self, options: &DecompressionOptions) -> Result<RunOutcome> {
+        let Some(decoder) = self.decoder.as_mut() else {
+            unreachable!("decoder session always retains a decoder")
+        };
+        let input = &self.input[self.consumed..self.pending_len];
+        let (used, written) = decoder.process(input, &mut self.output, Action::Finish)?;
+        self.consumed += used;
+        self.total_in += used as u64;
+
+        if !decoder.is_finished() {
+            return Ok(RunOutcome::new(written, RunAction::Continue));
+        }
+
+        let next_bytes = &self.input[self.consumed..self.pending_len];
+        if next_bytes.is_empty()
+            || should_stop_after_stream_end(options, self.detected_lzip_input, next_bytes)
+        {
+            self.pending_len = 0;
+            self.consumed = 0;
+            return Ok(RunOutcome::new(written, RunAction::Finished));
+        }
+
+        self.rebuild_for_next_member(options)?;
+        Ok(RunOutcome::new(written, RunAction::Continue))
     }
 
     fn bootstrap_if_needed(&mut self, options: &DecompressionOptions) -> Result<()> {
@@ -583,4 +619,50 @@ pub fn should_stop_after_stream_end(
     }
 
     detected_lzip_input && !next_bytes.is_empty() && !next_bytes.starts_with(&LZIP_HEADER_MAGIC)
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::threading::Threading;
+
+    use super::*;
+
+    /// Two concatenated lzip members decompressing to `"Hello\n"` and `"World!\n"`.
+    const TWO_LZIP_MEMBERS: &[u8] =
+        include_bytes!("../../../lzma-safe/liblzma-sys/xz/tests/files/good-2-v1-v1.lz");
+
+    /// Test that finishing decodes every member still pending when the input ends.
+    #[test]
+    fn finish_decodes_members_pending_at_end_of_input() {
+        let options = DecompressionOptions::default()
+            .with_mode(DecodeMode::Auto)
+            .with_flags(Flags::CONCATENATED)
+            .with_threads(Threading::Exact(1));
+        let mut session = DecoderSession::new(&options).unwrap();
+
+        let buffer = session
+            .read_buffer_mut(&options, ReadMode::Replace)
+            .unwrap();
+        buffer[..TWO_LZIP_MEMBERS.len()].copy_from_slice(TWO_LZIP_MEMBERS);
+        session
+            .commit_read(&options, ReadMode::Replace, TWO_LZIP_MEMBERS.len())
+            .unwrap();
+        // End the input while both members are still pending, as after a read that
+        // appended nothing following a stall.
+        session.commit_read(&options, ReadMode::Append, 0).unwrap();
+
+        let mut decompressed = Vec::new();
+        loop {
+            let outcome = session.run(&options).unwrap();
+            decompressed.extend_from_slice(session.output_chunk(outcome.written));
+            match outcome.action {
+                RunAction::Continue => {}
+                RunAction::Finished => break,
+                RunAction::Read(mode) => panic!("unexpected read request {mode:?}"),
+            }
+        }
+
+        assert_eq!(decompressed, b"Hello\nWorld!\n");
+        assert_eq!(session.summary().bytes_read, TWO_LZIP_MEMBERS.len() as u64);
+    }
 }

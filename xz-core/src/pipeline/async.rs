@@ -1,16 +1,15 @@
 //! Asynchronous XZ compression and decompression pipeline.
 
-use lzma_safe::Action;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-use crate::buffer::Buffer;
 use crate::config::{DecompressionOutcome, StreamSummary};
-use crate::error::{BackendError, Result};
-use crate::options::{BuiltDecoder, BuiltEncoder, CompressionOptions, DecompressionOptions};
+use crate::error::Result;
+use crate::options::{CompressionOptions, DecompressionOptions};
 
 use super::decode::{
-    passthrough_async, probe_async, DecoderSession, PrefixedAsyncReader, ReadAction, RunAction,
+    passthrough_async, probe_async, DecoderSession, PrefixedAsyncReader, RunAction,
 };
+use super::encode::{EncodeAction, EncoderSession};
 
 /// Compresses data asynchronously from a reader into a writer using the provided options.
 ///
@@ -42,37 +41,26 @@ where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    let mut encoder = options.build_encoder()?;
-    let mut input = Buffer::new(options.input_capacity())?;
-    let mut output = Buffer::new(options.output_capacity())?;
-    let mut total_in = 0u64;
-    let mut total_out = 0u64;
+    let mut session = EncoderSession::new(options)?;
 
     loop {
-        let read = reader.read(&mut input).await?;
-        if read == 0 {
-            finish_encoder_async(&mut encoder, &mut writer, &mut output, &mut total_out).await?;
-            return Ok(StreamSummary::new(total_in, total_out));
+        let outcome = session.run()?;
+        if outcome.written > 0 {
+            writer
+                .write_all(session.output_chunk(outcome.written))
+                .await?;
+            session.record_output(outcome.written);
         }
 
-        let mut consumed = 0usize;
-        while consumed < read {
-            let (used, written) =
-                encoder.process(&input[consumed..read], &mut output, Action::Run)?;
-            if written > 0 {
-                writer.write_all(&output[..written]).await?;
-                total_out += written as u64;
+        match outcome.action {
+            EncodeAction::Continue => {}
+            EncodeAction::Read => {
+                let read = reader.read(session.read_buffer_mut()).await?;
+                session.commit_read(read);
             }
-            consumed += used;
-            total_in += used as u64;
-
-            if encoder.is_finished() {
+            EncodeAction::Finished => {
                 writer.flush().await?;
-                return Ok(StreamSummary::new(total_in, total_out));
-            }
-
-            if used == 0 && written == 0 {
-                break;
+                return Ok(session.summary());
             }
         }
     }
@@ -153,123 +141,10 @@ where
                     let buffer = session.read_buffer_mut(options, mode)?;
                     reader.read(buffer).await?
                 };
-                if session.commit_read(options, mode, read)? == ReadAction::Finish {
-                    let pending = session.pending_bytes().to_vec();
-                    let (decoder, output, total_out) = session.finish_parts();
-                    finish_decoder_async(decoder, &mut writer, output, total_out, &pending).await?;
-                    return Ok(session.summary());
-                }
+                session.commit_read(options, mode, read)?;
             }
         }
     }
-}
-
-/// Finishes the encoding process asynchronously by flushing any remaining data from the encoder.
-///
-/// # Parameters
-///
-/// * `encoder` - The encoder instance to finish
-/// * `writer` - Async output writer to receive the final compressed data
-/// * `output` - Buffer for temporary storage of compressed data
-/// * `total_out` - Running count of total bytes written (updated in-place)
-///
-/// # Returns
-///
-/// * `Ok(())` if the encoder finished successfully
-/// * `Err(BackendError::BufError)` if the encoder gets stuck in an infinite loop
-async fn finish_encoder_async<W: AsyncWrite + Unpin>(
-    encoder: &mut BuiltEncoder,
-    writer: &mut W,
-    output: &mut [u8],
-    total_out: &mut u64,
-) -> Result<()> {
-    let mut made_progress = false;
-
-    loop {
-        match encoder.process(&[], output, Action::Finish) {
-            Ok((_, written)) if written > 0 => {
-                writer.write_all(&output[..written]).await?;
-                *total_out += written as u64;
-                made_progress = true;
-            }
-            Ok(_) => {
-                if encoder.is_finished() || made_progress {
-                    break;
-                }
-
-                return Err(BackendError::BufError.into());
-            }
-            Err(err) if matches!(err, BackendError::BufError) => {
-                if encoder.is_finished() || made_progress {
-                    break;
-                }
-
-                return Err(err.into());
-            }
-            Err(err) => return Err(err.into()),
-        }
-
-        if encoder.is_finished() {
-            break;
-        }
-    }
-
-    writer.flush().await?;
-    Ok(())
-}
-
-/// Finishes decoding asynchronously by driving the decoder to `StreamEnd`.
-///
-/// # Parameters
-///
-/// * `decoder` - The decoder instance to finish
-/// * `writer` - Async output writer to receive the final decoded data
-/// * `output` - Buffer for temporary storage of decoded data
-/// * `total_out` - Running count of total bytes written (updated in-place)
-/// * `pending` - Remaining input bytes that were read but not yet consumed by the decoder
-///
-/// # Returns
-///
-/// * `Ok(())` if the decoder finished successfully
-/// * `Err(BackendError::DataError)` if the stream couldn't be finished (e.g. truncated/corrupt)
-///
-/// This function uses a bounded number of iterations to avoid infinite loops if the backend
-/// fails to make progress.
-async fn finish_decoder_async<W: AsyncWrite + Unpin>(
-    decoder: &mut BuiltDecoder,
-    writer: &mut W,
-    output: &mut [u8],
-    total_out: &mut u64,
-    mut pending: &[u8],
-) -> Result<()> {
-    // Prevent infinite loops by limiting the number of finish attempts.
-    //
-    // On truncated input, liblzma won't be able to finish the stream and will
-    // typically make no progress once input is exhausted.
-    const MAX_SPINS: usize = 64;
-
-    for _ in 0..MAX_SPINS {
-        let (used, written) = decoder.process(pending, output, Action::Finish)?;
-        if written > 0 {
-            writer.write_all(&output[..written]).await?;
-            *total_out += written as u64;
-        }
-
-        pending = pending.get(used..).unwrap_or(&[]);
-
-        if decoder.is_finished() {
-            writer.flush().await?;
-            return Ok(());
-        }
-
-        // If we still have pending input but the decoder couldn't consume anything,
-        // it will never finish.
-        if !pending.is_empty() && used == 0 && written == 0 {
-            break;
-        }
-    }
-
-    Err(BackendError::DataError.into())
 }
 
 #[cfg(test)]
@@ -278,10 +153,14 @@ mod tests {
     use std::time::Duration;
 
     use crate::config::{DecodeMode, DecompressionStatus, UnknownInputPolicy};
+    use crate::error::BackendError;
     use crate::options::{
         Compression, CompressionOptions, DecompressionOptions, Flags, IntegrityCheck,
     };
-    use crate::pipeline::tests::{FailingReader, SlowReader, EMPTY_SAMPLE, LARGE_SAMPLE, SAMPLE};
+    use crate::pipeline::tests::{
+        pseudo_random_text, FailingReader, SlowReader, EMPTY_SAMPLE, LARGE_SAMPLE, SAMPLE,
+        TIMEOUT_BLOCK_SIZE, TIMEOUT_SAMPLE_SIZE,
+    };
     use crate::threading::Threading;
 
     use super::*;
@@ -537,6 +416,80 @@ mod tests {
             .await
             .unwrap();
         assert!(decompressed == SAMPLE);
+    });
+
+    // Test that the multithreaded encoder keeps all input when its timeout expires.
+    async_test!(mt_compress_with_short_timeout_round_trips, {
+        let data = pseudo_random_text(TIMEOUT_SAMPLE_SIZE);
+        let options = CompressionOptions::default()
+            .with_level(Compression::Level1)
+            .with_threads(Threading::Exact(4))
+            .with_block_size(NonZeroU64::new(TIMEOUT_BLOCK_SIZE))
+            .with_timeout(Some(Duration::from_millis(1)));
+        let mut compressed = Vec::new();
+        let summary = compress_async(data.as_slice(), &mut compressed, &options)
+            .await
+            .unwrap();
+        assert_eq!(summary.bytes_read, data.len() as u64);
+        assert_eq!(summary.bytes_written, compressed.len() as u64);
+
+        let mut decompressed = Vec::new();
+        let options = DecompressionOptions::default().with_threads(Threading::Exact(1));
+        let summary = decompress_async(compressed.as_slice(), &mut decompressed, &options)
+            .await
+            .unwrap();
+        assert_eq!(summary.bytes_written, data.len() as u64);
+        assert!(decompressed == data);
+    });
+
+    // Test that the multithreaded encoder keeps all input when its timeout expires between
+    // short reads into a small input buffer.
+    async_test!(mt_compress_short_reads_with_short_timeout_round_trips, {
+        let data = pseudo_random_text(TIMEOUT_SAMPLE_SIZE);
+        let options = CompressionOptions::default()
+            .with_level(Compression::Level1)
+            .with_threads(Threading::Exact(4))
+            .with_block_size(NonZeroU64::new(TIMEOUT_BLOCK_SIZE))
+            .with_input_buffer_size(NonZeroUsize::new(4096).unwrap())
+            .with_timeout(Some(Duration::from_millis(1)));
+        let mut compressed = Vec::new();
+        let reader = SlowReader::new(&data, 1000);
+        let summary = compress_async(reader, &mut compressed, &options)
+            .await
+            .unwrap();
+        assert_eq!(summary.bytes_read, data.len() as u64);
+
+        let mut decompressed = Vec::new();
+        let options = DecompressionOptions::default().with_threads(Threading::Exact(1));
+        let _ = decompress_async(compressed.as_slice(), &mut decompressed, &options)
+            .await
+            .unwrap();
+        assert!(decompressed == data);
+    });
+
+    // Test that the multithreaded decoder isn't starved of input when its timeout expires.
+    async_test!(mt_decompress_with_short_timeout_round_trips, {
+        let data = pseudo_random_text(TIMEOUT_SAMPLE_SIZE);
+        let options = CompressionOptions::default()
+            .with_level(Compression::Level1)
+            .with_threads(Threading::Exact(4))
+            .with_block_size(NonZeroU64::new(TIMEOUT_BLOCK_SIZE));
+        let mut compressed = Vec::new();
+        let _ = compress_async(data.as_slice(), &mut compressed, &options)
+            .await
+            .unwrap();
+
+        let mut decompressed = Vec::new();
+        let options = DecompressionOptions::default()
+            .with_mode(DecodeMode::Xz)
+            .with_threads(Threading::Exact(4))
+            .with_timeout(Some(Duration::from_millis(1)));
+        let summary = decompress_async(compressed.as_slice(), &mut decompressed, &options)
+            .await
+            .unwrap();
+        assert_eq!(summary.bytes_read, compressed.len() as u64);
+        assert_eq!(summary.bytes_written, data.len() as u64);
+        assert!(decompressed == data);
     });
 
     // Test with block size configuration

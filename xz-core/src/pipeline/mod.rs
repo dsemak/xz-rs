@@ -3,6 +3,7 @@
 #[cfg(feature = "async")]
 mod r#async;
 mod decode;
+mod encode;
 mod sync;
 
 #[cfg(feature = "async")]
@@ -23,6 +24,30 @@ mod tests {
 
     /// Empty sample for testing edge cases with zero-length input
     pub const EMPTY_SAMPLE: &[u8] = b"";
+
+    /// Size of the input used to exercise multithreading timeouts.
+    pub const TIMEOUT_SAMPLE_SIZE: usize = 16 * 1024 * 1024;
+
+    /// Block size used to split the timeout sample into many independent blocks.
+    pub const TIMEOUT_BLOCK_SIZE: u64 = 256 * 1024;
+
+    /// Generates `len` bytes of deterministic data that is only moderately compressible.
+    ///
+    /// Unlike [`LARGE_SAMPLE`], this keeps the worker threads of the multithreaded encoder and
+    /// decoder busy long enough for short timeouts to expire while they are still running.
+    pub fn pseudo_random_text(len: usize) -> Vec<u8> {
+        const ALPHABET: &[u8; 16] = b"abcdefgh ijklmn\n";
+
+        let mut state = 0x2545_f491_4f6c_dd1d_u64;
+        (0..len)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                ALPHABET[(state >> 60) as usize]
+            })
+            .collect()
+    }
 
     /// A reader that simulates slow I/O by reading data in small chunks.
     ///
