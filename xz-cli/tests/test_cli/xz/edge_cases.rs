@@ -611,3 +611,34 @@ add_test!(stdout_reads_fifo_from_slow_writer, async {
     decompress(&mut reader, &mut decoded, &DecompressionOptions::default()).unwrap();
     assert!(decoded == data);
 });
+
+// Test that decompressing a truncated file fails without leaving the partial output behind,
+// so that the input is kept and decompressing it again doesn't fail because the output
+// already exists.
+add_test!(truncated_input_leaves_no_output, async {
+    const FILE_NAME: &str = "truncated.txt";
+
+    let data = generate_random_data(MB);
+    let mut fixture = Fixture::with_file(FILE_NAME, &data);
+    let output = fixture.run_cargo("xz", &[&fixture.path(FILE_NAME)]).await;
+    assert!(output.status.success(), "xz failed: {}", output.stderr);
+
+    let compressed_path = fixture.compressed_path(FILE_NAME);
+    let compressed = std::fs::read(&compressed_path).unwrap();
+    let truncated = &compressed[..compressed.len() / 2];
+    std::fs::write(&compressed_path, truncated).unwrap();
+
+    for args in [&["-d"][..], &["-d"], &["-dk"]] {
+        let mut args = args.to_vec();
+        args.push(&compressed_path);
+        let output = fixture.run_cargo("xz", &args).await;
+        assert_eq!(output.status.code(), Some(1), "xz {args:?}");
+        assert_eq!(
+            output.stderr,
+            format!("xz: {compressed_path}: Unexpected end of input\n"),
+            "xz {args:?}"
+        );
+        assert!(!fixture.file_exists(FILE_NAME), "xz {args:?}");
+        assert_eq!(std::fs::read(&compressed_path).unwrap(), truncated);
+    }
+});

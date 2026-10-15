@@ -13,14 +13,31 @@ use std::process::{self, Command, Stdio};
 
 use tempfile::NamedTempFile;
 
-use xz_cli::{decompress_file, has_compression_extension, open_input, CliConfig, OperationMode};
+use xz_cli::{
+    caught_signal, decompress_file, has_compression_extension, install_signal_handlers, open_input,
+    CliConfig, OperationMode,
+};
 
 const PROGRAM_NAME: &str = "xzcmp";
 
 mod opts;
 
 fn main() {
-    match run() {
+    if install_signal_handlers().is_err() {
+        eprintln!("{PROGRAM_NAME}: Cannot establish signal handlers");
+        process::exit(2);
+    }
+
+    // The temporary files have been removed when run() returns.
+    let result = run();
+
+    // Like the trap in upstream xzdiff, a signal makes it exit with status 2 once the
+    // temporary files have been removed (after waiting for cmp to exit).
+    if caught_signal().is_some() {
+        process::exit(2);
+    }
+
+    match result {
         Ok(code) => process::exit(code),
         Err(err) => {
             eprintln!("{PROGRAM_NAME}: {err}");
@@ -66,6 +83,11 @@ fn run() -> Result<i32, String> {
 
     let path1 = materialize_for_cmp(&file1, &config, &mut temps)?;
     let path2 = materialize_for_cmp(&file2, &config, &mut temps)?;
+
+    // Don't start cmp if a signal was caught while decompressing.
+    if caught_signal().is_some() {
+        return Ok(2);
+    }
 
     let status = run_cmp(&parsed.cmp_program, &parsed.cmp_args, &path1, &path2)
         .map_err(|e| e.to_string())?;

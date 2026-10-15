@@ -15,14 +15,15 @@ use super::{copy_attributes, open_output_file, SparseFileWriter};
 /// Once all data has been written, [`OutputFile::finish`] must be called to copy the
 /// attributes of the input, synchronize the file to permanent storage if requested and
 /// close it, checking for errors at every step. If the operation writing the file fails,
-/// [`OutputFile::abort`] must be called instead to remove the incomplete output.
+/// [`OutputFile::abort`] must be called instead to remove the incomplete output. If neither
+/// is called (e.g. when unwinding from a panic), the incomplete output is removed when the
+/// [`OutputFile`] is dropped.
 pub(crate) struct OutputFile {
     writer: OutputFileWriter,
-    path: PathBuf,
     directory: Option<OutputDirectory>,
-    identity: FileIdentity,
-    force: bool,
     write_error: Option<io::Error>,
+    /// Declared last, so that the file is closed before it is removed when dropped.
+    created: CreatedFile,
 }
 
 impl OutputFile {
@@ -62,11 +63,9 @@ impl OutputFile {
 
         Ok(Self {
             writer,
-            path: path.to_path_buf(),
             directory,
-            identity,
-            force: config.force,
             write_error: None,
+            created: CreatedFile::new(path, identity, config.force),
         })
     }
 
@@ -94,19 +93,21 @@ impl OutputFile {
     ) -> std::result::Result<(), FileFailure> {
         let Self {
             writer,
-            path,
             directory,
-            identity,
-            force,
             write_error: _,
+            created,
         } = self;
 
-        finish_file(writer, &path, directory, input_metadata, warnings).map_err(|error| {
-            FileFailure {
-                error,
-                warnings: identity.remove(&path, force),
+        match finish_file(writer, &created.path, directory, input_metadata, warnings) {
+            Ok(()) => {
+                created.keep();
+                Ok(())
             }
-        })
+            Err(error) => Err(FileFailure {
+                error,
+                warnings: created.remove(),
+            }),
+        }
     }
 
     /// Removes the incomplete output file after the operation writing it has failed.
@@ -125,11 +126,9 @@ impl OutputFile {
     pub(crate) fn abort(self, error: DiagnosticCause) -> FileFailure {
         let Self {
             writer,
-            path,
             directory,
-            identity,
-            force,
             write_error,
+            created,
         } = self;
 
         // Close the files before removing the output; there is no point in writing out
@@ -139,7 +138,7 @@ impl OutputFile {
 
         let error = match write_error {
             Some(source) => DiagnosticCause::from(Error::WriteOutputFile {
-                path: path.clone(),
+                path: created.path.clone(),
                 source: IoErrorNoCode::new(source),
             }),
             None => error,
@@ -147,7 +146,7 @@ impl OutputFile {
 
         FileFailure {
             error,
-            warnings: identity.remove(&path, force),
+            warnings: created.remove(),
         }
     }
 
@@ -157,11 +156,9 @@ impl OutputFile {
     pub(crate) fn open_read_only_for_test(path: &Path) -> Self {
         let file = File::open(path).unwrap();
         Self {
-            identity: FileIdentity::of(&file),
+            created: CreatedFile::new(path, FileIdentity::of(&file), false),
             writer: OutputFileWriter::Buffered(io::BufWriter::new(file)),
-            path: path.to_path_buf(),
             directory: None,
-            force: false,
             write_error: None,
         }
     }
@@ -231,6 +228,50 @@ fn finish_file(
     }
 
     close_output(file, path)
+}
+
+/// The output file that was created, which is removed when this is dropped unless it is
+/// kept.
+struct CreatedFile {
+    path: PathBuf,
+    identity: FileIdentity,
+    /// Whether `--force` was used, which makes the removal follow a symbolic link
+    force: bool,
+    /// Whether the file is removed when this is dropped
+    remove_on_drop: bool,
+}
+
+impl CreatedFile {
+    /// Remembers the file `path` with the identity `identity` that has just been created.
+    fn new(path: &Path, identity: FileIdentity, force: bool) -> Self {
+        Self {
+            path: path.to_path_buf(),
+            identity,
+            force,
+            remove_on_drop: true,
+        }
+    }
+
+    /// Keeps the completed file.
+    fn keep(mut self) {
+        self.remove_on_drop = false;
+    }
+
+    /// Removes the (closed) file, returning warnings about the removal.
+    fn remove(mut self) -> Vec<Warning> {
+        self.remove_on_drop = false;
+        self.identity.remove(&self.path, self.force)
+    }
+}
+
+impl Drop for CreatedFile {
+    /// Removes the file if it was neither kept nor removed. There is nobody to report
+    /// warnings to then, so they are ignored.
+    fn drop(&mut self) {
+        if self.remove_on_drop {
+            let _ = self.identity.remove(&self.path, self.force);
+        }
+    }
 }
 
 /// Identifies the output file that was created, so that a file that has replaced it is not
@@ -663,6 +704,24 @@ mod tests {
         }
         assert!(failure.warnings.is_empty(), "{:?}", failure.warnings);
         assert!(!path.exists());
+    }
+
+    /// An output file that is dropped without being finished or aborted, e.g. when unwinding
+    /// from a panic, is removed.
+    #[test]
+    fn dropped_output_is_removed() {
+        let dir = tempfile::tempdir().unwrap();
+
+        for sparse in [false, true] {
+            let path = dir.path().join(format!("out-{sparse}"));
+            let mut output =
+                OutputFile::create(&path, &CliConfig::default(), sparse, false).unwrap();
+            output.write_all(&[1; 1024 * 1024]).unwrap();
+            assert!(path.exists());
+
+            drop(output);
+            assert!(!path.exists(), "sparse: {sparse}");
+        }
     }
 
     /// Like upstream, the incomplete output is not removed if its name no longer refers to

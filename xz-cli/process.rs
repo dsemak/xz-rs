@@ -12,6 +12,7 @@ use crate::error::{
 use crate::format::list::{print_list_totals, ListOutputContext, ListSummary};
 use crate::io::{generate_output_filename, open_input, open_input_file, open_output, OutputFile};
 use crate::operations::{compress_file, decompress_file, list_file, list_file_with_context};
+use crate::signals::{self, AbortOnSignal, BlockedSignals};
 
 /// Returns `true` if the input path is stdin.
 fn is_stdin_path(input_path: &Path) -> bool {
@@ -189,9 +190,13 @@ fn process_file_with_warnings(
         // written to stdout.
         _ => None,
     };
+    let mut file_output;
     let mut stdout_output;
     let output: &mut dyn io::Write = match output_file.as_mut() {
-        Some((file, _)) => file,
+        Some((file, _)) => {
+            file_output = AbortOnSignal::new(file);
+            &mut file_output
+        }
         None => {
             stdout_output = open_output(None, config)?;
             &mut stdout_output
@@ -199,11 +204,18 @@ fn process_file_with_warnings(
     };
 
     let input: Box<dyn io::Read> = match input_file {
-        Some(file) => Box::new(io::BufReader::with_capacity(DEFAULT_BUFFER_SIZE, file)),
+        Some(file) => Box::new(io::BufReader::with_capacity(
+            DEFAULT_BUFFER_SIZE,
+            AbortOnSignal::new(file),
+        )),
         None => open_input(input_path)?,
     };
 
     let result = run_operation(input, output, input_path, config, is_stdin, warnings);
+
+    // Like upstream, completing the output and removing the input is not interrupted by
+    // signals. A signal caught meanwhile is handled after this file.
+    let _blocked = BlockedSignals::new();
     complete_file(result, output_file, input_path, config, warnings)
 }
 
@@ -427,6 +439,8 @@ fn process_list_files(files: &[PathBuf], config: &CliConfig, program: &str) -> R
 
 /// Processes multiple files sequentially in non-list modes.
 ///
+/// Like upstream, no further files are processed once a signal has been caught.
+///
 /// # Parameters
 ///
 /// * `files` - Slice of input file paths to process
@@ -439,6 +453,9 @@ fn process_list_files(files: &[PathBuf], config: &CliConfig, program: &str) -> R
 fn process_files(files: &[PathBuf], config: &CliConfig, program: &str) -> Report {
     let mut report = Report::default();
     for file in files {
+        if signals::user_abort() {
+            break;
+        }
         if process_and_record(file, config, program, Some(file), &mut report).is_break() {
             break;
         }
@@ -459,8 +476,10 @@ fn process_files(files: &[PathBuf], config: &CliConfig, program: &str) -> Report
 ///
 /// # Returns
 ///
-/// [`ControlFlow::Break`] if writing to stdout failed with a broken pipe, in which case no
-/// further files must be processed and the error is not recorded.
+/// [`ControlFlow::Break`] if writing to stdout failed with a broken pipe or if a signal
+/// aborted the operation, in which case no further files must be processed. The error is not
+/// recorded if it is the broken pipe or the failure to read or write caused by the signal.
+/// Like upstream, warnings about removing the output file are still recorded after a signal.
 fn process_and_record(
     input_path: &Path,
     config: &CliConfig,
@@ -479,9 +498,16 @@ fn process_and_record(
         if is_broken_pipe(&error) {
             return ControlFlow::Break(());
         }
-        report.record(error, program, file);
+        // Like upstream, failing because a signal aborted reading or writing is not reported,
+        // but another error that occurred meanwhile is.
+        if !signals::io_aborted() {
+            report.record(error, program, file);
+        }
         for warning in warnings {
             report.record(DiagnosticCause::from(warning), program, file);
+        }
+        if signals::user_abort() {
+            return ControlFlow::Break(());
         }
     }
 

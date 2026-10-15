@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 
 use crate::config::{CliConfig, OperationMode, DEFAULT_BUFFER_SIZE, LZMA_EXTENSION, XZ_EXTENSION};
 use crate::error::{DiagnosticCause, Error, IoErrorNoCode, Result, Warning};
+use crate::signals::AbortOnSignal;
 
 mod output_file;
 mod sparse_writer;
@@ -195,6 +196,9 @@ pub fn generate_output_filename(
 /// - A buffered file reader for non-empty paths
 /// - A buffered stdin reader for empty paths
 ///
+/// Reading fails once a signal that aborts the operation has been caught (see
+/// [`crate::install_signal_handlers`]).
+///
 /// # Errors
 ///
 /// Returns an error if the file cannot be opened.
@@ -204,7 +208,7 @@ pub fn open_input(path: &Path) -> Result<Box<dyn io::Read>> {
     let Some(path) = path else {
         return Ok(Box::new(io::BufReader::with_capacity(
             DEFAULT_BUFFER_SIZE,
-            io::stdin(),
+            AbortOnSignal::new(io::stdin()),
         )));
     };
 
@@ -216,7 +220,7 @@ pub fn open_input(path: &Path) -> Result<Box<dyn io::Read>> {
 
     Ok(Box::new(io::BufReader::with_capacity(
         DEFAULT_BUFFER_SIZE,
-        file,
+        AbortOnSignal::new(file),
     )))
 }
 
@@ -302,8 +306,6 @@ pub fn open_input_file(path: &Path, config: &CliConfig) -> Result<File> {
 /// Opens `path` for reading, refusing to follow a final symlink unless `follow_symlinks` is set.
 #[cfg(unix)]
 fn open_input_nofollow(path: &Path, follow_symlinks: bool, nonblocking: bool) -> Result<File> {
-    use std::os::unix::fs::OpenOptionsExt;
-
     let mut flags = libc::O_NOCTTY;
     if nonblocking {
         flags |= libc::O_NONBLOCK;
@@ -312,7 +314,7 @@ fn open_input_nofollow(path: &Path, follow_symlinks: bool, nonblocking: bool) ->
         flags |= libc::O_NOFOLLOW;
     }
 
-    match OpenOptions::new().read(true).custom_flags(flags).open(path) {
+    match open_read_only(path, flags) {
         Ok(file) => Ok(file),
         Err(source) => {
             // O_NOFOLLOW reports a symlink as ELOOP (EMLINK on FreeBSD/DragonFly), but the same
@@ -332,6 +334,42 @@ fn open_input_nofollow(path: &Path, follow_symlinks: bool, nonblocking: bool) ->
                     source: IoErrorNoCode::new(source),
                 }))
             }
+        }
+    }
+}
+
+/// Opens `path` read-only with the additional `open()` flags `flags`.
+///
+/// Unlike [`OpenOptions::open`], which retries an `open()` that was interrupted by a signal,
+/// this gives up once a signal that aborts the operation has been caught, so that waiting for
+/// a writer to open a FIFO doesn't block such a signal forever.
+#[cfg(unix)]
+fn open_read_only(path: &Path, flags: libc::c_int) -> io::Result<File> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::io::FromRawFd;
+
+    let path = CString::new(path.as_os_str().as_bytes()).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "file name contained an unexpected NUL byte",
+        )
+    })?;
+
+    loop {
+        // SAFETY: `path` is a valid NUL-terminated string. No mode is needed without O_CREAT.
+        let fd = unsafe { libc::open(path.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC | flags) };
+        if fd >= 0 {
+            // SAFETY: `fd` is a newly opened file descriptor that nothing else owns.
+            return Ok(unsafe { File::from_raw_fd(fd) });
+        }
+
+        let err = io::Error::last_os_error();
+        if err.kind() != io::ErrorKind::Interrupted {
+            return Err(err);
+        }
+        if crate::signals::user_abort() {
+            return Err(crate::signals::aborted_io_error());
         }
     }
 }
@@ -365,6 +403,9 @@ fn open_input_nofollow(path: &Path, follow_symlinks: bool, _nonblocking: bool) -
 /// - A buffered file writer for file output
 /// - A buffered stdout writer for stdout output
 ///
+/// Writing to stdout fails once a signal that aborts the operation has been caught (see
+/// [`crate::install_signal_handlers`]).
+///
 /// # Errors
 ///
 /// Returns an error in the following cases:
@@ -378,7 +419,7 @@ pub fn open_output(path: Option<&Path>, config: &CliConfig) -> Result<Box<dyn io
     if use_stdout {
         Ok(Box::new(io::BufWriter::with_capacity(
             DEFAULT_BUFFER_SIZE,
-            io::stdout(),
+            AbortOnSignal::new(stdout()),
         )))
     } else if let Some(path) = path {
         Ok(Box::new(io::BufWriter::with_capacity(
@@ -389,8 +430,43 @@ pub fn open_output(path: Option<&Path>, config: &CliConfig) -> Result<Box<dyn io
         // Fallback to stdout if no path is provided
         Ok(Box::new(io::BufWriter::with_capacity(
             DEFAULT_BUFFER_SIZE,
-            io::stdout(),
+            AbortOnSignal::new(stdout()),
         )))
+    }
+}
+
+/// Returns an unbuffered writer for standard output.
+///
+/// On Unix, this writes to the file descriptor directly like upstream. [`io::Stdout`] keeps
+/// the end of the data after the last newline in a buffer of its own and retries writing it
+/// when interrupted, so a signal could not abort writing that to a full pipe.
+#[cfg(unix)]
+fn stdout() -> RawStdout {
+    RawStdout
+}
+
+/// Returns a writer for standard output.
+#[cfg(not(unix))]
+fn stdout() -> io::Stdout {
+    io::stdout()
+}
+
+/// Writes to the standard output file descriptor without buffering or retrying.
+#[cfg(unix)]
+struct RawStdout;
+
+#[cfg(unix)]
+impl io::Write for RawStdout {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        // Like std, don't pass more than `c_int::MAX` bytes, which some platforms reject.
+        let len = buf.len().min(libc::c_int::MAX.unsigned_abs() as usize);
+        // SAFETY: `buf` is valid for reading `len` bytes.
+        let written = unsafe { libc::write(libc::STDOUT_FILENO, buf.as_ptr().cast(), len) };
+        usize::try_from(written).map_err(|_| io::Error::last_os_error())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
     }
 }
 

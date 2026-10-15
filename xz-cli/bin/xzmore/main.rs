@@ -11,16 +11,34 @@ use std::process::{self, Command, Stdio};
 
 use tempfile::NamedTempFile;
 
-use xz_cli::{decompress_file, has_compression_extension, open_input, CliConfig, OperationMode};
+use xz_cli::{
+    caught_signal, decompress_file, exit_if_signaled, has_compression_extension,
+    install_signal_handlers, open_input, CliConfig, OperationMode,
+};
 
 const PROGRAM_NAME: &str = "xzmore";
 
 mod opts;
 
 fn main() {
+    if install_signal_handlers().is_err() {
+        eprintln!("{PROGRAM_NAME}: Cannot establish signal handlers");
+        process::exit(2);
+    }
+
+    // The temporary files have been removed when run() returns.
     match run() {
-        Ok(code) => process::exit(code),
+        Ok(code) => {
+            // Upstream executes the pager in place of itself, so a SIGINT is left to the pager
+            // (less ignores it): it ends this process only if it terminated the pager too. A
+            // signal that is caught otherwise terminates this process now.
+            if code.is_none() || caught_signal() != Some(libc::SIGINT) {
+                exit_if_signaled();
+            }
+            process::exit(code.unwrap_or(2));
+        }
         Err(err) => {
+            exit_if_signaled();
             eprintln!("{PROGRAM_NAME}: {err}");
             process::exit(2);
         }
@@ -31,19 +49,20 @@ fn main() {
 ///
 /// # Returns
 ///
-/// Returns the exit code from the selected pager.
-fn run() -> Result<i32, String> {
+/// Returns the exit code from the selected pager, or `None` if the pager was terminated by a
+/// signal or if a signal was caught before it was started.
+fn run() -> Result<Option<i32>, String> {
     let args: Vec<OsString> = env::args_os().skip(1).collect();
     let parsed = opts::parse_args(&args);
 
     if parsed.show_help {
         print_usage(&parsed.pager_program);
-        return Ok(0);
+        return Ok(Some(0));
     }
 
     if parsed.show_version {
         print_version();
-        return Ok(0);
+        return Ok(Some(0));
     }
 
     let files = if parsed.files.is_empty() {
@@ -73,6 +92,11 @@ fn run() -> Result<i32, String> {
         pager_inputs.push(path);
     }
 
+    // Don't start the pager if a signal was caught while decompressing.
+    if caught_signal().is_some() {
+        return Ok(None);
+    }
+
     let mut cmd = Command::new(&parsed.pager_program);
     cmd.args(&parsed.pager_args);
     cmd.arg("--");
@@ -82,7 +106,7 @@ fn run() -> Result<i32, String> {
     cmd.stderr(Stdio::inherit());
 
     let status = cmd.status().map_err(|err| err.to_string())?;
-    Ok(status.code().unwrap_or(2))
+    Ok(status.code())
 }
 
 /// Print usage text to stdout.

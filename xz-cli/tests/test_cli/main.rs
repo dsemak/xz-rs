@@ -1,6 +1,8 @@
 pub mod common;
 mod lzcat;
 mod lzma;
+#[cfg(unix)]
+mod signals;
 mod unlzma;
 mod unxz;
 mod xz;

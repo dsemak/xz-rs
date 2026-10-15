@@ -1,0 +1,386 @@
+//! Tests that signals abort the operation and remove incomplete output and temporary files.
+
+use std::io::Read;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::time::{Duration, Instant};
+
+use crate::common::{generate_random_data, BinaryType};
+use crate::MB;
+
+/// How long to wait for a process or a file before failing the test.
+const TIMEOUT: Duration = Duration::from_secs(60);
+
+/// A child process that is killed if the test fails before it has exited.
+struct ChildGuard(Child);
+
+impl ChildGuard {
+    /// Returns a command that runs the cargo binary `name` with `args` and the environment
+    /// variables `env`, without standard input and output and with standard error piped.
+    ///
+    /// The action of `sig` is set to `action` (`SIG_DFL` or `SIG_IGN`) in the child, since the
+    /// tests may be run with a signal ignored, which the tools keep ignored like upstream.
+    fn command(
+        name: &str,
+        args: &[&Path],
+        env: &[(&str, &Path)],
+        sig: libc::c_int,
+        action: libc::sighandler_t,
+    ) -> Command {
+        let mut command = Command::new(BinaryType::cargo(name).get_path());
+        command
+            .args(args)
+            .envs(env.iter().copied())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        // SAFETY: signal() is async-signal-safe.
+        unsafe {
+            command.pre_exec(move || {
+                if libc::signal(sig, action) == libc::SIG_ERR {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        command
+    }
+
+    /// Spawns `command`.
+    fn spawn(command: &mut Command) -> Self {
+        Self(command.spawn().unwrap())
+    }
+
+    /// Sends `sig` to the child, or to its process group if `group` is set, in which case the
+    /// child must lead the group. The child must still be running.
+    fn kill(&mut self, sig: libc::c_int, group: bool) {
+        assert!(
+            self.0.try_wait().unwrap().is_none(),
+            "the child exited before signal {sig} was sent"
+        );
+        let pid = libc::pid_t::try_from(self.0.id()).unwrap();
+        let pid = if group { -pid } else { pid };
+        // SAFETY: kill() has no memory safety requirements.
+        assert_eq!(unsafe { libc::kill(pid, sig) }, 0);
+    }
+
+    /// Waits for the child to exit and returns its exit status and standard error.
+    fn wait(&mut self) -> (ExitStatus, String) {
+        let deadline = Instant::now() + TIMEOUT;
+        let status = loop {
+            if let Some(status) = self.0.try_wait().unwrap() {
+                break status;
+            }
+            assert!(Instant::now() < deadline, "the child did not exit");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+
+        let mut stderr = String::new();
+        if let Some(mut pipe) = self.0.stderr.take() {
+            pipe.read_to_string(&mut stderr).unwrap();
+        }
+        (status, stderr)
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        // The child has normally exited already, in which case this does nothing.
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// Waits until `condition` holds, failing the test with `what` on timeout.
+fn wait_until(what: &str, mut condition: impl FnMut() -> bool) {
+    let deadline = Instant::now() + TIMEOUT;
+    while !condition() {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Returns the number of entries in `dir`.
+fn entry_count(dir: &Path) -> usize {
+    std::fs::read_dir(dir).unwrap().count()
+}
+
+/// Compresses `data` to `path` with our xz.
+fn write_xz(path: &Path, data: &[u8]) {
+    let mut child = Command::new(BinaryType::cargo("xz").get_path())
+        .arg("-c")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let data = data.to_vec();
+    let writer = std::thread::spawn(move || std::io::Write::write_all(&mut stdin, &data));
+    let output = child.wait_with_output().unwrap();
+    writer.join().unwrap().unwrap();
+    assert!(output.status.success());
+    std::fs::write(path, output.stdout).unwrap();
+}
+
+/// Like upstream, SIGINT, SIGTERM and SIGHUP during compression remove the incomplete output,
+/// keep the input and terminate xz with the signal without an error message.
+#[test]
+fn signal_during_compression_removes_output() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("input");
+    let output = dir.path().join("input.xz");
+    // Compressing this takes several seconds, so the signal arrives while xz is writing.
+    std::fs::write(&input, generate_random_data(16 * MB)).unwrap();
+
+    for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+        let mut child = ChildGuard::spawn(&mut ChildGuard::command(
+            "xz",
+            &[Path::new("-6e"), Path::new("-T1"), Path::new("-k"), &input],
+            &[],
+            sig,
+            libc::SIG_DFL,
+        ));
+        wait_until("the output to be created", || output.exists());
+        child.kill(sig, false);
+
+        let (status, stderr) = child.wait();
+        assert_eq!(status.signal(), Some(sig), "signal {sig}: {status:?}");
+        assert_eq!(stderr, "", "signal {sig}");
+        assert!(!output.exists(), "signal {sig}: the output was not removed");
+        assert!(input.exists(), "signal {sig}: the input was removed");
+    }
+}
+
+/// Like upstream, a signal that the parent has left ignored stays ignored.
+#[test]
+fn ignored_signal_does_not_abort_compression() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("input");
+    let output = dir.path().join("input.xz");
+    std::fs::write(&input, generate_random_data(2 * MB)).unwrap();
+
+    let mut child = ChildGuard::spawn(&mut ChildGuard::command(
+        "xz",
+        &[Path::new("-6e"), Path::new("-T1"), Path::new("-k"), &input],
+        &[],
+        libc::SIGHUP,
+        libc::SIG_IGN,
+    ));
+    wait_until("the output to be created", || output.exists());
+    child.kill(libc::SIGHUP, false);
+
+    let (status, stderr) = child.wait();
+    assert!(status.success(), "{status:?}: {stderr}");
+    assert!(output.exists());
+}
+
+/// A signal interrupts reading from an idle pipe and writing to a full pipe, so that xz
+/// terminates without waiting for the other end of the pipe.
+#[test]
+fn signal_aborts_blocked_io() {
+    let dir = tempfile::tempdir().unwrap();
+    let compressed = dir.path().join("zeros.xz");
+    write_xz(&compressed, &vec![0; 8 * MB]);
+
+    // Reading: standard input is a pipe that is kept open without data.
+    let mut reader =
+        ChildGuard::command("xz", &[Path::new("-c")], &[], libc::SIGTERM, libc::SIG_DFL);
+    reader.stdin(Stdio::piped());
+    // Writing: standard output is a pipe that is never read, which fills up.
+    let mut writer = ChildGuard::command(
+        "xz",
+        &[Path::new("-dc"), &compressed],
+        &[],
+        libc::SIGTERM,
+        libc::SIG_DFL,
+    );
+    writer.stdout(Stdio::piped());
+
+    for (what, mut command) in [("reading", reader), ("writing", writer)] {
+        let mut child = ChildGuard::spawn(&mut command);
+        // Give xz time to block in the read or write.
+        std::thread::sleep(Duration::from_millis(300));
+        child.kill(libc::SIGTERM, false);
+
+        let (status, stderr) = child.wait();
+        assert_eq!(status.signal(), Some(libc::SIGTERM), "{what}: {status:?}");
+        assert_eq!(stderr, "", "{what}");
+    }
+}
+
+/// Files used to test the helper tools.
+///
+/// The tools are run with `sh` as diff, cmp or pager, so that the first decompressed file, a
+/// script, is run by `sh` while the temporary files exist. The script creates `marker` once it
+/// runs and then waits until `gate` has been removed, which the tests do only after sending
+/// the signal. Using `sh` avoids executing a script that the test has just written, which may
+/// fail with ETXTBSY.
+struct HelperFixture {
+    _dir: tempfile::TempDir,
+    /// Compressed script
+    script: PathBuf,
+    /// Another compressed file
+    other: PathBuf,
+    /// Directory for the temporary files of the tools
+    tmp: PathBuf,
+    /// File that the script creates
+    marker: PathBuf,
+    /// File whose removal ends the script
+    gate: PathBuf,
+}
+
+impl HelperFixture {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("script.xz");
+        let other = dir.path().join("other.xz");
+        let tmp = dir.path().join("tmp");
+        let marker = dir.path().join("marker");
+        let gate = dir.path().join("gate");
+        // The script ends after about a minute anyway, in case the test fails without
+        // removing the gate.
+        write_xz(
+            &script,
+            b": > \"$MARKER\"\n\
+              i=0\n\
+              while [ -e \"$GATE\" ] && [ \"$i\" -lt 600 ]; do sleep 0.1; i=$((i + 1)); done\n",
+        );
+        write_xz(&other, b"other\n");
+        std::fs::create_dir(&tmp).unwrap();
+        Self {
+            _dir: dir,
+            script,
+            other,
+            tmp,
+            marker,
+            gate,
+        }
+    }
+
+    /// Returns a command that runs the helper tool `name` with `args`, with `sh` as the
+    /// program named by the environment variable `program_var`, in a process group of its
+    /// own, and resets the marker and the gate.
+    fn command(&self, name: &str, args: &[&Path], program_var: &str, sig: libc::c_int) -> Command {
+        if self.marker.exists() {
+            std::fs::remove_file(&self.marker).unwrap();
+        }
+        std::fs::write(&self.gate, b"").unwrap();
+
+        let mut command = ChildGuard::command(
+            name,
+            args,
+            &[
+                (program_var, Path::new("sh")),
+                ("TMPDIR", &self.tmp),
+                ("MARKER", &self.marker),
+                ("GATE", &self.gate),
+            ],
+            sig,
+            libc::SIG_DFL,
+        );
+        command.process_group(0);
+        command
+    }
+
+    /// Runs the helper tool `name` like [`HelperFixture::command`] and sends `sig` to it, or
+    /// to its process group (including `sh`) if `group` is set, once the script runs.
+    ///
+    /// Returns the exit status and standard error of the tool.
+    fn run_and_kill(
+        &self,
+        name: &str,
+        args: &[&Path],
+        program_var: &str,
+        sig: libc::c_int,
+        group: bool,
+    ) -> (ExitStatus, String) {
+        let mut child = ChildGuard::spawn(&mut self.command(name, args, program_var, sig));
+        wait_until("the script to run", || self.marker.exists());
+        child.kill(sig, group);
+        std::fs::remove_file(&self.gate).unwrap();
+        child.wait()
+    }
+}
+
+/// Like the trap in upstream xzdiff, a signal makes xzdiff and xzcmp exit with status 2 after
+/// the child has exited and the temporary files have been removed.
+#[test]
+fn signal_removes_temporary_files_of_xzdiff_and_xzcmp() {
+    let fixture = HelperFixture::new();
+
+    for (name, program_var) in [("xzdiff", "DIFF"), ("xzcmp", "CMP")] {
+        for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+            for group in [false, true] {
+                let (status, stderr) = fixture.run_and_kill(
+                    name,
+                    &[&fixture.script, &fixture.other],
+                    program_var,
+                    sig,
+                    group,
+                );
+                let what = format!("{name}, signal {sig}, group {group}");
+                assert_eq!(status.code(), Some(2), "{what}: {status:?}: {stderr}");
+                assert_eq!(stderr, "", "{what}");
+                assert_eq!(entry_count(&fixture.tmp), 0, "{what}");
+            }
+        }
+    }
+}
+
+/// A signal while xzdiff and xzcmp decompress makes them exit with status 2 without running
+/// the child, after the temporary files have been removed.
+#[test]
+fn signal_while_decompressing_removes_temporary_files_of_xzdiff_and_xzcmp() {
+    let fixture = HelperFixture::new();
+
+    for (name, program_var) in [("xzdiff", "DIFF"), ("xzcmp", "CMP")] {
+        for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+            let what = format!("{name}, signal {sig}");
+            // The second file is standard input, which is kept open without data, so that
+            // decompressing it blocks once the temporary files of both have been created.
+            let mut command =
+                fixture.command(name, &[&fixture.script, Path::new("-")], program_var, sig);
+            command.stdin(Stdio::piped());
+            let mut child = ChildGuard::spawn(&mut command);
+            wait_until("the temporary files to be created", || {
+                entry_count(&fixture.tmp) == 2
+            });
+            child.kill(sig, false);
+            drop(child.0.stdin.take());
+            std::fs::remove_file(&fixture.gate).unwrap();
+
+            let (status, stderr) = child.wait();
+            assert_eq!(status.code(), Some(2), "{what}: {status:?}: {stderr}");
+            assert_eq!(stderr, "", "{what}");
+            assert_eq!(entry_count(&fixture.tmp), 0, "{what}");
+            assert!(!fixture.marker.exists(), "{what}: the child was run");
+        }
+    }
+}
+
+/// While the pager runs, a signal terminates xzless and xzmore once the pager has exited and
+/// the temporary files have been removed. SIGINT is left to the pager like upstream, which
+/// executes the pager in its place: it terminates xzless and xzmore only if it terminates
+/// the pager too.
+#[test]
+fn signal_removes_temporary_files_of_xzless_and_xzmore() {
+    let fixture = HelperFixture::new();
+
+    for name in ["xzless", "xzmore"] {
+        for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+            for group in [false, true] {
+                let (status, stderr) =
+                    fixture.run_and_kill(name, &[&fixture.script], "PAGER", sig, group);
+                let what = format!("{name}, signal {sig}, group {group}");
+                if sig == libc::SIGINT && !group {
+                    assert_eq!(status.code(), Some(0), "{what}: {status:?}: {stderr}");
+                } else {
+                    assert_eq!(status.signal(), Some(sig), "{what}: {status:?}");
+                }
+                assert_eq!(stderr, "", "{what}");
+                assert_eq!(entry_count(&fixture.tmp), 0, "{what}");
+            }
+        }
+    }
+}

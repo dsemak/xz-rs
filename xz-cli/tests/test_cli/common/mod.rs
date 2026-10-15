@@ -38,7 +38,7 @@ impl BinaryType {
     /// # Panics
     ///
     /// Panics if the binary cannot be found.
-    fn get_path(&self) -> String {
+    pub fn get_path(&self) -> String {
         match self {
             BinaryType::Cargo(name) => {
                 let bin_env = format!("CARGO_BIN_EXE_{name}");

@@ -11,6 +11,7 @@ mod io;
 mod lzma1;
 mod operations;
 mod process;
+mod signals;
 mod utils;
 
 #[cfg(test)]
@@ -26,4 +27,5 @@ pub use io::{
 };
 pub use operations::{compress_file, decompress_file};
 pub use process::{cleanup_input_file, parse_memory_limit, process_file, run_cli};
+pub use signals::{caught_signal, exit_if_signaled, install_signal_handlers};
 pub use utils::argfiles;

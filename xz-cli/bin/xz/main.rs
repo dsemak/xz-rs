@@ -11,7 +11,9 @@ mod opts;
 use opts::XzOpts;
 
 use xz_cli::{argfiles, Diagnostic, DiagnosticCause, Error, IoErrorNoCode, Result};
-use xz_cli::{format_diagnostic_for_stderr, run_cli};
+use xz_cli::{
+    exit_if_signaled, format_diagnostic_for_stderr, install_signal_handlers, run_cli, OperationMode,
+};
 
 const PROGRAM_NAME: &str = "xz";
 
@@ -42,12 +44,23 @@ fn main() {
         }
     };
 
+    // Like upstream, signals are not handled in --list mode, which creates no files.
+    if config.mode != OperationMode::List && install_signal_handlers().is_err() {
+        if config.quiet < 2 {
+            eprintln!("{PROGRAM_NAME}: Cannot establish signal handlers");
+        }
+        process::exit(1);
+    }
+
     let report = run_cli(&files, &config, PROGRAM_NAME);
     for diagnostic in &report.diagnostics {
         if let Some(msg) = format_diagnostic_for_stderr(config.quiet, diagnostic) {
             eprintln!("{msg}");
         }
     }
+    // If a signal aborted the operation, terminate with it now that the output file has been
+    // removed and the diagnostics have been printed.
+    exit_if_signaled();
     let code = report.status.code();
     if code != 0 {
         process::exit(code);
