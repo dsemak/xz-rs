@@ -91,6 +91,8 @@ impl XzDecOpts {
             // Always writes to stdout; sparse output and synchronizing are not applicable.
             sparse: false,
             synchronous: false,
+            // Unlike xz, upstream xzdec reads compressed data from a terminal too.
+            refuse_terminal: false,
         }
     }
 
@@ -129,6 +131,8 @@ mod tests {
         assert!(config.keep);
         assert!(!config.verbose);
         assert_eq!(config.memory_limit, Some(1024));
+        // Like upstream xzdec, compressed data is read from a terminal too.
+        assert!(!config.refuse_terminal);
     }
 
     /// Test memory limit parsing

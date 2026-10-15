@@ -155,6 +155,13 @@ impl Diagnostic {
 
 impl std::fmt::Display for Diagnostic {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self
+            .cause
+            .as_error()
+            .is_some_and(Error::is_file_independent)
+        {
+            return write!(f, "{}: {}", self.program, self.cause);
+        }
         match self.file.as_deref() {
             Some(file) => write!(f, "{}: {}: {}", self.program, file.display(), self.cause),
             None => write!(f, "{}: (stdin): {}", self.program, self.cause),
@@ -185,6 +192,25 @@ pub fn format_diagnostic_for_stderr(quiet: u8, diagnostic: &Diagnostic) -> Optio
     }
 
     Some(diagnostic.to_string())
+}
+
+/// Prints a diagnostic about the use of the command line to stderr, respecting `-q/-qq`.
+///
+/// Like upstream `xz`, the message is followed by a hint to try `--help`, which is already
+/// suppressed by a single `-q`.
+///
+/// # Parameters
+///
+/// - `quiet`: Quiet level (as counted by `-q` occurrences).
+/// - `diagnostic`: Diagnostic to print.
+pub fn print_usage_error(quiet: u8, diagnostic: &Diagnostic) {
+    if let Some(msg) = format_diagnostic_for_stderr(quiet, diagnostic) {
+        eprintln!("{msg}");
+    }
+    if quiet == 0 {
+        let program = &diagnostic.program;
+        eprintln!("{program}: Try '{program} --help' for more information.");
+    }
 }
 
 /// Warning conditions for XZ CLI operations.
@@ -463,6 +489,14 @@ pub enum Error {
     #[error("--list does not support reading from standard input")]
     ListModeStdinUnsupported,
 
+    /// Compressed data would be written to standard output, which is a terminal.
+    #[error("Compressed data cannot be written to a terminal")]
+    CompressedOutputToTerminal,
+
+    /// Compressed data would be read from standard input, which is a terminal.
+    #[error("Compressed data cannot be read from a terminal")]
+    CompressedInputFromTerminal,
+
     /// Failed to write to stdout/stderr.
     #[error("{source}")]
     WriteOutput {
@@ -484,6 +518,17 @@ impl Error {
             | Error::CloseOutput { path, .. } => Some(path),
             _ => None,
         }
+    }
+
+    /// Returns `true` if this error is not about a particular input file, in which case it is
+    /// reported without a filename like upstream `xz` does.
+    pub fn is_file_independent(&self) -> bool {
+        matches!(
+            self,
+            Error::ListModeStdinUnsupported
+                | Error::CompressedOutputToTerminal
+                | Error::CompressedInputFromTerminal
+        )
     }
 }
 

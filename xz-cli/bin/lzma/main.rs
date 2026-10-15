@@ -10,7 +10,10 @@ mod opts;
 
 use opts::LzmaOpts;
 
-use xz_cli::{exit_if_signaled, format_diagnostic_for_stderr, install_signal_handlers, run_cli};
+use xz_cli::{
+    check_compressed_output, exit_if_signaled, format_diagnostic_for_stderr,
+    install_signal_handlers, print_usage_error, run_cli, Diagnostic,
+};
 
 const PROGRAM_NAME: &str = "lzma";
 
@@ -25,6 +28,10 @@ fn main() {
             process::exit(1);
         }
     };
+    if let Err(err) = check_compressed_output(&config, opts.files(), false) {
+        print_usage_error(config.quiet, &Diagnostic::new(err, PROGRAM_NAME, None));
+        process::exit(1);
+    }
     if install_signal_handlers().is_err() {
         if config.quiet < 2 {
             eprintln!("{PROGRAM_NAME}: Cannot establish signal handlers");

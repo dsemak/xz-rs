@@ -88,6 +88,7 @@ impl XzCatOpts {
             no_adjust: false,
             sparse: false,
             synchronous: false,
+            refuse_terminal: true,
         }
     }
 

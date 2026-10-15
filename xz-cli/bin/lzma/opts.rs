@@ -193,6 +193,7 @@ impl LzmaOpts {
             no_adjust: false,
             sparse: !self.no_sparse,
             synchronous: !self.no_sync,
+            refuse_terminal: true,
         })
     }
 

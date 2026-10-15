@@ -21,26 +21,50 @@ pub enum Delimiter {
     Nul,
 }
 
-/// Read input file names from a file or from stdin.
+/// Source of a list of input file names, opened but not yet read.
 ///
-/// If `path` is `None`, or equals `"-"`, the list is read from stdin.
-///
-/// # Errors
-///
-/// Returns an error if:
-/// - the list source cannot be read
-pub fn read_files(path: Option<&Path>, delimiter: Delimiter) -> io::Result<Vec<PathBuf>> {
-    let mut buf = Vec::new();
+/// Like upstream `xz`, the list file is opened while parsing the command line, so that an
+/// unopenable file is reported first, but it is read only later.
+#[derive(Debug)]
+pub enum FileList {
+    /// The list is read from standard input.
+    Stdin,
+    /// The list is read from this file.
+    File(File),
+}
 
-    if path.is_none() || path == Some(Path::new("-")) {
-        io::stdin().lock().read_to_end(&mut buf)?;
-    } else if let Some(path) = path {
-        File::open(path)?.read_to_end(&mut buf)?;
+impl FileList {
+    /// Opens the list of input file names in `path`.
+    ///
+    /// If `path` is `None`, or equals `"-"`, the list is read from stdin.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the file cannot be opened.
+    pub fn open(path: Option<&Path>) -> io::Result<Self> {
+        match path {
+            None => Ok(Self::Stdin),
+            Some(path) if path == Path::new("-") => Ok(Self::Stdin),
+            Some(path) => File::open(path).map(Self::File),
+        }
     }
 
-    match delimiter {
-        Delimiter::Line => parse_line_delimited(&buf),
-        Delimiter::Nul => parse_nul_delimited(&buf),
+    /// Reads the whole list and returns the file names in it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the list cannot be read.
+    pub fn read(self, delimiter: Delimiter) -> io::Result<Vec<PathBuf>> {
+        let mut buf = Vec::new();
+        match self {
+            Self::Stdin => io::stdin().lock().read_to_end(&mut buf)?,
+            Self::File(mut file) => file.read_to_end(&mut buf)?,
+        };
+
+        match delimiter {
+            Delimiter::Line => parse_line_delimited(&buf),
+            Delimiter::Nul => parse_nul_delimited(&buf),
+        }
     }
 }
 
@@ -122,5 +146,31 @@ mod tests {
         assert_eq!(parsed.len(), 2);
         assert_eq!(parsed[0], PathBuf::from("valid"));
         assert_eq!(parsed[1].as_os_str().as_bytes(), b"bad-\xFF-name");
+    }
+
+    /// Test that the list is read from stdin for `-` and no path, and that a list file is
+    /// opened right away but read only later.
+    #[test]
+    fn opens_list_before_reading_it() {
+        assert!(matches!(FileList::open(None).unwrap(), FileList::Stdin));
+        assert!(matches!(
+            FileList::open(Some(Path::new("-"))).unwrap(),
+            FileList::Stdin
+        ));
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("list");
+        assert_eq!(
+            FileList::open(Some(&path)).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+
+        std::fs::write(&path, b"").unwrap();
+        let list = FileList::open(Some(&path)).unwrap();
+        std::fs::write(&path, b"alpha\nbeta\n").unwrap();
+        assert_eq!(
+            list.read(Delimiter::Line).unwrap(),
+            vec![PathBuf::from("alpha"), PathBuf::from("beta")]
+        );
     }
 }

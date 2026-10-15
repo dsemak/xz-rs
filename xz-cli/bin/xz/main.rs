@@ -3,17 +3,19 @@
 //! A modern Rust implementation of the xz compression utility, compatible with
 //! the original xz but with improved performance and user experience.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process;
 
 mod opts;
 
 use opts::XzOpts;
 
-use xz_cli::{argfiles, Diagnostic, DiagnosticCause, Error, IoErrorNoCode, Result};
+use xz_cli::argfiles::{Delimiter, FileList};
 use xz_cli::{
-    exit_if_signaled, format_diagnostic_for_stderr, install_signal_handlers, run_cli, OperationMode,
+    check_compressed_output, exit_if_signaled, format_diagnostic_for_stderr,
+    install_signal_handlers, print_usage_error, run_cli, OperationMode,
 };
+use xz_cli::{CliConfig, Diagnostic, DiagnosticCause, Error, IoErrorNoCode};
 
 const PROGRAM_NAME: &str = "xz";
 
@@ -33,16 +35,25 @@ fn main() {
         }
     };
 
-    let files = match resolve_input_files(&opts) {
-        Ok(files) => files,
-        Err(err) => {
-            let diagnostic = Diagnostic::new(err, PROGRAM_NAME, None);
-            if let Some(msg) = format_diagnostic_for_stderr(config.quiet, &diagnostic) {
-                eprintln!("{msg}");
-            }
-            process::exit(1);
-        }
+    let name_list = match NameList::open(&opts) {
+        Ok(name_list) => name_list,
+        Err(diagnostic) => exit_with_error(&config, &diagnostic),
     };
+
+    // Like upstream, this is checked before reading any name from the list, which may be
+    // typed on the terminal.
+    if let Err(err) = check_compressed_output(&config, &opts.files, name_list.is_some()) {
+        print_usage_error(config.quiet, &Diagnostic::new(err, PROGRAM_NAME, None));
+        process::exit(1);
+    }
+
+    let mut files = opts.files.clone();
+    if let Some(name_list) = name_list {
+        match name_list.read() {
+            Ok(names) => files.extend(names),
+            Err(diagnostic) => exit_with_error(&config, &diagnostic),
+        }
+    }
 
     // Like upstream, signals are not handled in --list mode, which creates no files.
     if config.mode != OperationMode::List && install_signal_handlers().is_err() {
@@ -67,28 +78,57 @@ fn main() {
     }
 }
 
-fn resolve_input_files(opts: &XzOpts) -> Result<Vec<PathBuf>> {
-    let mut files = opts.files.clone();
+/// Prints `diagnostic` like upstream `xz` reports a fatal error and exits with status 1.
+fn exit_with_error(config: &CliConfig, diagnostic: &Diagnostic) -> ! {
+    if let Some(msg) = format_diagnostic_for_stderr(config.quiet, diagnostic) {
+        eprintln!("{msg}");
+    }
+    process::exit(1);
+}
 
-    if let Some(path) = opts.files_from_file.as_deref() {
-        let extra =
-            argfiles::read_files(Some(path), argfiles::Delimiter::Line).map_err(|source| {
-                DiagnosticCause::Error(Error::OpenInput {
-                    source: IoErrorNoCode::new(source),
-                })
-            })?;
-        files.extend(extra);
+/// List of input file names given with `--files` or `--files0`.
+struct NameList<'a> {
+    /// Opened source of the list
+    source: FileList,
+    /// Delimiter of the names in the list
+    delimiter: Delimiter,
+    /// Path of the list, or `None` if it is read from standard input
+    path: Option<&'a Path>,
+}
+
+impl<'a> NameList<'a> {
+    /// Opens the list given with `--files` or `--files0`, if any.
+    fn open(opts: &'a XzOpts) -> std::result::Result<Option<Self>, Diagnostic> {
+        let (path, delimiter) = match (&opts.files_from_file, &opts.files0_from_file) {
+            (Some(path), _) => (path.as_path(), Delimiter::Line),
+            (None, Some(path)) => (path.as_path(), Delimiter::Nul),
+            (None, None) => return Ok(None),
+        };
+        let path = (path != Path::new("-")).then_some(path);
+        match FileList::open(path) {
+            Ok(source) => Ok(Some(Self {
+                source,
+                delimiter,
+                path,
+            })),
+            Err(err) => Err(list_error(err, path)),
+        }
     }
 
-    if let Some(path) = opts.files0_from_file.as_deref() {
-        let extra =
-            argfiles::read_files(Some(path), argfiles::Delimiter::Nul).map_err(|source| {
-                DiagnosticCause::Error(Error::OpenInput {
-                    source: IoErrorNoCode::new(source),
-                })
-            })?;
-        files.extend(extra);
+    /// Reads the names in the list.
+    fn read(self) -> std::result::Result<Vec<PathBuf>, Diagnostic> {
+        let path = self.path;
+        self.source
+            .read(self.delimiter)
+            .map_err(|err| list_error(err, path))
     }
+}
 
-    Ok(files)
+/// Returns the diagnostic for an error in opening or reading the list of input file names in
+/// `path` (standard input if `None`).
+fn list_error(source: std::io::Error, path: Option<&Path>) -> Diagnostic {
+    let cause = DiagnosticCause::Error(Error::OpenInput {
+        source: IoErrorNoCode::new(source),
+    });
+    Diagnostic::new(cause, PROGRAM_NAME, path)
 }

@@ -13,6 +13,7 @@ use crate::format::list::{print_list_totals, ListOutputContext, ListSummary};
 use crate::io::{generate_output_filename, open_input, open_input_file, open_output, OutputFile};
 use crate::operations::{compress_file, decompress_file, list_file, list_file_with_context};
 use crate::signals::{self, AbortOnSignal, BlockedSignals};
+use crate::terminal::check_stdin_processing;
 
 /// Returns `true` if the input path is stdin.
 fn is_stdin_path(input_path: &Path) -> bool {
@@ -92,6 +93,8 @@ pub fn cleanup_input_file(input_path: &Path, config: &CliConfig) -> Result<()> {
 ///
 /// Returns an error in these cases:
 ///
+/// - Standard input is processed but compressed data would be read from or written to a
+///   terminal
 /// - Input file cannot be opened or read
 /// - Output filename generation fails (e.g., decompressing file without valid extension)
 /// - Output file creation fails (permissions, disk space, etc.)
@@ -123,6 +126,11 @@ fn process_file_with_warnings(
     warnings: &mut Vec<Warning>,
 ) -> std::result::Result<(), FileFailure> {
     let is_stdin = is_stdin_path(input_path);
+
+    // Like upstream, this is checked before anything else when processing standard input.
+    if is_stdin {
+        check_stdin_processing(config)?;
+    }
 
     if matches!(config.format, xz_core::config::DecodeMode::Raw)
         && matches!(
@@ -538,11 +546,11 @@ pub fn run_cli(files: &[PathBuf], config: &CliConfig, program: &str) -> Report {
     let mut report = Report::default();
 
     if config.mode == OperationMode::List && files.is_empty() {
-        report.record(
-            DiagnosticCause::from(Error::ListModeStdinUnsupported),
-            program,
-            None,
-        );
+        // Like upstream, reading compressed data from a terminal is refused first.
+        let cause = check_stdin_processing(config)
+            .err()
+            .unwrap_or_else(|| DiagnosticCause::from(Error::ListModeStdinUnsupported));
+        report.record(cause, program, None);
         report.status = ExitStatus::Error;
         return report;
     }

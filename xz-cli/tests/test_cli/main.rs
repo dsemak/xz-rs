@@ -3,6 +3,8 @@ mod lzcat;
 mod lzma;
 #[cfg(unix)]
 mod signals;
+#[cfg(unix)]
+mod terminal;
 mod unlzma;
 mod unxz;
 mod xz;

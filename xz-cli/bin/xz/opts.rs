@@ -336,6 +336,7 @@ impl XzOpts {
             no_adjust: self.no_adjust,
             sparse: !self.no_sparse,
             synchronous: !self.no_sync,
+            refuse_terminal: true,
         })
     }
 }

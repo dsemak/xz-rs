@@ -12,6 +12,7 @@ mod lzma1;
 mod operations;
 mod process;
 mod signals;
+mod terminal;
 mod utils;
 
 #[cfg(test)]
@@ -19,8 +20,8 @@ mod tests;
 
 pub use config::{CliConfig, OperationMode, DEFAULT_BUFFER_SIZE, LZMA_EXTENSION, XZ_EXTENSION};
 pub use error::{
-    format_diagnostic_for_stderr, Diagnostic, DiagnosticCause, Error, ExitStatus, IoErrorNoCode,
-    Report, Result, Severity, Warning,
+    format_diagnostic_for_stderr, print_usage_error, Diagnostic, DiagnosticCause, Error,
+    ExitStatus, IoErrorNoCode, Report, Result, Severity, Warning,
 };
 pub use io::{
     generate_output_filename, has_compression_extension, open_input, open_output, validate_suffix,
@@ -28,4 +29,5 @@ pub use io::{
 pub use operations::{compress_file, decompress_file};
 pub use process::{cleanup_input_file, parse_memory_limit, process_file, run_cli};
 pub use signals::{caught_signal, exit_if_signaled, install_signal_handlers};
+pub use terminal::check_compressed_output;
 pub use utils::argfiles;

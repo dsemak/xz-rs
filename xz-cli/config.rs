@@ -80,6 +80,9 @@ pub struct CliConfig {
     /// Synchronize the output file and its directory to permanent storage before removing
     /// the input file. It has no effect when the input file is kept.
     pub synchronous: bool,
+    /// Refuse to read compressed data from standard input or to write it to standard output
+    /// when that is a terminal, like upstream `xz` does when processing standard input.
+    pub refuse_terminal: bool,
 }
 
 impl Default for CliConfig {
@@ -109,6 +112,7 @@ impl Default for CliConfig {
             no_adjust: false,
             sparse: true,
             synchronous: true,
+            refuse_terminal: true,
         }
     }
 }
