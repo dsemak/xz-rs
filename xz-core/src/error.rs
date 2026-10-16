@@ -73,6 +73,10 @@ pub enum Error {
         /// Size in bytes of the buffer that failed to allocate
         capacity: usize,
     },
+
+    /// Compression was stopped by the callback set with
+    /// [`crate::options::CompressionOptions::with_abort_check`].
+    Aborted,
 }
 
 impl fmt::Display for Error {
@@ -108,6 +112,7 @@ impl fmt::Display for Error {
             Error::AllocationFailed { capacity } => {
                 write!(f, "unable to allocate temporary buffer of {capacity} bytes")
             }
+            Error::Aborted => f.write_str("operation aborted"),
         }
     }
 }

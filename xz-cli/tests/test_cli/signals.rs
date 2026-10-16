@@ -157,6 +157,47 @@ fn signal_during_compression_removes_output() {
     }
 }
 
+/// Like upstream, a signal stops multi-threaded compression promptly also while the encoder
+/// waits for its worker threads to compress a block, instead of once the block is complete.
+#[test]
+fn signal_during_multi_threaded_compression_stops_promptly() {
+    /// Upstream exits about 0.3 seconds after the signal, the timeout of its encoder. The
+    /// bound is far below the time needed to compress the block, so waiting for the block
+    /// to be completed fails the test also on fast machines.
+    const MAX_DELAY: Duration = Duration::from_secs(2);
+
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("input");
+    let output = dir.path().join("input.xz");
+    // The input fits in one block of `-6`, which takes much longer than `MAX_DELAY` to
+    // compress with `-e`, so the encoder waits for its worker when the signal arrives.
+    std::fs::write(&input, generate_random_data(24 * MB)).unwrap();
+
+    for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+        let mut child = ChildGuard::spawn(&mut ChildGuard::command(
+            "xz",
+            &[Path::new("-6e"), Path::new("-T2"), Path::new("-k"), &input],
+            &[],
+            sig,
+            libc::SIG_DFL,
+        ));
+        wait_until("the output to be created", || output.exists());
+        // Give xz time to pass all of the input to the worker thread. A signal that arrives
+        // while xz is still reading stops it promptly as well.
+        std::thread::sleep(Duration::from_millis(500));
+        child.kill(sig, false);
+        let signaled = Instant::now();
+
+        let (status, stderr) = child.wait();
+        let delay = signaled.elapsed();
+        assert!(delay < MAX_DELAY, "signal {sig}: exited after {delay:?}");
+        assert_eq!(status.signal(), Some(sig), "signal {sig}: {status:?}");
+        assert_eq!(stderr, "", "signal {sig}");
+        assert!(!output.exists(), "signal {sig}: the output was not removed");
+        assert!(input.exists(), "signal {sig}: the input was removed");
+    }
+}
+
 /// Like upstream, a signal that the parent has left ignored stays ignored.
 #[test]
 fn ignored_signal_does_not_abort_compression() {

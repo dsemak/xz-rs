@@ -31,6 +31,8 @@ use super::encode::{EncodeAction, EncoderSession};
 /// - I/O operations on reader or writer fail
 /// - Invalid compression parameters are specified
 /// - Threading limits are exceeded
+/// - The abort check set with [`CompressionOptions::with_abort_check`] asks to stop, in which
+///   case [`crate::Error::Aborted`] is returned
 pub fn compress<R, W>(
     mut reader: R,
     mut writer: W,
@@ -151,8 +153,10 @@ where
 
 #[cfg(test)]
 mod tests {
-    use std::io::Cursor;
+    use std::io::{self, Cursor};
     use std::num::{NonZeroU64, NonZeroUsize};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Arc;
     use std::time::Duration;
 
     use crate::config::{DecodeMode, DecompressionStatus, EncodeFormat, UnknownInputPolicy};
@@ -427,6 +431,76 @@ mod tests {
         let options = DecompressionOptions::default().with_threads(Threading::Exact(1));
         let _ = decompress(compressed.as_slice(), &mut decompressed, &options).unwrap();
         assert!(decompressed == data);
+    }
+
+    /// Test that the abort check stops compression before the encoder is advanced.
+    #[test]
+    fn sync_abort_check_stops_compression() {
+        let options = CompressionOptions::default().with_abort_check(|| true);
+        let mut compressed = Vec::new();
+        let err = compress(SAMPLE, &mut compressed, &options).unwrap_err();
+        assert!(matches!(err, Error::Aborted), "{err:?}");
+        assert!(compressed.is_empty());
+    }
+
+    /// Test that the abort check stops the multithreaded encoder with the next timeout while
+    /// it waits for a worker thread to compress a block, instead of once the block is done.
+    #[test]
+    fn sync_abort_check_stops_mt_encoder_waiting_for_block() {
+        /// Reader that records when it has reached the end of the input.
+        struct EofReader<'a> {
+            data: &'a [u8],
+            eof: Arc<AtomicBool>,
+        }
+
+        impl io::Read for EofReader<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                let read = self.data.read(buf)?;
+                if read == 0 {
+                    self.eof.store(true, Ordering::Relaxed);
+                }
+                Ok(read)
+            }
+        }
+
+        let data = pseudo_random_text(TIMEOUT_SAMPLE_SIZE);
+        let eof = Arc::new(AtomicBool::new(false));
+        let checks_after_eof = AtomicUsize::new(0);
+        let check_eof = Arc::clone(&eof);
+        // All of the input fits in one block. Stop once the encoder has been advanced once
+        // after the end of the input, which waits for the worker thread.
+        let options = CompressionOptions::default()
+            .with_threads(Threading::Exact(2))
+            .with_block_size(NonZeroU64::new(2 * TIMEOUT_SAMPLE_SIZE as u64))
+            .with_timeout(Some(Duration::from_millis(10)))
+            .with_abort_check(move || {
+                check_eof.load(Ordering::Relaxed)
+                    && checks_after_eof.fetch_add(1, Ordering::Relaxed) > 0
+            });
+        let reader = EofReader { data: &data, eof };
+        let mut compressed = Vec::new();
+        let err = compress(reader, &mut compressed, &options).unwrap_err();
+        assert!(matches!(err, Error::Aborted), "{err:?}");
+        // Only the Stream Header has been written, not the compressed block.
+        assert!(
+            compressed.len() < 1024,
+            "{} bytes written",
+            compressed.len()
+        );
+    }
+
+    /// Test that a timeout alone doesn't select the multithreaded encoder, whose output
+    /// differs from that of the single-threaded one.
+    #[test]
+    fn sync_timeout_keeps_single_threaded_encoder() {
+        let options = CompressionOptions::default().with_threads(Threading::Exact(1));
+        let mut expected = Vec::new();
+        let _ = compress(SAMPLE, &mut expected, &options).unwrap();
+
+        let options = options.with_timeout(Some(Duration::from_millis(300)));
+        let mut compressed = Vec::new();
+        let _ = compress(SAMPLE, &mut compressed, &options).unwrap();
+        assert_eq!(compressed, expected);
     }
 
     /// Test that the multithreaded decoder isn't starved of input when its timeout expires.

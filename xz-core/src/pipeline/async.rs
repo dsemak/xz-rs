@@ -66,6 +66,8 @@ const OUTPUT_QUEUE_DEPTH: usize = 4;
 /// - Async I/O operations on reader or writer fail
 /// - Invalid compression parameters are specified
 /// - Threading limits are exceeded
+/// - The abort check set with [`CompressionOptions::with_abort_check`] asks to stop, in which
+///   case [`crate::Error::Aborted`] is returned
 /// - The thread of the encoder cannot be created
 pub async fn compress_async<R, W>(
     reader: R,
@@ -909,6 +911,17 @@ mod tests {
         // Should fail with I/O error
         assert!(result.is_err());
         matches!(result.unwrap_err(), crate::error::Error::Io(_));
+    });
+
+    // Test that the abort check stops compression before the encoder is advanced.
+    async_test!(abort_check_stops_compression, {
+        let options = CompressionOptions::default().with_abort_check(|| true);
+        let mut compressed = Vec::new();
+        let err = compress_async(SAMPLE, &mut compressed, &options)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::Aborted), "{err:?}");
+        assert!(compressed.is_empty());
     });
 
     // Test error handling - very small buffer sizes

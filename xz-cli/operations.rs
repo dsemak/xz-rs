@@ -3,6 +3,7 @@
 use std::io;
 use std::num::NonZeroU64;
 use std::path::Path;
+use std::time::Duration;
 
 use xz_core::{
     config::EncodeFormat,
@@ -21,6 +22,7 @@ use crate::config::CliConfig;
 use crate::error::{DiagnosticCause, Error, IoErrorNoCode, Result, Warning};
 use crate::format::list::{self, ListOutputContext, ListSummary};
 use crate::lzma1::parse_lzma1_options;
+use crate::signals;
 use crate::terminal::check_stdin_processing;
 use crate::utils::bytes::round_up_to_mib;
 
@@ -397,18 +399,30 @@ fn compression_memory_limit(config: &CliConfig) -> Option<std::num::NonZeroU64> 
         .and_then(std::num::NonZeroU64::new)
 }
 
+/// Timeout of the multi-threaded encoder, after which it returns even if it has made no
+/// progress, so that a caught signal is noticed. Upstream `xz` uses the same.
+const MT_ENCODER_TIMEOUT: Duration = Duration::from_millis(300);
+
 /// Build the compression options from the CLI configuration.
+///
+/// Like upstream, compression stops soon after a signal has been caught (see
+/// [`crate::install_signal_handlers`]), also while the multi-threaded encoder waits for its
+/// worker threads.
 fn build_compression_options(config: &CliConfig) -> Result<CompressionOptions> {
     let encode_format = resolve_encode_format(config);
 
     let compression_level = resolve_compression_level(config)?;
 
+    // Only `.xz` has a multi-threaded encoder, and the other formats reject a timeout.
+    let timeout = (encode_format == EncodeFormat::Xz).then_some(MT_ENCODER_TIMEOUT);
     let options = CompressionOptions::default()
         .with_format(encode_format)
         .with_check(config.check)
         .with_level(compression_level)
         .with_memlimit(compression_memory_limit(config))
-        .with_auto_adjust(!config.no_adjust);
+        .with_auto_adjust(!config.no_adjust)
+        .with_timeout(timeout)
+        .with_abort_check(signals::compression_aborted);
     let options = apply_lzma1_overrides(options, config, encode_format, compression_level)?;
     let options = apply_lzma2_overrides(options, config, encode_format, compression_level)?;
     let options = apply_filters_override(options, config, encode_format, compression_level)?;

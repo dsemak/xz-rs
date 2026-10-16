@@ -27,7 +27,8 @@ use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 /// The signal that was caught, or zero if none was.
 static CAUGHT_SIGNAL: AtomicI32 = AtomicI32::new(0);
 
-/// Whether reading, writing or opening a file has been given up because a signal was caught.
+/// Whether reading, writing or opening a file, or compressing, has been given up because a
+/// signal was caught.
 static IO_ABORTED: AtomicBool = AtomicBool::new(false);
 
 /// Whether the signal handlers have been installed.
@@ -279,6 +280,20 @@ pub(crate) fn user_abort() -> bool {
     caught_signal().is_some()
 }
 
+/// Returns `true` if a signal has been caught, recording that compression is given up because
+/// of it like [`aborted_io_error`] does for reading and writing.
+///
+/// This is the abort check of compression (see
+/// [`xz_core::options::CompressionOptions::with_abort_check`]), which notices a signal while
+/// the multi-threaded encoder waits for its worker threads without reading or writing.
+pub(crate) fn compression_aborted() -> bool {
+    let abort = user_abort();
+    if abort {
+        IO_ABORTED.store(true, Ordering::Relaxed);
+    }
+    abort
+}
+
 /// Records that reading, writing or opening a file is given up because a signal has been
 /// caught, and returns the error to fail it with.
 pub(crate) fn aborted_io_error() -> io::Error {
@@ -286,8 +301,8 @@ pub(crate) fn aborted_io_error() -> io::Error {
     io::Error::other("Interrupted by a signal")
 }
 
-/// Returns `true` if reading, writing or opening a file has been given up because a signal
-/// was caught.
+/// Returns `true` if reading, writing or opening a file, or compressing, has been given up
+/// because a signal was caught.
 ///
 /// Like upstream, the error that this makes the operation fail with is not reported, unlike
 /// an error that happens to occur after a signal has been caught.

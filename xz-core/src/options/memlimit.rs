@@ -73,13 +73,13 @@ impl CompressionOptions {
 
     /// Returns the settings of the `.xz` encoder fitted to the memory usage limit.
     ///
-    /// The multi-threaded encoder is used with more than one thread or if a block size or
-    /// a timeout is set.
+    /// The multi-threaded encoder is used with more than one thread or if a block size is
+    /// set. A timeout alone doesn't select it, as it only applies to it.
     pub(super) fn xz_setup(&self) -> Result<XzSetup> {
         let threads = self.thread_count()?;
         let mut adjustments = Vec::new();
 
-        if threads > 1 || self.block_size.is_some() || self.timeout.is_some() {
+        if threads > 1 || self.block_size.is_some() {
             match self.fit_threads_to_memlimit(threads)? {
                 Some(threads) => {
                     return Ok(XzSetup {

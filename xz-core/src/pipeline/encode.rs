@@ -4,8 +4,8 @@ use lzma_safe::Action;
 
 use crate::buffer::Buffer;
 use crate::config::StreamSummary;
-use crate::error::Result;
-use crate::options::{BuiltEncoder, CompressionOptions};
+use crate::error::{Error, Result};
+use crate::options::{AbortCheck, BuiltEncoder, CompressionOptions};
 
 /// Describes what the wrapper should do after advancing the encoder.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -37,6 +37,7 @@ impl EncodeOutcome {
 /// Shared encoder session state.
 pub struct EncoderSession {
     encoder: BuiltEncoder,
+    abort_check: Option<AbortCheck>,
     input: Buffer,
     output: Buffer,
     pending_len: usize,
@@ -57,6 +58,7 @@ impl EncoderSession {
         let encoder = options.build_encoder()?;
         Ok(Self {
             encoder,
+            abort_check: options.abort_check(),
             input: Buffer::new(options.input_capacity())?,
             output: Buffer::new(options.output_capacity())?,
             pending_len: 0,
@@ -76,10 +78,22 @@ impl EncoderSession {
     /// `LZMA_OK`). Any other stall makes liblzma fail with `LZMA_BUF_ERROR` on the second
     /// consecutive call without progress, which ends the retries with an error.
     ///
+    /// The abort check of the options is called before each call, so that waiting for the
+    /// multithreaded encoder ends with the next timeout once it asks to stop.
+    ///
     /// # Errors
     ///
-    /// Returns the backend error reported by the encoder.
+    /// Returns [`Error::Aborted`] if the abort check asks to stop, or the backend error
+    /// reported by the encoder.
     pub fn run(&mut self) -> Result<EncodeOutcome> {
+        if self
+            .abort_check
+            .as_ref()
+            .is_some_and(AbortCheck::is_requested)
+        {
+            return Err(Error::Aborted);
+        }
+
         let action = if self.finishing {
             Action::Finish
         } else if self.consumed < self.pending_len {

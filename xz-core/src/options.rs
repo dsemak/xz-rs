@@ -1,6 +1,8 @@
 //! High-level configuration builders for XZ compression and decompression operations.
 
+use std::fmt;
 use std::num::{NonZeroU64, NonZeroUsize};
+use std::sync::Arc;
 use std::time::Duration;
 
 use lzma_safe::decoder::options::{Flags as DecoderFlags, Options as DecoderMtOptions};
@@ -40,6 +42,7 @@ pub struct CompressionOptions {
     threads: Threading,
     block_size: Option<NonZeroU64>,
     timeout: Option<Duration>,
+    abort_check: Option<AbortCheck>,
     filters: Vec<FilterConfig>,
     format: EncodeFormat,
     lzma1: Option<lzma1::Lzma1Options>,
@@ -57,6 +60,7 @@ impl Default for CompressionOptions {
             threads: Threading::Auto,
             block_size: None,
             timeout: None,
+            abort_check: None,
             filters: Vec::new(),
             format: EncodeFormat::Xz,
             lzma1: None,
@@ -65,6 +69,23 @@ impl Default for CompressionOptions {
             input_buffer_size: NonZeroUsize::new(DEFAULT_INPUT_BUFFER).unwrap(),
             output_buffer_size: NonZeroUsize::new(DEFAULT_OUTPUT_BUFFER).unwrap(),
         }
+    }
+}
+
+/// Callback set with [`CompressionOptions::with_abort_check`] that tells whether to stop.
+#[derive(Clone)]
+pub(crate) struct AbortCheck(Arc<dyn Fn() -> bool + Send + Sync>);
+
+impl AbortCheck {
+    /// Returns `true` if the operation must be stopped.
+    pub(crate) fn is_requested(&self) -> bool {
+        (self.0)()
+    }
+}
+
+impl fmt::Debug for AbortCheck {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("AbortCheck(..)")
     }
 }
 
@@ -222,6 +243,18 @@ impl CompressionOptions {
     #[must_use]
     pub fn with_timeout(mut self, timeout: Option<Duration>) -> Self {
         self.timeout = timeout;
+        self
+    }
+
+    /// Sets a callback that is called before each step of the encoder and stops compression
+    /// with [`Error::Aborted`] once it returns `true`.
+    ///
+    /// Without a timeout (see [`Self::with_timeout`]), a step of the multi-threaded encoder
+    /// can wait until a worker thread has compressed a whole block, so the callback may not
+    /// be called for a long time. With a timeout, it is called at least that often.
+    #[must_use]
+    pub fn with_abort_check(mut self, check: impl Fn() -> bool + Send + Sync + 'static) -> Self {
+        self.abort_check = Some(AbortCheck(Arc::new(check)));
         self
     }
 
@@ -459,6 +492,11 @@ impl CompressionOptions {
 
     pub(crate) fn output_capacity(&self) -> usize {
         self.output_buffer_size.get()
+    }
+
+    /// Returns the callback set with [`Self::with_abort_check`], if any.
+    pub(crate) fn abort_check(&self) -> Option<AbortCheck> {
+        self.abort_check.clone()
     }
 }
 
