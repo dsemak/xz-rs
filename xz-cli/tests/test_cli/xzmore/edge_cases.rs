@@ -66,13 +66,63 @@ add_test!(truncated_file_shows_decompressed_data, async {
     );
 });
 
-// Test that `-` cannot be combined with other files.
-add_test!(dash_with_other_files_is_error, async {
-    let mut fixture = Fixture::with_file("file.txt", b"foo\n");
-    let file = fixture.path("file.txt");
+// Like upstream, whose exit status doesn't depend on the pagers, a pager command that fails
+// is not fatal: the error of the shell is shown and the remaining files are still shown.
+#[cfg(unix)]
+add_test!(failing_pager_does_not_stop_xzmore, async {
+    let (mut fixture, _) = bad_files_fixture().await;
+    let a_xz = fixture.compressed_path("a.txt");
 
     let out = fixture
-        .run_cargo_with_env("xzmore", &["-", &file], &[("PAGER", "cat")])
+        .run_cargo_with_env(
+            "xzmore",
+            &[&a_xz, &a_xz],
+            &[("PAGER", "echo failed >&2; exit 3")],
+        )
         .await;
-    assert!(out.status.code() == Some(2));
+
+    assert_eq!(out.status.code(), Some(0), "{}", out.stderr);
+    let header = format!("------> {a_xz} <------\n");
+    assert_eq!(out.stdout, header.repeat(2));
+    assert_eq!(out.stderr, "failed\nfailed\n");
+});
+
+// Like `eval "$PAGER"` in upstream, a pager that doesn't exist is reported by the shell, and
+// the remaining files are still shown.
+#[cfg(unix)]
+add_test!(missing_pager_does_not_stop_xzmore, async {
+    let (mut fixture, _) = bad_files_fixture().await;
+    let a_xz = fixture.compressed_path("a.txt");
+
+    let out = fixture
+        .run_cargo_with_env(
+            "xzmore",
+            &[&a_xz, &a_xz],
+            &[("PAGER", "xzmore-missing-pager")],
+        )
+        .await;
+
+    assert_eq!(out.status.code(), Some(0), "{}", out.stderr);
+    let header = format!("------> {a_xz} <------\n");
+    assert_eq!(out.stdout, header.repeat(2));
+    assert_eq!(out.stderr.matches("xzmore-missing-pager").count(), 2);
+});
+
+// Like upstream, standard input is read if no file is given, and the exit status is that of
+// the pager.
+#[cfg(unix)]
+add_test!(stdin_exit_status_is_that_of_pager, async {
+    let mut fixture = Fixture::with_files(&[], &[]);
+
+    let out = fixture
+        .run_with_stdin_raw_env(
+            crate::common::BinaryType::cargo("xzmore"),
+            &[],
+            b"data\n",
+            &[("PAGER", "cat >/dev/null; exit 3")],
+        )
+        .await;
+
+    assert_eq!(out.status.code(), Some(3), "{}", out.stderr);
+    assert_eq!(out.stderr, "");
 });

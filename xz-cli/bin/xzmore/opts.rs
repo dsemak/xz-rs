@@ -7,68 +7,32 @@ use std::path::PathBuf;
 /// Parsed command-line arguments for `xzmore`.
 #[derive(Debug, Clone)]
 pub struct ParsedArgs {
-    /// Pager binary to execute (defaults to `more`, can be overridden via `PAGER`).
-    pub pager_program: OsString,
-    /// Options forwarded to the underlying pager invocation.
-    pub pager_args: Vec<OsString>,
+    /// Shell command that runs the pager (`PAGER`, or `more` if it is unset or empty).
+    pub pager_command: OsString,
     /// Input file operands as provided by the user.
     pub files: Vec<PathBuf>,
-    /// Whether `--help` (or `--h*`) was requested.
+    /// Whether the first argument is `--help`.
     pub show_help: bool,
-    /// Whether `--version` (or `--v*`) was requested.
+    /// Whether the first argument is `--version`.
     pub show_version: bool,
 }
 
 /// Parse `xzmore` CLI arguments.
 ///
-/// This intentionally does *not* validate options: unknown flags are forwarded
-/// to the pager to match the behavior of wrapper tools like `xzgrep`.
+/// Like the upstream script, only the first argument is checked for `--help` or `--version`,
+/// and every argument otherwise is a file name, including those that start with `-`.
 pub fn parse_args(args: &[OsString]) -> ParsedArgs {
-    let pager_program = env::var_os("PAGER").unwrap_or_else(|| OsString::from("more"));
+    let pager_command = env::var_os("PAGER")
+        .filter(|pager| !pager.is_empty())
+        .unwrap_or_else(|| OsString::from("more"));
 
-    let mut pager_args = Vec::new();
-    let mut files = Vec::new();
-    let mut show_help = false;
-    let mut show_version = false;
-
-    let mut it = args.iter().cloned().peekable();
-
-    while let Some(arg) = it.peek().cloned() {
-        let text = arg.to_string_lossy();
-        if text.starts_with("--h") {
-            show_help = true;
-            it.next();
-            continue;
-        }
-        if text.starts_with("--v") {
-            show_version = true;
-            it.next();
-            continue;
-        }
-
-        if arg == OsStr::new("--") {
-            it.next();
-            break;
-        }
-
-        // Stop option parsing at the first non-option, but treat "-" as a file operand.
-        if text.starts_with('-') && arg != OsStr::new("-") {
-            pager_args.push(arg);
-            it.next();
-            continue;
-        }
-
-        break;
-    }
-
-    for arg in it {
-        files.push(PathBuf::from(arg));
-    }
+    let first = args.first().map(OsString::as_os_str);
+    let show_help = first == Some(OsStr::new("--help"));
+    let show_version = first == Some(OsStr::new("--version"));
 
     ParsedArgs {
-        pager_program,
-        pager_args,
-        files,
+        pager_command,
+        files: args.iter().map(PathBuf::from).collect(),
         show_help,
         show_version,
     }
@@ -78,28 +42,35 @@ pub fn parse_args(args: &[OsString]) -> ParsedArgs {
 mod tests {
     use super::*;
 
-    /// `-` must be treated as a file operand, not as a pager option.
+    /// Arguments that start with `-` must be file operands, not options for the pager.
     #[test]
-    fn parse_args_treats_dash_as_operand() {
-        let args = vec![OsString::from("-"), OsString::from("file.txt")];
-        let parsed = parse_args(&args);
-
-        assert!(parsed.pager_args.is_empty());
-        assert!(parsed.files == vec![PathBuf::from("-"), PathBuf::from("file.txt")]);
-    }
-
-    /// Options must be forwarded to the pager until the first operand or `--`.
-    #[test]
-    fn parse_args_splits_options_and_files() {
+    fn parse_args_treats_options_as_files() {
         let args = vec![
-            OsString::from("-F"),
+            OsString::from("-n"),
             OsString::from("--"),
+            OsString::from("-"),
+            OsString::from("--help"),
             OsString::from("a.xz"),
-            OsString::from("b.txt"),
         ];
         let parsed = parse_args(&args);
 
-        assert!(parsed.pager_args == vec![OsString::from("-F")]);
-        assert!(parsed.files == vec![PathBuf::from("a.xz"), PathBuf::from("b.txt")]);
+        assert!(!parsed.show_help && !parsed.show_version);
+        assert_eq!(
+            parsed.files,
+            ["-n", "--", "-", "--help", "a.xz"].map(PathBuf::from)
+        );
+    }
+
+    /// Only a first argument that is exactly `--help` or `--version` is recognized.
+    #[test]
+    fn parse_args_recognizes_only_leading_help_and_version() {
+        let parse = |arg: &str| parse_args(&[OsString::from(arg), OsString::from("a.xz")]);
+
+        assert!(parse("--help").show_help);
+        assert!(parse("--version").show_version);
+        for arg in ["--he", "--vers", "-h", "-V"] {
+            let parsed = parse(arg);
+            assert!(!parsed.show_help && !parsed.show_version, "{arg}");
+        }
     }
 }

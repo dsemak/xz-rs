@@ -23,6 +23,12 @@ use xz_cli::{
 
 const PROGRAM_NAME: &str = "xzmore";
 
+/// The shell that runs the pager command.
+#[cfg(unix)]
+const SHELL: &str = "sh";
+#[cfg(windows)]
+const SHELL: &str = "cmd";
+
 mod opts;
 
 fn main() {
@@ -63,7 +69,7 @@ fn run() -> Result<Option<i32>, String> {
     let parsed = opts::parse_args(&args);
 
     if parsed.show_help {
-        print_usage(&parsed.pager_program);
+        print_usage();
         return Ok(Some(0));
     }
 
@@ -76,19 +82,6 @@ fn run() -> Result<Option<i32>, String> {
         return page(&parsed, Path::new("-"));
     }
 
-    // stdin cannot be meaningfully consumed more than once.
-    let stdin_count = parsed
-        .files
-        .iter()
-        .filter(|file| *file == Path::new("-"))
-        .count();
-    if stdin_count > 0 && parsed.files.len() > 1 {
-        return Err("'-' can only be used as the sole input".to_string());
-    }
-    if stdin_count > 0 {
-        return page(&parsed, Path::new("-"));
-    }
-
     page_files(&parsed, &parsed.files)
 }
 
@@ -97,7 +90,8 @@ fn run() -> Result<Option<i32>, String> {
 /// A file that cannot be opened is reported and skipped. Each other file is shown after a
 /// `------> FILE <------` header. If standard output is a terminal, the user is asked before
 /// each file but the first whether to show it: `s` skips the file, and `e` or `q` ends the
-/// program.
+/// program. If a file cannot be shown, e.g. because the pager cannot be started, this is
+/// reported and the next file is shown.
 ///
 /// # Returns
 ///
@@ -127,8 +121,10 @@ fn page_files(parsed: &opts::ParsedArgs, files: &[PathBuf]) -> Result<Option<i32
             Some(b's') => {}
             _ => {
                 write_stdout(&framed(b"------> ", file, b" <------\n"))?;
-                if page(parsed, file)?.is_none() {
-                    return Ok(None);
+                match page(parsed, file) {
+                    Ok(Some(_)) => {}
+                    Ok(None) => return Ok(None),
+                    Err(err) => eprintln!("{PROGRAM_NAME}: {err}"),
                 }
                 // Like upstream, which handles a signal once the pager has exited, don't
                 // show further files.
@@ -148,9 +144,11 @@ fn page_files(parsed: &opts::ParsedArgs, files: &[PathBuf]) -> Result<Option<i32
 
 /// Shows `file` (`-` for stdin) in the pager.
 ///
-/// Like the `xz -cdfqQ | $PAGER` pipeline of upstream, the file is decompressed (see
+/// Like the `xz -cdfqQ | eval "$PAGER"` pipeline of upstream, the file is decompressed (see
 /// [`decompress_like_xz_cdfqq`]) into a temporary file that the pager reads as its standard
-/// input.
+/// input, and the pager is run as a shell command (see [`shell_command`]), so that `PAGER`
+/// may hold arguments. If the shell itself cannot be started, the error is reported with the
+/// name of the shell.
 ///
 /// # Returns
 ///
@@ -169,17 +167,34 @@ fn page(parsed: &opts::ParsedArgs, file: &Path) -> Result<Option<i32>, String> {
     }
 
     let input = tmp.reopen().map_err(|err| err.to_string())?;
-    let mut cmd = Command::new(&parsed.pager_program);
-    cmd.args(&parsed.pager_args);
+    let mut cmd = shell_command(&parsed.pager_command);
     cmd.stdin(Stdio::from(input));
     cmd.stdout(Stdio::inherit());
     cmd.stderr(Stdio::inherit());
     inherit_ignored_sigpipe(&mut cmd);
 
-    let status = cmd.status().map_err(|err| err.to_string())?;
+    let status = cmd
+        .status()
+        .map_err(|err| format!("{SHELL}: {}", IoErrorNoCode::new(err)))?;
     drop(tmp);
+    // A shell that doesn't exec the last command of PAGER may report a signal that terminated
+    // the pager as an exit code; caught_signal() still stops further files then.
     exit_if_terminated_by_signal(status);
     Ok(status.code())
+}
+
+/// Returns a command that runs `command` with the shell, like `eval` in upstream.
+fn shell_command(command: &OsStr) -> Command {
+    let mut cmd = Command::new(SHELL);
+    #[cfg(unix)]
+    cmd.arg("-c").arg(command);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // cmd.exe parses the rest of its command line itself, so it is passed unquoted.
+        cmd.arg("/C").raw_arg(command);
+    }
+    cmd
 }
 
 /// Asks whether to show `file` next, like upstream between files.
@@ -294,13 +309,10 @@ impl Drop for KeypressMode {
 }
 
 /// Print usage text to stdout.
-fn print_usage(pager_program: &OsStr) {
-    let pager = pager_program.to_string_lossy();
+fn print_usage() {
     println!(
         "Usage: xzmore [OPTION]... [FILE]...\n\
-Display FILEs in a pager, using their uncompressed contents if they are\n\
-compressed. If no FILE is specified, read from standard input.\n\n\
-OPTIONs are the same as for '{pager}'.\n",
+Like 'more', but operate on the uncompressed contents of xz compressed FILEs.",
     );
 }
 
