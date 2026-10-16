@@ -89,6 +89,7 @@ impl LzCatOpts {
             keep: true,
             stdout: true,
             verbose: self.verbose,
+            very_verbose: false,
             quiet: self.quiet,
             no_warn: false,
             level: None,

@@ -58,9 +58,9 @@ pub struct XzOpts {
     #[arg(short = 'k', long = "keep")]
     pub keep: bool,
 
-    /// Verbose mode
-    #[arg(short = 'v', long = "verbose", conflicts_with = "quiet")]
-    pub verbose: bool,
+    /// Verbose mode. Use twice to be even more verbose.
+    #[arg(short = 'v', long = "verbose", conflicts_with = "quiet", action = clap::ArgAction::Count)]
+    pub verbose: u8,
 
     /// Quiet mode (suppress warnings). Use twice to suppress errors too.
     #[arg(short = 'q', long = "quiet", conflicts_with = "verbose", action = clap::ArgAction::Count)]
@@ -333,7 +333,8 @@ impl XzOpts {
             force: self.force,
             keep: self.keep,
             stdout: self.stdout,
-            verbose: self.verbose,
+            verbose: self.verbose > 0,
+            very_verbose: self.verbose > 1,
             quiet: self.quiet,
             no_warn: self.no_warn,
             level: self.compression_level().map(u32::from),
@@ -387,7 +388,7 @@ mod tests {
             stdout: false,
             force: false,
             keep: false,
-            verbose: false,
+            verbose: 0,
             quiet: 0,
             no_warn: false,
             level_0: false,
@@ -553,5 +554,24 @@ mod tests {
             .config()
             .unwrap_or_else(|e| panic!("failed to build config: {e}"));
         assert_eq!(config.lzma2.as_deref(), Some("preset=0"));
+    }
+
+    /// Test that `--verbose` may be given more than once, which makes `--list` show the
+    /// details of each block.
+    #[test]
+    fn verbose_twice_is_very_verbose() {
+        for (args, verbose, very_verbose) in [
+            (&["xz", "file.xz"][..], false, false),
+            (&["xz", "-v", "file.xz"][..], true, false),
+            (&["xz", "-vv", "file.xz"][..], true, true),
+            (&["xz", "--verbose", "-lv", "file.xz"][..], true, true),
+        ] {
+            let config = XzOpts::try_parse_from(args)
+                .unwrap_or_else(|e| panic!("failed to parse {args:?}: {e}"))
+                .config()
+                .unwrap_or_else(|e| panic!("failed to build config: {e}"));
+            assert_eq!(config.verbose, verbose, "{args:?}");
+            assert_eq!(config.very_verbose, very_verbose, "{args:?}");
+        }
     }
 }

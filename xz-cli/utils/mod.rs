@@ -6,4 +6,3 @@
 pub mod argfiles;
 
 pub(crate) mod bytes;
-pub(crate) mod math;

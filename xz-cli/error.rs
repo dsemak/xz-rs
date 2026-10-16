@@ -541,6 +541,13 @@ pub enum Error {
     #[error("With --format=raw, --suffix=.SUF is required unless writing to stdout")]
     RawFormatRequiresSuffix,
 
+    /// `--list` is used with a file format other than `.xz`.
+    #[error("--list works only on .xz files (--format=xz or --format=auto)")]
+    ListFormatUnsupported {
+        /// Whether the format is `.lzma`, for which `lzmainfo` is suggested instead
+        lzma: bool,
+    },
+
     /// List mode does not support reading from stdin.
     #[error("--list does not support reading from standard input")]
     ListModeStdinUnsupported,
@@ -642,6 +649,7 @@ impl Error {
         matches!(
             self,
             Error::ListModeStdinUnsupported
+                | Error::ListFormatUnsupported { .. }
                 | Error::StdinUsedForFileList
                 | Error::RawFormatRequiresSuffix
                 | Error::NotNonNegativeInteger { .. }
@@ -672,6 +680,9 @@ impl Error {
                     "{} MiB of memory is required. The limit is {limit}.",
                     round_up_to_mib(*required)
                 ))
+            }
+            Error::ListFormatUnsupported { lzma: true } => {
+                Some("Try 'lzmainfo' with .lzma files.".to_string())
             }
             Error::InvalidMultiplierSuffix { .. } => {
                 Some("Valid suffixes are 'KiB' (2^10), 'MiB' (2^20), and 'GiB' (2^30).".to_string())

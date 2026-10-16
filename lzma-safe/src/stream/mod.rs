@@ -4,11 +4,13 @@ use std::ptr;
 use std::sync::Arc;
 
 mod allocator;
+mod block;
 mod index;
 #[cfg(test)]
 mod tests;
 
 pub use allocator::{Allocator, LzmaAllocator, StdAllocator};
+pub use block::BlockHeader;
 pub use index::{
     BlockInfo, Index, IndexEntry, IndexIterMode, IndexIterator, StreamFlags, StreamInfo,
 };

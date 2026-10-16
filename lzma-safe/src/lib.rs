@@ -103,6 +103,12 @@ pub fn lzma_check_is_supported(check_id: u32) -> bool {
     ffi::lzma_check_is_supported(check_id)
 }
 
+/// Returns the size in bytes of the Check field for the given check ID, which liblzma knows
+/// also for IDs it doesn't support, or `u32::MAX` if the ID is greater than 15.
+pub fn lzma_check_size(check_id: u32) -> u32 {
+    ffi::lzma_check_size(check_id)
+}
+
 /// Returns the amount of physical memory (RAM) in bytes, or 0 if the linked liblzma cannot
 /// determine it.
 pub fn lzma_physmem() -> u64 {

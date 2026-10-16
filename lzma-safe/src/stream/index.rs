@@ -387,8 +387,9 @@ pub struct StreamFlags {
     /// Size of the Index field (in the Stream Footer).
     /// Set to `None` when read from Stream Header.
     pub backward_size: Option<u64>,
-    /// Integrity check algorithm used for this stream.
-    pub check: IntegrityCheck,
+    /// Check ID of the integrity check used for this stream. It may be one that this
+    /// crate or the linked liblzma doesn't support (see [`StreamFlags::check`]).
+    pub check_id: u32,
 }
 
 impl StreamFlags {
@@ -407,9 +408,6 @@ impl StreamFlags {
 
         let raw = &*ptr;
 
-        // Try to convert the check type
-        let check = IntegrityCheck::try_from(raw.check).ok()?;
-
         let backward_size = if raw.backward_size == LZMA_VLI_UNKNOWN {
             None
         } else {
@@ -419,7 +417,7 @@ impl StreamFlags {
         Some(Self {
             version: raw.version,
             backward_size,
-            check,
+            check_id: raw.check,
         })
     }
 
@@ -435,8 +433,14 @@ impl StreamFlags {
         let mut raw: liblzma_sys::lzma_stream_flags = unsafe { std::mem::zeroed() };
         raw.version = self.version;
         raw.backward_size = self.backward_size.unwrap_or(LZMA_VLI_UNKNOWN);
-        raw.check = self.check.into();
+        raw.check = self.check_id;
         raw
+    }
+
+    /// Returns the integrity check used for this stream, or `None` if its Check ID is not
+    /// one of those known to [`IntegrityCheck`].
+    pub fn check(&self) -> Option<IntegrityCheck> {
+        IntegrityCheck::try_from(self.check_id).ok()
     }
 
     /// Decode an XZ Stream Header.
@@ -1156,6 +1160,22 @@ mod tests {
         assert_eq!(count1 as u64, index.block_count());
     }
 
+    /// Test that Stream Flags with a Check ID that is not supported are decoded.
+    #[test]
+    fn stream_flags_with_unsupported_check() {
+        let mut header = [0u8; crate::stream::HEADER_SIZE];
+        header[..6].copy_from_slice(&crate::stream::HEADER_MAGIC);
+        header[7] = 2;
+        // SAFETY: The Stream Flags are valid for reads of two bytes.
+        let crc = unsafe { liblzma_sys::lzma_crc32(header[6..8].as_ptr(), 2, 0) };
+        header[8..].copy_from_slice(&crc.to_le_bytes());
+
+        let flags = StreamFlags::decode_header(&header).unwrap();
+
+        assert_eq!(flags.check_id, 2);
+        assert_eq!(flags.check(), None);
+    }
+
     /// Test that `StreamFlags` are properly extracted and parsed.
     #[test]
     fn index_stream_flags() {
@@ -1174,11 +1194,13 @@ mod tests {
 
             // Check that integrity check is valid
             assert!(matches!(
-                flags.check,
-                IntegrityCheck::None
-                    | IntegrityCheck::Crc32
-                    | IntegrityCheck::Crc64
-                    | IntegrityCheck::Sha256
+                flags.check(),
+                Some(
+                    IntegrityCheck::None
+                        | IntegrityCheck::Crc32
+                        | IntegrityCheck::Crc64
+                        | IntegrityCheck::Sha256
+                )
             ));
 
             // backward_size should be present (we're reading from Stream Footer)

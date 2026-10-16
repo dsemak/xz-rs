@@ -22,7 +22,7 @@ use xz_core::{
 
 use crate::config::CliConfig;
 use crate::error::{DiagnosticCause, Error, IoErrorNoCode, Result, Warning};
-use crate::format::list::{self, ListOutputContext, ListSummary};
+use crate::format::list::{list_output, Lister};
 use crate::lzma1::parse_lzma1_options;
 use crate::signals;
 use crate::utils::bytes::round_up_to_mib;
@@ -886,55 +886,49 @@ fn build_decompression_options(
     )
 }
 
-/// Lists information about an XZ compressed file.
-///
-/// Extracts and displays metadata about the compressed file including:
-///
-/// - Number of streams and blocks
-/// - Compressed and uncompressed sizes
-/// - Compression ratio
-/// - Integrity check types
-///
-/// In verbose mode, shows detailed information about each stream and block.
-///
-/// # Parameters
-///
-/// * `input_path` - Path to the input XZ file
-/// * `config` - CLI configuration specifying verbosity and output format
-///
-/// # Returns
-///
-/// Returns `Ok(())` if the file was successfully analyzed.
+/// Refuses `--list` with a file format other than `.xz`, like upstream `xz` does before
+/// listing any file.
 ///
 /// # Errors
 ///
-/// Returns an error if:
-///
-/// - The file cannot be opened or read
-/// - The file is not a valid XZ file
-/// - Memory limit is exceeded during analysis
-pub fn list_file(input_path: &Path, config: &CliConfig) -> Result<()> {
-    let ctx = ListOutputContext {
-        file_index: 1,
-        file_count: 1,
-        print_header: !config.robot && !config.verbose,
-    };
-
-    let _ = list_file_with_context(input_path, config, ctx)?;
-    Ok(())
+/// Returns [`Error::ListFormatUnsupported`] if `config` selects another format than `.xz` or
+/// automatic detection.
+pub(crate) fn check_list_format(config: &CliConfig) -> Result<()> {
+    match config.format {
+        xz_core::config::DecodeMode::Auto | xz_core::config::DecodeMode::Xz => Ok(()),
+        format => Err(DiagnosticCause::from(Error::ListFormatUnsupported {
+            lzma: format == xz_core::config::DecodeMode::Lzma,
+        })),
+    }
 }
 
-/// Lists information about an XZ compressed file with context for multi-file processing.
+/// Converts an error of reading the information about a file for `--list`.
+fn list_error(err: CoreError) -> DiagnosticCause {
+    match err {
+        CoreError::Io(source) => DiagnosticCause::from(Error::SeekInput {
+            source: IoErrorNoCode::new(source),
+        }),
+        err => diagnostic_from_core_error(err, |message| Error::FileInfoExtraction { message }),
+    }
+}
+
+/// Lists information about the XZ file `input_path` like `xz --list` does, as the only
+/// file listed.
 ///
-/// # Parameters
+/// # Errors
 ///
-/// * `input_path` - Path to the input XZ file
-/// * `config` - CLI configuration specifying verbosity and output format
-/// * `ctx` - Output context for multi-file formatting (file index, count, header printing)
-///
-/// # Returns
-///
-/// Returns `Ok(ListSummary)` with file metadata if the file was successfully analyzed.
+/// Returns an error if the format selected by `config` is not supported by `--list`, or if
+/// listing the file or writing to stdout fails (see [`list_file_with`]).
+pub fn list_file(input_path: &Path, config: &CliConfig) -> Result<()> {
+    check_list_format(config)?;
+    let mut lister = Lister::new(list_output(), config, Some(1));
+    lister.start_file(Some(input_path))?;
+    list_file_with(input_path, config, &mut lister)?;
+    lister.finish()
+}
+
+/// Lists information about the XZ file `input_path` with `lister`, which has been told to
+/// start listing it with [`Lister::start_file`].
 ///
 /// # Errors
 ///
@@ -943,12 +937,12 @@ pub fn list_file(input_path: &Path, config: &CliConfig) -> Result<()> {
 /// - The file cannot be opened or read
 /// - The file is not a valid XZ file
 /// - Memory limit is exceeded during analysis
-/// - Writing to stdout fails (e.g., broken pipe)
-pub fn list_file_with_context(
+/// - Writing the output fails (e.g., broken pipe)
+pub(crate) fn list_file_with<W: io::Write>(
     input_path: &Path,
     config: &CliConfig,
-    ctx: ListOutputContext,
-) -> Result<ListSummary> {
+    lister: &mut Lister<W>,
+) -> Result<()> {
     let mut file = crate::io::open_input_file(input_path, config)?;
 
     // Like upstream, files too small to be valid are refused before anything is decoded.
@@ -968,50 +962,9 @@ pub fn list_file_with_context(
     }
 
     let memlimit = config.memory_limit.and_then(std::num::NonZeroU64::new);
-    let info = file_info::extract_file_info(&mut file, memlimit).map_err(|err| match err {
-        CoreError::Io(source) => DiagnosticCause::from(Error::SeekInput {
-            source: IoErrorNoCode::new(source),
-        }),
-        err => diagnostic_from_core_error(err, |message| Error::FileInfoExtraction { message }),
-    })?;
+    let info = file_info::extract_file_info(&mut file, memlimit).map_err(list_error)?;
 
-    let summary = ListSummary {
-        stream_count: info.stream_count(),
-        block_count: info.block_count(),
-        compressed: info.file_size(),
-        uncompressed: info.uncompressed_size(),
-        checks_mask: info.checks(),
-    };
-
-    if config.robot {
-        use std::io::Write;
-
-        // Machine-readable output
-        let mut out = io::stdout().lock();
-        writeln!(
-            out,
-            "{}\t{}\t{}\t{}\t{:.3}\t{}",
-            input_path.display(),
-            info.stream_count(),
-            info.block_count(),
-            info.file_size(),
-            info.uncompressed_size(),
-            ratio(info.file_size(), info.uncompressed_size())
-        )
-        .map_err(|source| {
-            DiagnosticCause::from(Error::WriteOutput {
-                source: IoErrorNoCode::new(source),
-            })
-        })?;
-    } else if config.verbose {
-        let streams = info.streams();
-        let mut blocks = info.blocks();
-        blocks.sort_by_key(|b| b.number_in_file);
-        list::write_verbose_report(input_path, ctx, summary, &streams, &blocks)?;
-    } else {
-        list::write_list_header_if_needed(ctx)?;
-        list::write_list_row(summary, input_path)?;
-    }
-
-    Ok(summary)
+    lister.list_file(input_path, &info, |block| {
+        file_info::read_block_details(&mut file, block).map_err(list_error)
+    })
 }

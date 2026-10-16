@@ -3,7 +3,7 @@
 use std::ptr;
 
 use crate::error::{result_from_lzma_ret, Result};
-use crate::stream::StreamFlags;
+use crate::stream::{BlockHeader, StreamFlags};
 use crate::{decoder, encoder, Action, Error, Index, IndexIterMode, IndexIterator, Stream};
 
 /// Call `lzma_code` with a safe return type.
@@ -493,6 +493,145 @@ pub(crate) fn lzma_memusage(stream: &Stream) -> u64 {
     // SAFETY: The stream is valid; liblzma only reads it and returns 0 if the stream has no
     // coder that tracks its memory usage.
     unsafe { liblzma_sys::lzma_memusage(stream.as_lzma_stream()) }
+}
+
+/// Returns the size of the Check field for the given check ID, or `u32::MAX` if the ID is
+/// greater than `LZMA_CHECK_ID_MAX`.
+pub(crate) fn lzma_check_size(check_id: u32) -> u32 {
+    // SAFETY: `lzma_check_size` is a pure function that only inspects the passed check ID.
+    unsafe { liblzma_sys::lzma_check_size(check_id) }
+}
+
+/// `LZMA_VLI_UNKNOWN`, which marks an unknown size or the end of a filter chain.
+const LZMA_VLI_UNKNOWN: u64 = u64::MAX;
+
+/// `LZMA_STR_DECODER` flag of `lzma_str_from_filters`: include the options needed for
+/// decoding.
+const LZMA_STR_DECODER: u32 = 0x20;
+
+/// `LZMA_STR_GETOPT_LONG` flag of `lzma_str_from_filters`: use the syntax of `xz` long
+/// command line options.
+const LZMA_STR_GETOPT_LONG: u32 = 0x40;
+
+/// A filter chain array for liblzma to fill in, whose filter options are freed on drop.
+struct DecodedFilters([liblzma_sys::lzma_filter; liblzma_sys::LZMA_FILTERS_MAX as usize + 1]);
+
+impl DecodedFilters {
+    /// Create an empty filter chain.
+    fn new() -> Self {
+        Self(
+            [liblzma_sys::lzma_filter {
+                id: LZMA_VLI_UNKNOWN,
+                options: ptr::null_mut(),
+            }; liblzma_sys::LZMA_FILTERS_MAX as usize + 1],
+        )
+    }
+
+    /// Return the Filter IDs of the chain, which is terminated by `LZMA_VLI_UNKNOWN`.
+    fn ids(&self) -> Vec<u64> {
+        self.0
+            .iter()
+            .map(|filter| filter.id)
+            .take_while(|&id| id != LZMA_VLI_UNKNOWN)
+            .collect()
+    }
+}
+
+impl Drop for DecodedFilters {
+    fn drop(&mut self) {
+        // SAFETY: The array is terminated by `LZMA_VLI_UNKNOWN`, and the options of the
+        // filters before it are either NULL or were allocated by liblzma with the default
+        // allocator, which `lzma_filters_free` uses when given NULL.
+        unsafe { liblzma_sys::lzma_filters_free(self.0.as_mut_ptr(), ptr::null()) };
+    }
+}
+
+/// Decode a Block Header like upstream `xz --list` does: with `lzma_block_header_decode`,
+/// validating its sizes with `lzma_block_compressed_size`, and describing its filter chain
+/// with `lzma_raw_decoder_memusage` and `lzma_str_from_filters`.
+pub(crate) fn lzma_block_header_decode(
+    input: &[u8],
+    check_id: u32,
+    unpadded_size: u64,
+) -> Result<BlockHeader> {
+    // A zero size byte would be the Index Indicator instead.
+    let size_byte = match input.first() {
+        Some(&size_byte) if size_byte != 0 => size_byte,
+        _ => return Err(Error::DataError),
+    };
+    // This is `lzma_block_header_size_decode`, which is a macro.
+    let header_size = (u32::from(size_byte) + 1) * 4;
+    if header_size as usize > input.len() {
+        return Err(Error::DataError);
+    }
+
+    let mut filters = DecodedFilters::new();
+    // SAFETY: `lzma_block` is a plain C struct; all-zero initialization is valid.
+    let mut block: liblzma_sys::lzma_block = unsafe { std::mem::zeroed() };
+    block.version = 0;
+    block.header_size = header_size;
+    block.check = check_id;
+    block.filters = filters.0.as_mut_ptr();
+
+    // SAFETY: `block` is initialized and its filter array has room for
+    // `LZMA_FILTERS_MAX + 1` filters. `input` holds at least `header_size` bytes, which is
+    // how many liblzma reads. The filter options are allocated with the default allocator.
+    let ret = unsafe {
+        liblzma_sys::lzma_block_header_decode(
+            ptr::from_mut(&mut block),
+            ptr::null(),
+            input.as_ptr(),
+        )
+    };
+    result_from_lzma_ret(ret, ())?;
+
+    let has_compressed_size = block.compressed_size != LZMA_VLI_UNKNOWN;
+    let uncompressed_size =
+        (block.uncompressed_size != LZMA_VLI_UNKNOWN).then_some(block.uncompressed_size);
+
+    // SAFETY: `block` has been initialized by `lzma_block_header_decode`.
+    let ret = unsafe {
+        liblzma_sys::lzma_block_compressed_size(ptr::from_mut(&mut block), unpadded_size)
+    };
+    result_from_lzma_ret(ret, ())?;
+
+    // SAFETY: `filters` is a filter chain decoded by liblzma, terminated by
+    // `LZMA_VLI_UNKNOWN`.
+    let decoder_memusage = unsafe { liblzma_sys::lzma_raw_decoder_memusage(filters.0.as_ptr()) };
+
+    let mut chain: *mut std::os::raw::c_char = ptr::null_mut();
+    // SAFETY: `chain` is a valid out-pointer and `filters` is a filter chain decoded by
+    // liblzma, terminated by `LZMA_VLI_UNKNOWN`.
+    let ret = unsafe {
+        liblzma_sys::lzma_str_from_filters(
+            ptr::from_mut(&mut chain),
+            filters.0.as_ptr(),
+            LZMA_STR_DECODER | LZMA_STR_GETOPT_LONG,
+            ptr::null(),
+        )
+    };
+    result_from_lzma_ret(ret, ())?;
+    // SAFETY: On success, liblzma has set `chain` to a NUL-terminated string allocated with
+    // the default allocator, which is `malloc`, so it is freed with `free` once copied, as
+    // upstream `xz` does. Like the allocator of this crate, this relies on liblzma using the
+    // same C runtime as the `libc` crate.
+    let filter_chain = unsafe {
+        let filter_chain = std::ffi::CStr::from_ptr(chain)
+            .to_string_lossy()
+            .into_owned();
+        libc::free(chain.cast());
+        filter_chain
+    };
+
+    Ok(BlockHeader {
+        header_size,
+        has_compressed_size,
+        uncompressed_size,
+        compressed_size: block.compressed_size,
+        filter_ids: filters.ids(),
+        decoder_memusage,
+        filter_chain,
+    })
 }
 
 /// Returns `true` if the linked liblzma supports the given check ID.

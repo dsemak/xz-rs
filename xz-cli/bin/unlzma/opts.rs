@@ -114,6 +114,7 @@ impl UnlzmaOpts {
             keep: self.keep,
             stdout: self.stdout,
             verbose: self.verbose,
+            very_verbose: false,
             quiet: self.quiet,
             no_warn: false,
             level: None,

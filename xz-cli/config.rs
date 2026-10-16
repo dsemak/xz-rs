@@ -41,6 +41,9 @@ pub struct CliConfig {
     pub stdout: bool,
     /// Verbose output
     pub verbose: bool,
+    /// Even more verbose output (`--verbose` twice), with which `--list` also shows the
+    /// details of each block
+    pub very_verbose: bool,
     /// Quiet mode level (0 = normal, 1 = suppress warnings, 2+ = suppress errors too)
     pub quiet: u8,
     /// Don't let warnings affect the exit status. They are still reported.
@@ -102,6 +105,7 @@ impl Default for CliConfig {
             keep: false,
             stdout: false,
             verbose: false,
+            very_verbose: false,
             quiet: 0,
             no_warn: false,
             level: None,

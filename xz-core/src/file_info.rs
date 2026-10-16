@@ -3,7 +3,7 @@
 use std::io::{self, Read, Seek, SeekFrom};
 use std::num::NonZeroU64;
 
-use lzma_safe::stream::StreamFlags;
+use lzma_safe::stream::{BlockHeader, StreamFlags, BLOCK_HEADER_SIZE_MAX};
 use lzma_safe::{BlockInfo as LzmaBlockInfo, Index, IndexEntry, StreamInfo as LzmaStreamInfo};
 
 use crate::{BackendError, Error, Result};
@@ -73,14 +73,18 @@ impl FileInfo {
 
     /// Returns a vector containing metadata for all blocks within the XZ file.
     pub fn blocks(&self) -> Vec<BlockInfo> {
+        // Every Stream is reported before its Blocks.
+        let mut stream = None;
         self.index
-            .iter_blocks()
-            .filter_map(|entry| {
-                if let IndexEntry::Block(info) = entry {
-                    Some(BlockInfo::from_lzma_block_info(&info))
-                } else {
+            .iter()
+            .filter_map(|entry| match entry {
+                IndexEntry::Stream(info) => {
+                    stream = Some(StreamInfo::from_lzma_stream_info(&info));
                     None
                 }
+                IndexEntry::Block(info) => stream
+                    .as_ref()
+                    .map(|stream| BlockInfo::from_lzma_block_info(&info, stream)),
             })
             .collect()
     }
@@ -103,10 +107,17 @@ pub struct StreamInfo {
     pub uncompressed_size: u64,
     /// Padding size following the stream.
     pub padding: u64,
+    /// Check ID of the integrity check used in the stream, which may be one that liblzma
+    /// doesn't support.
+    pub check_id: u32,
+    /// Size in bytes of the Check field of each block in the stream.
+    pub check_size: u32,
 }
 
 impl StreamInfo {
     fn from_lzma_stream_info(info: &LzmaStreamInfo) -> Self {
+        // The flags of every Stream are known once its Stream Footer has been decoded.
+        let check_id = info.flags.map_or(0, |flags| flags.check_id);
         Self {
             number: info.number,
             block_count: info.block_count,
@@ -115,6 +126,8 @@ impl StreamInfo {
             compressed_size: info.compressed_size,
             uncompressed_size: info.uncompressed_size,
             padding: info.padding,
+            check_id,
+            check_size: lzma_safe::lzma_check_size(check_id),
         }
     }
 }
@@ -122,6 +135,10 @@ impl StreamInfo {
 /// Information about a block within an XZ file.
 #[derive(Debug, Clone)]
 pub struct BlockInfo {
+    /// Number of the stream containing the block (1-based).
+    pub stream_number: u64,
+    /// Check ID of the integrity check used in the stream containing the block.
+    pub check_id: u32,
     /// Block number within the current stream (1-based).
     pub number_in_stream: u64,
     /// Block number within the entire file (1-based).
@@ -139,8 +156,10 @@ pub struct BlockInfo {
 }
 
 impl BlockInfo {
-    fn from_lzma_block_info(info: &LzmaBlockInfo) -> Self {
+    fn from_lzma_block_info(info: &LzmaBlockInfo, stream: &StreamInfo) -> Self {
         Self {
+            stream_number: stream.number,
+            check_id: stream.check_id,
             number_in_stream: info.number_in_stream,
             number_in_file: info.number_in_file,
             compressed_file_offset: info.compressed_file_offset,
@@ -150,6 +169,57 @@ impl BlockInfo {
             unpadded_size: info.unpadded_size,
         }
     }
+}
+
+/// Details of a block that are read from its Block Header and Check field rather than from
+/// the Index.
+#[derive(Debug, Clone)]
+pub struct BlockDetails {
+    /// The decoded Block Header.
+    pub header: BlockHeader,
+    /// The value of the Check field, which is empty if the block has no integrity check.
+    pub check: Vec<u8>,
+}
+
+/// Reads the details of `block` from the XZ file `reader` that its [`FileInfo`] has been
+/// extracted from, like upstream `xz --list` does when it is very verbose.
+///
+/// # Errors
+///
+/// Returns [`Error::Backend`] with [`BackendError::DataError`] if the Block Header is corrupt
+/// or doesn't match the Index, with [`BackendError::OptionsError`] if it uses unsupported
+/// filters or options, or with another error that liblzma reports for it, and
+/// [`Error::Read`] or [`Error::Io`] if reading or seeking fails.
+pub fn read_block_details<R: Read + Seek>(
+    reader: &mut R,
+    block: &BlockInfo,
+) -> Result<BlockDetails> {
+    let check_size = u64::from(lzma_safe::lzma_check_size(block.check_id));
+
+    // Like upstream, the whole Block Header is read at once, without reading past the end of
+    // the Block or even into its Check field.
+    let header_len = block
+        .total_size
+        .saturating_sub(check_size)
+        .min(BLOCK_HEADER_SIZE_MAX as u64);
+    let mut header = vec![0u8; usize::try_from(header_len).map_err(|_| corrupt())?];
+    read_exact_at(reader, block.compressed_file_offset, &mut header)?;
+    let header = BlockHeader::decode(&header, block.check_id, block.unpadded_size)
+        .map_err(Error::Backend)?;
+    if header
+        .uncompressed_size
+        .is_some_and(|size| size != block.uncompressed_size)
+    {
+        return Err(corrupt());
+    }
+
+    let mut check = vec![0u8; usize::try_from(check_size).map_err(|_| corrupt())?];
+    if !check.is_empty() {
+        let check_offset = block.compressed_file_offset + block.total_size - check_size;
+        read_exact_at(reader, check_offset, &mut check)?;
+    }
+
+    Ok(BlockDetails { header, check })
 }
 
 /// Returns the error that liblzma's file info decoder reports when the structure of the file
@@ -778,5 +848,83 @@ mod tests {
         let result = extract_file_info(&mut FailingReader, None);
 
         assert!(matches!(result, Err(Error::Read(_))), "{:?}", result.err());
+    }
+
+    /// Compresses `data` into a single XZ Stream with the integrity check `check`.
+    fn compress_with_check(
+        data: &[u8],
+        check: lzma_safe::encoder::options::IntegrityCheck,
+    ) -> Vec<u8> {
+        let mut compressed = Vec::new();
+        crate::pipeline::compress(
+            data,
+            &mut compressed,
+            &crate::options::CompressionOptions::default().with_check(check),
+        )
+        .unwrap();
+        compressed
+    }
+
+    /// Test that each block knows its stream and the integrity check used in it, and that
+    /// the details of each block are read from the file.
+    #[test]
+    fn test_read_block_details() {
+        use lzma_safe::encoder::options::IntegrityCheck;
+
+        let mut file = compress_with_check(b"first stream", IntegrityCheck::Crc32);
+        file.extend(compress_with_check(
+            b"second stream",
+            IntegrityCheck::Sha256,
+        ));
+        let mut cursor = Cursor::new(file);
+        let info = extract_file_info(&mut cursor, None).unwrap();
+
+        let streams = info.streams();
+        assert_eq!(
+            streams
+                .iter()
+                .map(|stream| (stream.check_id, stream.check_size))
+                .collect::<Vec<_>>(),
+            [(1, 4), (10, 32)]
+        );
+
+        let blocks = info.blocks();
+        assert_eq!(
+            blocks
+                .iter()
+                .map(|block| (block.stream_number, block.check_id))
+                .collect::<Vec<_>>(),
+            [(1, 1), (2, 10)]
+        );
+
+        for (block, check_size) in blocks.iter().zip([4, 32]) {
+            let details = read_block_details(&mut cursor, block).unwrap();
+            assert_eq!(
+                details.header.compressed_size,
+                block.unpadded_size - u64::from(details.header.header_size) - check_size
+            );
+            assert!(details.header.filter_chain.starts_with("--lzma2=dict="));
+            assert_eq!(details.check.len() as u64, check_size);
+        }
+    }
+
+    /// Test that a corrupt Block Header is reported like liblzma reports corrupt data.
+    #[test]
+    fn test_read_block_details_corrupt_header() {
+        let mut file = compress_to_xz(b"The quick brown fox jumps over the lazy dog");
+        let info = extract_file_info(&mut Cursor::new(&file), None).unwrap();
+        let block = info.blocks().remove(0);
+        // Flip a bit of the CRC32 of the Block Header, which ends with it.
+        let header_end = usize::try_from(block.compressed_file_offset).unwrap()
+            + (usize::from(file[STREAM_HEADER_SIZE]) + 1) * 4;
+        file[header_end - 1] ^= 1;
+
+        let result = read_block_details(&mut Cursor::new(file), &block);
+
+        assert!(
+            matches!(result, Err(Error::Backend(BackendError::DataError))),
+            "{:?}",
+            result.err()
+        );
     }
 }

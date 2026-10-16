@@ -11,13 +11,13 @@ use crate::config::{CliConfig, OperationMode, DEFAULT_BUFFER_SIZE};
 use crate::error::{
     DiagnosticCause, Error, ExitStatus, FileFailure, IoErrorNoCode, Report, Result, Warning,
 };
-use crate::format::list::{print_list_totals, ListOutputContext, ListSummary};
+use crate::format::list::{list_output, Lister};
 use crate::io::{
     generate_output_filename, open_input_file, open_output, open_stdin, FileIdentity, OutputFile,
 };
 use crate::operations::{
-    finish_compression, list_file, list_file_with_context, start_compression, start_decompression,
-    StartedDecompression,
+    check_list_format, finish_compression, list_file, list_file_with, start_compression,
+    start_decompression, StartedDecompression,
 };
 use crate::signals::{self, AbortOnSignal, BlockedSignals};
 use crate::terminal::check_stdin_processing;
@@ -378,6 +378,8 @@ fn run_operation(
 /// # Parameters
 ///
 /// * `inputs` - Inputs to list, where stdin is refused (see [`refuse_stdin`])
+/// * `files_total` - Number of files to list, or `None` if some are named in a list given
+///   with `--files` or `--files0`, in which case upstream doesn't count them in advance
 /// * `names_from_stdin` - Whether the names of input files are read from stdin
 /// * `config` - CLI configuration
 /// * `program` - Program name for error messages
@@ -391,23 +393,31 @@ fn run_operation(
 /// other error has been reported.
 fn process_list_files(
     inputs: &[Input<'_>],
+    files_total: Option<usize>,
     names_from_stdin: bool,
     config: &CliConfig,
     program: &str,
 ) -> Report {
     let mut report = Report::default();
-    let total = inputs.len();
-    let mut header_printed = false;
-    let mut totals = ListSummary::default();
-    let mut stdout_error = None;
+    if let Err(err) = check_list_format(config) {
+        report.record(err, program, None);
+        return report;
+    }
 
-    for (idx, input) in inputs.iter().enumerate() {
-        let ctx = ListOutputContext {
-            file_index: idx + 1,
-            file_count: total,
-            print_header: !config.robot && !config.verbose && !header_printed,
-        };
-        header_printed |= ctx.print_header;
+    let mut lister = Lister::new(list_output(), config, files_total);
+    let mut stdout_error = None;
+    let mut record = |err: DiagnosticCause, file: Option<&Path>| {
+        if is_stdout_write_error(&err) {
+            stdout_error.get_or_insert(err);
+        } else {
+            report.record(err, program, file);
+        }
+    };
+
+    for input in inputs {
+        if let Err(err) = lister.start_file(input.file()) {
+            record(err, input.file());
+        }
 
         let result = if input.is_stdin {
             let error = if names_from_stdin {
@@ -417,32 +427,15 @@ fn process_list_files(
             };
             Err(refuse_stdin(config, error))
         } else {
-            list_file_with_context(input.path, config, ctx)
+            list_file_with(input.path, config, &mut lister)
         };
-        match result {
-            Ok(summary) => {
-                totals.stream_count += summary.stream_count;
-                totals.block_count += summary.block_count;
-                totals.compressed += summary.compressed;
-                totals.uncompressed += summary.uncompressed;
-                totals.checks_mask |= summary.checks_mask;
-            }
-            Err(err) if is_stdout_write_error(&err) => {
-                stdout_error.get_or_insert(err);
-            }
-            Err(err) => report.record(err, program, input.file()),
+        if let Err(err) = result {
+            record(err, input.file());
         }
     }
 
-    // Print summary line for multiple files (non-verbose, non-robot mode)
-    if total > 1 && !config.robot && !config.verbose {
-        if let Err(err) = print_list_totals(totals, total) {
-            if is_stdout_write_error(&err) {
-                stdout_error.get_or_insert(err);
-            } else {
-                report.record(err, program, None);
-            }
-        }
+    if let Err(err) = lister.finish() {
+        record(err, None);
     }
 
     if let Some(err) = stdout_error {
@@ -603,7 +596,9 @@ pub fn run_cli_with_listed_files(
     let names_from_stdin = listed.is_some_and(|listed| listed.from_stdin);
 
     let mut report = if config.mode == OperationMode::List {
-        process_list_files(&inputs, names_from_stdin, config, program)
+        // Like upstream, the files are not counted in advance if a list is given.
+        let files_total = listed.is_none().then_some(inputs.len());
+        process_list_files(&inputs, files_total, names_from_stdin, config, program)
     } else {
         process_files(&inputs, names_from_stdin, config, program)
     };
