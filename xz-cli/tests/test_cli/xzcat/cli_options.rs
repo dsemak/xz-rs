@@ -209,7 +209,7 @@ add_test!(combined_options, async {
 
 // Test that memory usage limits and numbers of threads are parsed like upstream, including
 // percentages and `max`, that the last of options given more than once wins, and that
-// invalid values are reported like upstream.
+// invalid values are reported like upstream, the first invalid one on the command line.
 add_test!(limits_are_parsed_like_upstream, async {
     let data = generated_text();
     let mut fixture = Fixture::with_file("input", b"");
@@ -239,6 +239,14 @@ add_test!(limits_are_parsed_like_upstream, async {
         (
             &["-M", "bogus", "-M", "1Gi"],
             "xzcat: bogus: Value is not a non-negative decimal integer\n",
+        ),
+        (
+            &["-T", "x", "-M", "y"],
+            "xzcat: x: Value is not a non-negative decimal integer\n",
+        ),
+        (
+            &["-M", "y", "-T", "x"],
+            "xzcat: y: Value is not a non-negative decimal integer\n",
         ),
         (
             &["-T", "16385"],

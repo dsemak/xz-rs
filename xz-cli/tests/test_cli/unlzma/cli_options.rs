@@ -117,7 +117,7 @@ add_test!(custom_suffix_without_dot, async {
 
 // Test that memory usage limits and numbers of threads are parsed like upstream, including
 // percentages and `max`, that the last of options given more than once wins, and that
-// invalid values are reported like upstream.
+// invalid values are reported like upstream, the first invalid one on the command line.
 add_test!(limits_are_parsed_like_upstream, async {
     let data = generated_text();
     let mut fixture = Fixture::with_file("input", b"");
@@ -151,6 +151,22 @@ add_test!(limits_are_parsed_like_upstream, async {
         (
             &["-M", "bogus", "-M", "1Gi"],
             "unlzma: bogus: Value is not a non-negative decimal integer\n",
+        ),
+        (
+            &["-T", "x", "-M", "y"],
+            "unlzma: x: Value is not a non-negative decimal integer\n",
+        ),
+        (
+            &["-M", "y", "-T", "x"],
+            "unlzma: y: Value is not a non-negative decimal integer\n",
+        ),
+        (
+            &["-T", "x", "-S", "a/"],
+            "unlzma: x: Value is not a non-negative decimal integer\n",
+        ),
+        (
+            &["-S", "a/", "-T", "x"],
+            "unlzma: a/: Invalid filename suffix\n",
         ),
         (
             &["-T", "16385"],

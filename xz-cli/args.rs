@@ -21,18 +21,8 @@ const MAX_COMPRESS_LIMIT_32BIT: u64 = if cfg!(any(target_arch = "mips", target_a
     4020 << 20
 };
 
-/// Values of `-M`/`--memlimit`/`--memory` and of `-T`/`--threads` as given on the command
-/// line, for the programs that have no other options that set memory usage limits.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct LimitArgs<'a> {
-    /// Values of `-M`, `--memlimit` or `--memory`, in command line order
-    pub memlimit: &'a [String],
-    /// Values of `-T`/`--threads`, in command line order
-    pub threads: &'a [String],
-}
-
-/// Memory usage limits in bytes and number of threads parsed from [`LimitArgs`] or from the
-/// options in command line order, each `None` if not given.
+/// Memory usage limits in bytes and number of threads parsed from the options in command
+/// line order, each `None` if not given.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct Limits {
     /// Memory usage limit for compression
@@ -45,28 +35,6 @@ pub struct Limits {
     pub threads: Option<u32>,
     /// Whether the multi-threaded encoder is used even with one thread (`--threads=+1`)
     pub force_mt: bool,
-}
-
-impl LimitArgs<'_> {
-    /// Parses the values like upstream `xz` (see [`parse_memory_limit`] and
-    /// [`parse_threads`]).
-    ///
-    /// Like upstream, every value must be valid, but only the last one of each option is
-    /// used.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error worded like upstream if a value is invalid.
-    pub fn parse(&self) -> Result<Limits, Error> {
-        let mut limits = Limits::default();
-        for value in self.memlimit {
-            limits.set_memlimit(MemlimitOption::All, value)?;
-        }
-        for value in self.threads {
-            limits.set_threads(value)?;
-        }
-        Ok(limits)
-    }
 }
 
 impl Limits {
@@ -607,21 +575,13 @@ mod tests {
         );
     }
 
-    /// Returns `values` as the values of an option given more than once.
-    fn values(values: &[&str]) -> Vec<String> {
-        values.iter().map(ToString::to_string).collect()
-    }
-
-    /// Test that `--memlimit` sets all the limits, that the values are parsed, and that the
-    /// last value of an option given more than once is used.
+    /// Test that `--memlimit` sets all the limits, that `-T` sets the number of threads,
+    /// and that a later value replaces an earlier one.
     #[test]
-    fn limit_args_parse() {
-        let limits = LimitArgs {
-            memlimit: &values(&["1MiB"]),
-            threads: &values(&["+1"]),
-        }
-        .parse()
-        .unwrap();
+    fn set_memlimit_and_threads() {
+        let mut limits = Limits::default();
+        limits.set_memlimit(MemlimitOption::All, "1MiB").unwrap();
+        limits.set_threads("+1").unwrap();
         assert_eq!(
             limits,
             Limits {
@@ -633,12 +593,8 @@ mod tests {
             }
         );
 
-        let limits = LimitArgs {
-            memlimit: &values(&["1MiB", "0"]),
-            threads: &values(&["+1", "2"]),
-        }
-        .parse()
-        .unwrap();
+        limits.set_memlimit(MemlimitOption::All, "0").unwrap();
+        limits.set_threads("2").unwrap();
         assert_eq!(
             limits,
             Limits {
@@ -650,18 +606,13 @@ mod tests {
             }
         );
 
-        let err = LimitArgs {
-            memlimit: &values(&["foo", "1MiB"]),
-            ..LimitArgs::default()
-        }
-        .parse()
-        .unwrap_err();
+        let err = Limits::default()
+            .set_memlimit(MemlimitOption::All, "foo")
+            .unwrap_err();
         assert_eq!(
             err.to_string(),
             "foo: Value is not a non-negative decimal integer"
         );
-
-        assert_eq!(LimitArgs::default().parse().unwrap(), Limits::default());
     }
 
     /// Test that a specific limit, such as `--memlimit-compress`, and `--memlimit` replace

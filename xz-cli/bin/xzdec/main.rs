@@ -60,7 +60,7 @@ fn main() {
         Ok(config) => config,
         Err(err) => {
             if opts.quiet < 2 {
-                eprintln!("{}", format_option_error(PROGRAM_NAME, &err));
+                eprintln!("{}", format_option_error(PROGRAM_NAME, &*err));
             }
             process::exit(1);
         }

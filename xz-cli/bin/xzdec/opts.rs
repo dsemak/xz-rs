@@ -1,11 +1,12 @@
 //! Command line argument parsing for the xzdec utility.
 
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::path::PathBuf;
 
-use clap::Parser;
+use clap::{CommandFactory, FromArgMatches, Parser};
 
-use xz_cli::{CliConfig, Error, LimitArgs, OperationMode};
+use xz_cli::{CliConfig, OperationMode, OrderedOptions, ParsedOptions};
 
 /// Small .xz decompressor
 ///
@@ -56,12 +57,32 @@ pub struct XzDecOpts {
     /// Ignored for xz(1) compatibility. xzdec never uses the exit status 2.
     #[arg(short = 'Q', long = "no-warn")]
     no_warn: bool,
+
+    /// The options that upstream parses as soon as it reads them, in command line order
+    #[arg(skip)]
+    ordered_options: OrderedOptions,
 }
 
 impl XzDecOpts {
-    /// Parse command line arguments
+    /// Parses the command line arguments, exiting with a usage error if they are invalid.
     pub fn parse() -> Self {
-        Parser::parse()
+        Self::try_parse_from(std::env::args_os()).unwrap_or_else(|err| err.exit())
+    }
+
+    /// Parses the command line arguments `args`, which start with the name of the program.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of clap if the arguments are invalid.
+    pub fn try_parse_from<I, T>(args: I) -> Result<Self, clap::Error>
+    where
+        I: IntoIterator<Item = T>,
+        T: Into<OsString> + Clone,
+    {
+        let matches = Self::command().try_get_matches_from(args)?;
+        let mut opts = Self::from_arg_matches(&matches)?;
+        opts.ordered_options = OrderedOptions::from_matches(&matches);
+        Ok(opts)
     }
 
     /// Build CLI configuration from the parsed options
@@ -69,12 +90,8 @@ impl XzDecOpts {
     /// # Errors
     ///
     /// Returns an error if the memory usage limit is invalid.
-    pub fn config(&self) -> Result<CliConfig, Error> {
-        let limits = LimitArgs {
-            memlimit: &self.memory,
-            ..LimitArgs::default()
-        }
-        .parse()?;
+    pub fn config(&self) -> Result<CliConfig, Box<dyn std::error::Error>> {
+        let ParsedOptions { limits, .. } = self.ordered_options.parse()?;
 
         Ok(CliConfig {
             mode: OperationMode::Cat,
@@ -136,15 +153,7 @@ mod tests {
     /// Test basic configuration
     #[test]
     fn config_sets_cat_mode_and_stdout() {
-        let opts = XzDecOpts {
-            files: vec![PathBuf::from("input.xz")],
-            decompress: false,
-            keep: false,
-            stdout: false,
-            memory: vec!["1024".to_string()],
-            quiet: 0,
-            no_warn: false,
-        };
+        let opts = XzDecOpts::try_parse_from(["xzdec", "-M", "1024", "input.xz"]).unwrap();
 
         let config = opts.config().unwrap();
         assert_eq!(config.mode, OperationMode::Cat);

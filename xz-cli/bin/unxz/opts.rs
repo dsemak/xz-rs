@@ -1,11 +1,12 @@
 //! Command line argument parsing for the unxz utility.
 
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::path::PathBuf;
 
-use clap::Parser;
+use clap::{CommandFactory, FromArgMatches, Parser};
 
-use xz_cli::{CliConfig, Error, LimitArgs, OperationMode};
+use xz_cli::{CliConfig, OperationMode, OrderedOptions, ParsedOptions};
 
 /// XZ decompression utility
 ///
@@ -79,25 +80,42 @@ pub struct UnxzOpts {
     /// Don't synchronize the output file to the storage device before removing the input file
     #[arg(long = "no-sync")]
     no_sync: bool,
+
+    /// The options that upstream parses as soon as it reads them, in command line order
+    #[arg(skip)]
+    ordered_options: OrderedOptions,
 }
 
 impl UnxzOpts {
-    /// Parse command line arguments
+    /// Parses the command line arguments, exiting with a usage error if they are invalid.
     pub fn parse() -> Self {
-        Parser::parse()
+        Self::try_parse_from(std::env::args_os()).unwrap_or_else(|err| err.exit())
+    }
+
+    /// Parses the command line arguments `args`, which start with the name of the program.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of clap if the arguments are invalid.
+    pub fn try_parse_from<I, T>(args: I) -> Result<Self, clap::Error>
+    where
+        I: IntoIterator<Item = T>,
+        T: Into<OsString> + Clone,
+    {
+        let matches = Self::command().try_get_matches_from(args)?;
+        let mut opts = Self::from_arg_matches(&matches)?;
+        opts.ordered_options = OrderedOptions::from_matches(&matches);
+        Ok(opts)
     }
 
     /// Build CLI configuration from the parsed options
     ///
     /// # Errors
     ///
-    /// Returns an error if a memory usage limit or the number of threads is invalid.
-    pub fn config(&self) -> Result<CliConfig, Error> {
-        let limits = LimitArgs {
-            memlimit: &self.memory,
-            threads: &self.threads,
-        }
-        .parse()?;
+    /// Returns an error if a memory usage limit or the number of threads is invalid. Like
+    /// upstream, the error of the first invalid one on the command line is reported.
+    pub fn config(&self) -> Result<CliConfig, Box<dyn std::error::Error>> {
+        let ParsedOptions { limits, .. } = self.ordered_options.parse()?;
 
         let mode = if self.test {
             OperationMode::Test
@@ -152,19 +170,8 @@ mod tests {
 
     #[test]
     fn config_reflects_test_mode() {
-        let opts = UnxzOpts {
-            files: vec![PathBuf::from("test.xz")],
-            stdout: false,
-            force: true,
-            keep: false,
-            verbose: true,
-            quiet: 0,
-            test: true,
-            threads: vec!["8".to_string()],
-            memory: vec!["1024".to_string()],
-            no_sparse: false,
-            no_sync: false,
-        };
+        let opts =
+            UnxzOpts::try_parse_from(["unxz", "-ftv", "-T", "8", "-M", "1024", "test.xz"]).unwrap();
 
         let config = opts.config().unwrap();
         assert_eq!(config.mode, OperationMode::Test);
@@ -172,6 +179,20 @@ mod tests {
         assert!(config.verbose);
         assert_eq!(config.threads, Some(8));
         assert_eq!(config.memory_limit, Some(1024));
+    }
+
+    /// Test that the error of the first invalid option on the command line is reported,
+    /// like upstream.
+    #[test]
+    fn first_invalid_option_is_reported() {
+        for (args, expected) in [(["-T", "x", "-M", "y"], "x"), (["-M", "y", "-T", "x"], "y")] {
+            let opts = UnxzOpts::try_parse_from([&["unxz"][..], &args].concat()).unwrap();
+            assert_eq!(
+                opts.config().unwrap_err().to_string(),
+                format!("{expected}: Value is not a non-negative decimal integer"),
+                "{args:?}"
+            );
+        }
     }
 
     #[test]

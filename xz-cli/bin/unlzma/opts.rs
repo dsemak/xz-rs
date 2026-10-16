@@ -1,11 +1,12 @@
 //! Command line argument parsing for the unlzma utility.
 
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::path::PathBuf;
 
-use clap::Parser;
+use clap::{CommandFactory, FromArgMatches, Parser};
 
-use xz_cli::{validate_suffix, CliConfig, Error, LimitArgs, OperationMode};
+use xz_cli::{CliConfig, OperationMode, OrderedOptions, ParsedOptions};
 
 /// LZMA decompression utility.
 ///
@@ -78,12 +79,32 @@ pub struct UnlzmaOpts {
     /// Don't synchronize the output file to the storage device before removing the input file
     #[arg(long = "no-sync")]
     no_sync: bool,
+
+    /// The options that upstream parses as soon as it reads them, in command line order
+    #[arg(skip)]
+    ordered_options: OrderedOptions,
 }
 
 impl UnlzmaOpts {
-    /// Parse command line arguments.
+    /// Parses the command line arguments, exiting with a usage error if they are invalid.
     pub fn parse() -> Self {
-        Parser::parse()
+        Self::try_parse_from(std::env::args_os()).unwrap_or_else(|err| err.exit())
+    }
+
+    /// Parses the command line arguments `args`, which start with the name of the program.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of clap if the arguments are invalid.
+    pub fn try_parse_from<I, T>(args: I) -> Result<Self, clap::Error>
+    where
+        I: IntoIterator<Item = T>,
+        T: Into<OsString> + Clone,
+    {
+        let matches = Self::command().try_get_matches_from(args)?;
+        let mut opts = Self::from_arg_matches(&matches)?;
+        opts.ordered_options = OrderedOptions::from_matches(&matches);
+        Ok(opts)
     }
 
     /// Build CLI configuration from the parsed options.
@@ -91,16 +112,10 @@ impl UnlzmaOpts {
     /// # Errors
     ///
     /// Returns an error if a memory usage limit, the number of threads or `--suffix` is
-    /// invalid.
-    pub fn config(&self) -> Result<CliConfig, Error> {
-        let limits = LimitArgs {
-            memlimit: &self.memory,
-            threads: &self.threads,
-        }
-        .parse()?;
-        for suffix in &self.suffix {
-            validate_suffix(suffix)?;
-        }
+    /// invalid. Like upstream, the error of the first invalid one on the command line is
+    /// reported.
+    pub fn config(&self) -> Result<CliConfig, Box<dyn std::error::Error>> {
+        let ParsedOptions { limits, .. } = self.ordered_options.parse()?;
 
         let mode = if self.test {
             OperationMode::Test

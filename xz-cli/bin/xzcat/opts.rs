@@ -1,11 +1,12 @@
 //! Command line argument parsing for the xzcat utility.
 
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::path::PathBuf;
 
-use clap::Parser;
+use clap::{CommandFactory, FromArgMatches, Parser};
 
-use xz_cli::{CliConfig, Error, LimitArgs, OperationMode};
+use xz_cli::{CliConfig, OperationMode, OrderedOptions, ParsedOptions};
 
 /// XZ decompression and concatenation utility
 ///
@@ -63,25 +64,42 @@ pub struct XzCatOpts {
     /// is never synchronized
     #[arg(long = "no-sync")]
     _no_sync: bool,
+
+    /// The options that upstream parses as soon as it reads them, in command line order
+    #[arg(skip)]
+    ordered_options: OrderedOptions,
 }
 
 impl XzCatOpts {
-    /// Parse command line arguments
+    /// Parses the command line arguments, exiting with a usage error if they are invalid.
     pub fn parse() -> Self {
-        Parser::parse()
+        Self::try_parse_from(std::env::args_os()).unwrap_or_else(|err| err.exit())
+    }
+
+    /// Parses the command line arguments `args`, which start with the name of the program.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of clap if the arguments are invalid.
+    pub fn try_parse_from<I, T>(args: I) -> Result<Self, clap::Error>
+    where
+        I: IntoIterator<Item = T>,
+        T: Into<OsString> + Clone,
+    {
+        let matches = Self::command().try_get_matches_from(args)?;
+        let mut opts = Self::from_arg_matches(&matches)?;
+        opts.ordered_options = OrderedOptions::from_matches(&matches);
+        Ok(opts)
     }
 
     /// Build CLI configuration from the parsed options
     ///
     /// # Errors
     ///
-    /// Returns an error if a memory usage limit or the number of threads is invalid.
-    pub fn config(&self) -> Result<CliConfig, Error> {
-        let limits = LimitArgs {
-            memlimit: &self.memory,
-            threads: &self.threads,
-        }
-        .parse()?;
+    /// Returns an error if a memory usage limit or the number of threads is invalid. Like
+    /// upstream, the error of the first invalid one on the command line is reported.
+    pub fn config(&self) -> Result<CliConfig, Box<dyn std::error::Error>> {
+        let ParsedOptions { limits, .. } = self.ordered_options.parse()?;
 
         Ok(CliConfig {
             mode: OperationMode::Cat,
@@ -130,16 +148,8 @@ mod tests {
 
     #[test]
     fn config_sets_cat_mode_and_stdout() {
-        let opts = XzCatOpts {
-            files: vec![PathBuf::from("input.xz")],
-            force: false,
-            verbose: true,
-            quiet: 0,
-            threads: vec!["4".to_string()],
-            memory: vec!["1024".to_string()],
-            single_stream: false,
-            _no_sync: false,
-        };
+        let opts = XzCatOpts::try_parse_from(["xzcat", "-v", "-T", "4", "-M", "1024", "input.xz"])
+            .unwrap();
 
         let config = opts.config().unwrap();
         assert_eq!(config.mode, OperationMode::Cat);
@@ -148,6 +158,20 @@ mod tests {
         assert!(config.verbose);
         assert_eq!(config.threads, Some(4));
         assert_eq!(config.memory_limit, Some(1024));
+    }
+
+    /// Test that the error of the first invalid option on the command line is reported,
+    /// like upstream.
+    #[test]
+    fn first_invalid_option_is_reported() {
+        for (args, expected) in [(["-T", "x", "-M", "y"], "x"), (["-M", "y", "-T", "x"], "y")] {
+            let opts = XzCatOpts::try_parse_from([&["xzcat"][..], &args].concat()).unwrap();
+            assert_eq!(
+                opts.config().unwrap_err().to_string(),
+                format!("{expected}: Value is not a non-negative decimal integer"),
+                "{args:?}"
+            );
+        }
     }
 
     #[test]
