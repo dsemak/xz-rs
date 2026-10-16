@@ -14,8 +14,6 @@
 //! `xz` binary, such as `memory` for `-M`/`--memory` and `level_9` for `-9`. A program that
 //! doesn't define some of them, such as `lzma`, just doesn't get them.
 
-use std::path::PathBuf;
-
 use clap::parser::ValueSource;
 use clap::ArgMatches;
 
@@ -25,10 +23,9 @@ use xz_core::options::{FilterType, IntegrityCheck};
 use crate::args::{
     parse_block_list, parse_block_size, parse_flush_timeout, Limits, MemlimitOption,
 };
-use crate::error::{Error, IoErrorNoCode};
 use crate::filters::{filters_help, FilterChains};
 use crate::io::validate_suffix;
-use crate::utils::argfiles::{Delimiter, NameList};
+use crate::utils::argfiles::{Delimiter, ListSource, NameList};
 
 /// IDs of the preset options `-0` to `-9`, by level.
 ///
@@ -140,8 +137,9 @@ impl OrderedOptions {
         }
         for (id, delimiter) in FILE_LIST_OPTIONS {
             events.extend(
-                typed_values_with_indices::<PathBuf>(matches, id)
-                    .map(|(index, path)| (index, OptionEvent::FileList(delimiter, path.clone()))),
+                typed_values_with_indices::<ListSource>(matches, id).map(|(index, source)| {
+                    (index, OptionEvent::FileList(delimiter, source.clone()))
+                }),
             );
         }
         events.sort_by_key(|&(index, _)| index);
@@ -235,8 +233,8 @@ enum OptionEvent {
     /// Another option whose value is checked as soon as it is read, with its value
     Checked(CheckedOption, String),
     /// `--files[=FILE]` or `--files0[=FILE]`, with the delimiter of the names in the list
-    /// and the path of the list, `-` for standard input
-    FileList(Delimiter, PathBuf),
+    /// and where the list is read from
+    FileList(Delimiter, ListSource),
 }
 
 impl OptionEvent {
@@ -262,13 +260,8 @@ impl OptionEvent {
             Self::Memlimit(option, value) => parsed.limits.set_memlimit(*option, value)?,
             Self::Threads(value) => parsed.limits.set_threads(value)?,
             Self::Checked(option, value) => option.check(value)?,
-            Self::FileList(delimiter, path) => {
-                let list =
-                    NameList::open(path, *delimiter).map_err(|source| Error::OpenFileList {
-                        path: path.clone(),
-                        source: IoErrorNoCode::new(source),
-                    })?;
-                parsed.file_list = Some(list);
+            Self::FileList(delimiter, source) => {
+                parsed.file_list = Some(NameList::open(source, *delimiter)?);
             }
         }
         Ok(())

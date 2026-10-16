@@ -525,7 +525,7 @@ add_test!(files_accepts_non_utf8_paths, async {
     std::fs::write(&list_path, &list_content).unwrap();
 
     let output = fixture
-        .run_cargo("xz", &["--files", &list_path, "-k"])
+        .run_cargo("xz", &[&format!("--files={list_path}"), "-k"])
         .await;
     assert!(
         output.status.success(),
@@ -553,7 +553,7 @@ add_test!(files0_accepts_non_utf8_paths, async {
     stdin.push(0);
 
     let output = fixture
-        .run_with_stdin_raw(BinaryType::cargo("xz"), &["--files0=-", "-k"], &stdin)
+        .run_with_stdin_raw(BinaryType::cargo("xz"), &["--files0", "-k"], &stdin)
         .await;
     assert!(
         output.status.success(),

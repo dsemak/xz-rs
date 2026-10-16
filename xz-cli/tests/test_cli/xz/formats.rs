@@ -683,7 +683,11 @@ add_test!(raw_format_files_requires_suffix, async {
     let output = fixture
         .run_cargo(
             "xz",
-            &["--format=raw", "--lzma1=preset=0", "--files", &list_path],
+            &[
+                "--format=raw",
+                "--lzma1=preset=0",
+                &format!("--files={list_path}"),
+            ],
         )
         .await;
     assert!(!output.status.success());
@@ -712,8 +716,7 @@ add_test!(raw_format_files_accepts_suffix, async {
                 "--format=raw",
                 "--lzma1=preset=0",
                 "--suffix=.foo",
-                "--files",
-                &list_path,
+                &format!("--files={list_path}"),
             ],
         )
         .await;
@@ -739,7 +742,11 @@ add_test!(raw_format_files0_requires_suffix, async {
     let output = fixture
         .run_cargo(
             "xz",
-            &["--format=raw", "--lzma1=preset=0", "--files0", &list_path],
+            &[
+                "--format=raw",
+                "--lzma1=preset=0",
+                &format!("--files0={list_path}"),
+            ],
         )
         .await;
     assert!(!output.status.success());
@@ -771,8 +778,7 @@ add_test!(raw_format_files0_accepts_suffix, async {
                 "--format=raw",
                 "--lzma1=preset=0",
                 "--suffix=.foo",
-                "--files0",
-                &list_path,
+                &format!("--files0={list_path}"),
             ],
         )
         .await;

@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use clap::builder::{OsStringValueParser, TypedValueParser};
 use clap::{Args, CommandFactory, FromArgMatches, Parser};
 
-use xz_cli::argfiles::NameList;
+use xz_cli::argfiles::{ListSource, NameList, STDIN_LIST_ARG};
 use xz_cli::{
     parse_block_list, parse_block_size, parse_check, parse_flush_timeout, parse_format, CliConfig,
     Error, OperationMode, OrderedOptions, ParsedOptions, PRESET_IDS,
@@ -200,22 +200,24 @@ pub struct XzOpts {
         long = "files",
         value_name = "FILE",
         num_args = 0..=1,
-        default_missing_value = "-",
-        value_parser = list_path_parser(),
+        require_equals = true,
+        default_missing_value = STDIN_LIST_ARG,
+        value_parser = list_source_parser(),
         conflicts_with = "files0_from_file"
     )]
-    pub files_from_file: Option<PathBuf>,
+    pub files_from_file: Option<ListSource>,
 
     /// Read filenames from file (null-terminated)
     #[arg(
         long = "files0",
         value_name = "FILE",
         num_args = 0..=1,
-        default_missing_value = "-",
-        value_parser = list_path_parser(),
+        require_equals = true,
+        default_missing_value = STDIN_LIST_ARG,
+        value_parser = list_source_parser(),
         conflicts_with = "files_from_file"
     )]
-    pub files0_from_file: Option<PathBuf>,
+    pub files0_from_file: Option<ListSource>,
 
     /// Machine-readable output
     #[arg(long = "robot")]
@@ -530,12 +532,14 @@ fn parse_last<T>(
     Ok(last)
 }
 
-/// Returns the parser of the path of the list given with `--files` or `--files0`.
+/// Returns the parser of the source of the list given with `--files` or `--files0`.
 ///
-/// Unlike clap's default parser of paths, it accepts an empty path, so that like upstream
+/// Like upstream, which declares these options with an optional argument, the list is read
+/// from standard input only if no `=FILE` is given, so `--files=-` names a file. Unlike
+/// clap's default parser of paths, it accepts an empty path, so that like upstream
 /// `--files=` fails to open the list instead of being a usage error.
-fn list_path_parser() -> impl TypedValueParser<Value = PathBuf> {
-    OsStringValueParser::new().map(PathBuf::from)
+fn list_source_parser() -> impl TypedValueParser<Value = ListSource> {
+    OsStringValueParser::new().map(ListSource::from_arg)
 }
 
 #[cfg(test)]

@@ -663,7 +663,7 @@ pub enum Error {
     ListModeStdinUnsupported,
 
     /// Standard input was named as an input file while the names of the input files are read
-    /// from it (`--files` or `--files0` without a file name or with `-`).
+    /// from it (`--files` or `--files0` without `=FILE`).
     #[error("Cannot read data from standard input when reading filenames from standard input")]
     StdinUsedForFileList,
 
@@ -717,6 +717,18 @@ pub enum Error {
         #[source]
         source: IoErrorNoCode,
     },
+
+    /// The last name in the list of input file names given with `--files` or `--files0`
+    /// is not terminated
+    #[error("Unexpected end of input when reading filenames")]
+    FileListUnterminated,
+
+    /// The list of input file names given with `--files` contains a NUL byte
+    #[error(
+        "Null character found when reading filenames; maybe you meant to use '--files0' \
+         instead of '--files'?"
+    )]
+    FileListNulCharacter,
 
     /// Failed to write the compressed or decompressed data to stdout, which is reported
     /// about `(stdout)` like upstream `xz` does

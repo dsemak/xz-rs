@@ -349,7 +349,7 @@ add_test!(files_option_reads_list_from_file, async {
     fs::write(&list_path, format!("{path1}\n{path2}\n")).unwrap();
 
     let output = fixture
-        .run_cargo("xz", &["--files", &list_path, "-k"])
+        .run_cargo("xz", &[&format!("--files={list_path}"), "-k"])
         .await;
     assert!(output.status.success());
 
@@ -409,7 +409,7 @@ add_test!(files0_option_reads_list_from_file, async {
     fs::write(&list_path, list_bytes).unwrap();
 
     let output = fixture
-        .run_cargo("xz", &["--files0", &list_path, "-k"])
+        .run_cargo("xz", &[&format!("--files0={list_path}"), "-k"])
         .await;
     assert!(output.status.success());
 
@@ -507,6 +507,7 @@ fn dash_in_file_list_is_a_file_name() {
 
 /// Like upstream, standard input named with `-` on the command line is refused if the list
 /// given with `--files` or `--files0` is read from it, and the other files are processed.
+/// The list is read from standard input only if the option is given without `=FILE`.
 #[test]
 fn stdin_is_refused_when_file_list_is_read_from_it() {
     let dir = tempfile::tempdir().unwrap();
@@ -514,9 +515,13 @@ fn stdin_is_refused_when_file_list_is_read_from_it() {
     let refused = "xz: Cannot read data from standard input when reading filenames from \
                    standard input\n";
 
+    // Like upstream, which declares the options with an optional argument, a `-` after them
+    // is not their value.
     for (args, list) in [
         (&["-c", "-", "--files"][..], &b"file\n"[..]),
         (&["-c", "-", "--files0"][..], &b"file\0"[..]),
+        (&["-c", "--files", "-"][..], &b"file\n"[..]),
+        (&["-c", "--files0", "-"][..], &b"file\0"[..]),
     ] {
         let output = run_xz_in(dir.path(), args, list);
         assert_eq!(output.status.code(), Some(1), "{args:?}");
@@ -541,6 +546,111 @@ fn stdin_is_refused_when_file_list_is_read_from_it() {
     assert!(output.stderr.is_empty());
     let decompressed = run_xz_in(dir.path(), &["-dc"], &output.stdout);
     assert_eq!(decompressed.stdout, SAMPLE_TEXT.repeat(2).as_bytes());
+}
+
+/// Like upstream, `--files=-` and `--files0=-` read the list from a file named `-`, so
+/// standard input may be named with `-` on the command line.
+#[test]
+fn file_list_named_dash_is_a_file() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("file"), SAMPLE_TEXT).unwrap();
+
+    for (args, list) in [
+        (&["-c", "--files=-", "-"][..], &b"file\n"[..]),
+        (&["-c", "--files0=-", "-"][..], &b"file\0"[..]),
+    ] {
+        std::fs::write(dir.path().join("-"), list).unwrap();
+        let output = run_xz_in(dir.path(), args, SAMPLE_TEXT.as_bytes());
+        assert_eq!(output.status.code(), Some(0), "{args:?}");
+        assert!(output.stderr.is_empty(), "{args:?}");
+        let decompressed = run_xz_in(dir.path(), &["-dc"], &output.stdout);
+        assert_eq!(
+            decompressed.stdout,
+            SAMPLE_TEXT.repeat(2).as_bytes(),
+            "{args:?}"
+        );
+    }
+}
+
+/// Like upstream, which reads one name at a time from the list given with `--files` or
+/// `--files0`, a last name that isn't terminated is reported after the names before it are
+/// processed, and is not processed.
+#[test]
+fn unterminated_last_name_in_file_list_is_an_error() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a"), SAMPLE_TEXT).unwrap();
+    std::fs::write(dir.path().join("b"), b"not processed").unwrap();
+    std::fs::write(dir.path().join("list"), b"a\n\nb").unwrap();
+    std::fs::write(dir.path().join("list0"), b"a\0b\n").unwrap();
+
+    for (args, list, stderr) in [
+        (
+            &["-c", "--files=list"][..],
+            &b""[..],
+            "xz: list: Unexpected end of input when reading filenames\n",
+        ),
+        (
+            &["-c", "--files0=list0"],
+            b"",
+            "xz: list0: Unexpected end of input when reading filenames\n",
+        ),
+        (
+            &["-c", "--files"],
+            b"a\nb",
+            "xz: (stdin): Unexpected end of input when reading filenames\n",
+        ),
+        (
+            &["-c", "--files0"],
+            b"a\0b",
+            "xz: (stdin): Unexpected end of input when reading filenames\n",
+        ),
+    ] {
+        let output = run_xz_in(dir.path(), args, list);
+        assert_eq!(output.status.code(), Some(1), "{args:?}");
+        assert_eq!(String::from_utf8_lossy(&output.stderr), stderr, "{args:?}");
+        let decompressed = run_xz_in(dir.path(), &["-dc"], &output.stdout);
+        assert_eq!(decompressed.stdout, SAMPLE_TEXT.as_bytes(), "{args:?}");
+    }
+
+    // The names before it are listed with `--list`.
+    let output = run_xz_in(dir.path(), &["-k", "a"], b"");
+    assert_eq!(output.status.code(), Some(0));
+    let output = run_xz_in(dir.path(), &["-l", "--files"], b"a.xz\nb.xz");
+    assert_eq!(output.status.code(), Some(1));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("a.xz"), "{stdout}");
+    assert!(!stdout.contains("b.xz"), "{stdout}");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        "xz: (stdin): Unexpected end of input when reading filenames\n"
+    );
+}
+
+/// Like upstream, a NUL byte in the list given with `--files` ends the list with an error
+/// that suggests `--files0`, after the names before it are processed.
+#[test]
+fn nul_byte_in_files_list_is_an_error() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a"), SAMPLE_TEXT).unwrap();
+    std::fs::write(dir.path().join("b"), b"not processed").unwrap();
+    std::fs::write(dir.path().join("list"), b"a\nb\0\nb\n").unwrap();
+    let suggestion = "Null character found when reading filenames; maybe you meant to use \
+                      '--files0' instead of '--files'?\n";
+
+    for (args, list, file) in [
+        (&["-c", "--files=list"][..], &b""[..], "list"),
+        (&["-c", "--files"], b"a\nb\0\nb\n", "(stdin)"),
+    ] {
+        let output = run_xz_in(dir.path(), args, list);
+        assert_eq!(output.status.code(), Some(1), "{args:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&output.stderr),
+            format!("xz: {file}: {suggestion}"),
+            "{args:?}"
+        );
+        let decompressed = run_xz_in(dir.path(), &["-dc"], &output.stdout);
+        assert_eq!(decompressed.stdout, SAMPLE_TEXT.as_bytes(), "{args:?}");
+    }
 }
 
 /// Like upstream, standard input is not processed if no files are named on the command line

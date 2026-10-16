@@ -10,7 +10,7 @@ mod opts;
 
 use opts::XzOpts;
 
-use xz_cli::argfiles::NameList;
+use xz_cli::argfiles::{NameList, Names};
 use xz_cli::{
     check_compressed_output, check_compression_settings, exit_if_signaled,
     format_diagnostic_for_stderr, format_option_error, install_signal_handlers, print_usage_error,
@@ -84,7 +84,7 @@ fn main() {
         process::exit(1);
     }
 
-    let report = run_cli_with_listed_files(&opts.files, listed.as_ref(), &config, PROGRAM_NAME);
+    let report = run_cli_with_listed_files(&opts.files, listed, &config, PROGRAM_NAME);
     for diagnostic in &report.diagnostics {
         if let Some(msg) = format_diagnostic_for_stderr(config.quiet, diagnostic) {
             eprintln!("{msg}");
@@ -137,10 +137,7 @@ fn exit_with_error(config: &CliConfig, diagnostic: &Diagnostic) -> ! {
 fn read_name_list(name_list: NameList) -> std::result::Result<ListedFiles, Diagnostic> {
     let path = name_list.path().map(Path::to_path_buf);
     match name_list.read() {
-        Ok(names) => Ok(ListedFiles {
-            names,
-            from_stdin: path.is_none(),
-        }),
+        Ok(Names { names, error }) => Ok(ListedFiles { names, path, error }),
         Err(source) => Err(Diagnostic::new(
             DiagnosticCause::Error(Error::ReadFileList {
                 source: IoErrorNoCode::new(source),
