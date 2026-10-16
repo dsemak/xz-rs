@@ -504,6 +504,11 @@ pub enum Error {
     #[error("--list does not support reading from standard input")]
     ListModeStdinUnsupported,
 
+    /// Standard input was named as an input file while the names of the input files are read
+    /// from it (`--files` or `--files0` without a file name or with `-`).
+    #[error("Cannot read data from standard input when reading filenames from standard input")]
+    StdinUsedForFileList,
+
     /// Compressed data would be written to standard output, which is a terminal.
     #[error("Compressed data cannot be written to a terminal")]
     CompressedOutputToTerminal,
@@ -550,6 +555,7 @@ impl Error {
         matches!(
             self,
             Error::ListModeStdinUnsupported
+                | Error::StdinUsedForFileList
                 | Error::MemlimitTooLow { .. }
                 | Error::CompressedOutputToTerminal
                 | Error::CompressedInputFromTerminal

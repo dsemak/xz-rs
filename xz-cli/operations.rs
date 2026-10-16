@@ -25,7 +25,6 @@ use crate::error::{DiagnosticCause, Error, IoErrorNoCode, Result, Warning};
 use crate::format::list::{self, ListOutputContext, ListSummary};
 use crate::lzma1::parse_lzma1_options;
 use crate::signals;
-use crate::terminal::check_stdin_processing;
 use crate::utils::bytes::round_up_to_mib;
 
 /// Resolve the output container format for compression.
@@ -864,7 +863,6 @@ pub fn list_file(input_path: &Path, config: &CliConfig) -> Result<()> {
 ///
 /// Returns an error if:
 ///
-/// - The input is standard input (which is refused even sooner if it is a terminal)
 /// - The file cannot be opened or read
 /// - The file is not a valid XZ file
 /// - Memory limit is exceeded during analysis
@@ -874,12 +872,6 @@ pub fn list_file_with_context(
     config: &CliConfig,
     ctx: ListOutputContext,
 ) -> Result<ListSummary> {
-    if input_path.as_os_str().is_empty() || input_path == Path::new("-") {
-        // Like upstream, reading compressed data from a terminal is refused first.
-        check_stdin_processing(config)?;
-        return Err(DiagnosticCause::from(Error::ListModeStdinUnsupported));
-    }
-
     let mut file = crate::io::open_input_file(input_path, config)?;
 
     // Extract file info

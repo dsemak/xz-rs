@@ -3,7 +3,7 @@
 //! A modern Rust implementation of the xz compression utility, compatible with
 //! the original xz but with improved performance and user experience.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process;
 
 mod opts;
@@ -14,7 +14,7 @@ use xz_cli::argfiles::{Delimiter, FileList};
 use xz_cli::{
     check_compressed_output, check_compression_settings, exit_if_signaled,
     format_diagnostic_for_stderr, install_signal_handlers, print_usage_error,
-    restore_default_sigpipe, run_cli, OperationMode,
+    restore_default_sigpipe, run_cli_with_listed_files, ListedFiles, OperationMode,
 };
 use xz_cli::{CliConfig, Diagnostic, DiagnosticCause, Error, IoErrorNoCode};
 
@@ -54,13 +54,10 @@ fn main() {
         process::exit(1);
     }
 
-    let mut files = opts.files.clone();
-    if let Some(name_list) = name_list {
-        match name_list.read() {
-            Ok(names) => files.extend(names),
-            Err(diagnostic) => exit_with_error(&config, &diagnostic),
-        }
-    }
+    let listed = name_list.map(|name_list| match name_list.read() {
+        Ok(listed) => listed,
+        Err(diagnostic) => exit_with_error(&config, &diagnostic),
+    });
 
     // Like upstream, signals are not handled in --list mode, which creates no files, so a
     // closed pipe on stdout terminates xz.
@@ -73,7 +70,7 @@ fn main() {
         process::exit(1);
     }
 
-    let report = run_cli(&files, &config, PROGRAM_NAME);
+    let report = run_cli_with_listed_files(&opts.files, listed.as_ref(), &config, PROGRAM_NAME);
     for diagnostic in &report.diagnostics {
         if let Some(msg) = format_diagnostic_for_stderr(config.quiet, diagnostic) {
             eprintln!("{msg}");
@@ -126,11 +123,15 @@ impl<'a> NameList<'a> {
     }
 
     /// Reads the names in the list.
-    fn read(self) -> std::result::Result<Vec<PathBuf>, Diagnostic> {
+    fn read(self) -> std::result::Result<ListedFiles, Diagnostic> {
         let path = self.path;
-        self.source
-            .read(self.delimiter)
-            .map_err(|err| list_error(err, path))
+        match self.source.read(self.delimiter) {
+            Ok(names) => Ok(ListedFiles {
+                names,
+                from_stdin: path.is_none(),
+            }),
+            Err(err) => Err(list_error(err, path)),
+        }
     }
 }
 

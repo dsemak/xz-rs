@@ -233,6 +233,29 @@ fn compressing_stdin_to_terminal_is_skipped() {
     assert!(dir.path().join("file.xz").exists());
 }
 
+/// Like upstream, a terminal as standard output is refused before standard input is refused
+/// for being the source of the list of file names.
+#[test]
+fn compressing_stdin_to_terminal_is_refused_before_file_list_conflict() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("file"), SAMPLE_TEXT).unwrap();
+    let pty = Pty::open();
+
+    let output = run(
+        "xz",
+        &["-k", "-", "file", "--files"],
+        dir.path(),
+        Stdio::null(),
+        Some(pty.stdio()),
+    );
+    assert_eq!(output.code, Some(1));
+    assert_eq!(
+        output.stderr,
+        "xz: Compressed data cannot be written to a terminal\n"
+    );
+    assert!(dir.path().join("file.xz").exists());
+}
+
 /// Like upstream, decompressing, testing and listing standard input that is a terminal is
 /// refused, but other files are processed and output is written to a terminal.
 #[test]

@@ -1,3 +1,7 @@
+use std::io::{ErrorKind, Write};
+use std::path::Path;
+use std::process::{self, Command, Stdio};
+
 use crate::add_test;
 use crate::common::{
     assert_generated_roundtrip, generate_random_data, generated_abc, generated_random,
@@ -381,6 +385,140 @@ add_test!(files0_option_reads_list_from_stdin, async {
     assert!(fixture.file_exists(&format!("{FILE_1}.xz")));
     assert!(fixture.file_exists(&format!("{FILE_2}.xz")));
 });
+
+/// Runs our `xz` with `args` in `dir`, writing `stdin` to its standard input, and returns its
+/// exit status and output.
+///
+/// All of `stdin` is written before the output is read, so the input and the output must be
+/// small enough to fit in a pipe buffer.
+fn run_xz_in(dir: &Path, args: &[&str], stdin: &[u8]) -> process::Output {
+    let mut child = Command::new(BinaryType::cargo("xz").get_path())
+        .args(args)
+        .current_dir(dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut child_stdin = child.stdin.take().unwrap();
+    // xz may exit without reading its standard input.
+    if let Err(err) = child_stdin.write_all(stdin) {
+        assert_eq!(err.kind(), ErrorKind::BrokenPipe, "{err}");
+    }
+    drop(child_stdin);
+    child.wait_with_output().unwrap()
+}
+
+/// Like upstream, a `-` read from the list given with `--files` or `--files0` names a file,
+/// unlike on the command line, where it stands for standard input.
+#[test]
+fn dash_in_file_list_is_a_file_name() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("-"), SAMPLE_TEXT).unwrap();
+
+    for (args, list) in [
+        (&["--files", "-c"][..], &b"-\n"[..]),
+        (&["--files0", "-c"][..], &b"-\0"[..]),
+    ] {
+        let output = run_xz_in(dir.path(), args, list);
+        assert_eq!(output.status.code(), Some(0), "{args:?}");
+        assert!(output.stderr.is_empty(), "{args:?}");
+        let decompressed = run_xz_in(dir.path(), &["-dc"], &output.stdout);
+        assert_eq!(decompressed.stdout, SAMPLE_TEXT.as_bytes(), "{args:?}");
+    }
+
+    // Standard input is not read even though the list is not read from it.
+    std::fs::write(dir.path().join("list"), b"-\n").unwrap();
+    let output = run_xz_in(dir.path(), &["-k", "--files=list"], b"standard input");
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stdout.is_empty());
+    assert!(output.stderr.is_empty());
+    let decompressed = run_xz_in(dir.path(), &["-dc", "--", "-.xz"], b"");
+    assert_eq!(decompressed.stdout, SAMPLE_TEXT.as_bytes());
+
+    std::fs::remove_file(dir.path().join("-")).unwrap();
+    let output = run_xz_in(dir.path(), &["--files", "-c"], b"-\n");
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        "xz: -: No such file or directory\n"
+    );
+}
+
+/// Like upstream, standard input named with `-` on the command line is refused if the list
+/// given with `--files` or `--files0` is read from it, and the other files are processed.
+#[test]
+fn stdin_is_refused_when_file_list_is_read_from_it() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("file"), SAMPLE_TEXT).unwrap();
+    let refused = "xz: Cannot read data from standard input when reading filenames from \
+                   standard input\n";
+
+    for (args, list) in [
+        (&["-c", "-", "--files"][..], &b"file\n"[..]),
+        (&["-c", "-", "--files0"][..], &b"file\0"[..]),
+    ] {
+        let output = run_xz_in(dir.path(), args, list);
+        assert_eq!(output.status.code(), Some(1), "{args:?}");
+        assert_eq!(String::from_utf8_lossy(&output.stderr), refused, "{args:?}");
+        let decompressed = run_xz_in(dir.path(), &["-dc"], &output.stdout);
+        assert_eq!(decompressed.stdout, SAMPLE_TEXT.as_bytes(), "{args:?}");
+    }
+
+    let output = run_xz_in(dir.path(), &["-l", "-", "--files"], b"");
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    assert_eq!(String::from_utf8_lossy(&output.stderr), refused);
+
+    // Standard input may be used if the list is read from a file.
+    std::fs::write(dir.path().join("list"), b"file\n").unwrap();
+    let output = run_xz_in(
+        dir.path(),
+        &["-c", "-", "--files=list"],
+        SAMPLE_TEXT.as_bytes(),
+    );
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stderr.is_empty());
+    let decompressed = run_xz_in(dir.path(), &["-dc"], &output.stdout);
+    assert_eq!(decompressed.stdout, SAMPLE_TEXT.repeat(2).as_bytes());
+}
+
+/// Like upstream, standard input is not processed if no files are named on the command line
+/// but a list is given with `--files` or `--files0`, even if the list is empty.
+#[test]
+fn stdin_is_not_read_with_empty_file_list() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("list"), b"").unwrap();
+
+    for args in [
+        &["-c", "--files=list"][..],
+        &["-c", "--files0=list"][..],
+        &["-l", "--files=list"][..],
+    ] {
+        let output = run_xz_in(dir.path(), args, SAMPLE_TEXT.as_bytes());
+        assert_eq!(output.status.code(), Some(0), "{args:?}");
+        assert!(output.stdout.is_empty(), "{args:?}");
+        assert!(output.stderr.is_empty(), "{args:?}");
+    }
+}
+
+/// Like upstream, diagnostics about standard input named with `-` on the command line name
+/// it `(stdin)`.
+#[test]
+fn stdin_operand_is_named_stdin_in_diagnostics() {
+    let dir = tempfile::tempdir().unwrap();
+
+    for args in [&["-dc"][..], &["-dc", "-"][..]] {
+        let output = run_xz_in(dir.path(), args, b"not compressed");
+        assert_eq!(output.status.code(), Some(1), "{args:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&output.stderr),
+            "xz: (stdin): File format not recognized\n",
+            "{args:?}"
+        );
+    }
+}
 
 // Test -e (extreme) option
 add_test!(extreme_option, async {

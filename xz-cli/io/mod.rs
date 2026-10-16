@@ -206,10 +206,7 @@ pub fn open_input(path: &Path) -> Result<Box<dyn io::Read>> {
     let path = (!path.as_os_str().is_empty() && path != Path::new("-")).then_some(path);
 
     let Some(path) = path else {
-        return Ok(Box::new(io::BufReader::with_capacity(
-            DEFAULT_BUFFER_SIZE,
-            AbortOnSignal::new(io::stdin()),
-        )));
+        return Ok(open_stdin());
     };
 
     let file = File::open(path).map_err(|source| {
@@ -222,6 +219,17 @@ pub fn open_input(path: &Path) -> Result<Box<dyn io::Read>> {
         DEFAULT_BUFFER_SIZE,
         AbortOnSignal::new(file),
     )))
+}
+
+/// Returns a buffered reader of stdin.
+///
+/// Reading fails once a signal that aborts the operation has been caught (see
+/// [`crate::install_signal_handlers`]).
+pub(crate) fn open_stdin() -> Box<dyn io::Read> {
+    Box::new(io::BufReader::with_capacity(
+        DEFAULT_BUFFER_SIZE,
+        AbortOnSignal::new(io::stdin()),
+    ))
 }
 
 /// Opens a named input file, rejecting inputs that upstream xz skips.

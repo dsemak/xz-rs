@@ -11,7 +11,7 @@ use crate::error::{
 };
 use crate::format::list::{print_list_totals, ListOutputContext, ListSummary};
 use crate::io::{
-    generate_output_filename, open_input, open_input_file, open_output, FileIdentity, OutputFile,
+    generate_output_filename, open_input_file, open_output, open_stdin, FileIdentity, OutputFile,
 };
 use crate::operations::{
     compress_file, decompress_file_with_warnings, list_file, list_file_with_context,
@@ -22,6 +22,59 @@ use crate::terminal::check_stdin_processing;
 /// Returns `true` if the input path is stdin.
 fn is_stdin_path(input_path: &Path) -> bool {
     input_path.as_os_str().is_empty() || input_path == Path::new("-")
+}
+
+/// An input to process.
+#[derive(Debug, Clone, Copy)]
+struct Input<'a> {
+    /// Name of the input: the path of the file, or `-` or an empty path for stdin
+    path: &'a Path,
+    /// Whether the input is stdin
+    is_stdin: bool,
+}
+
+impl<'a> Input<'a> {
+    /// Returns stdin, processed when no input files are named.
+    fn stdin() -> Self {
+        Self {
+            path: Path::new(""),
+            is_stdin: true,
+        }
+    }
+
+    /// Returns the input named on the command line, where `-` stands for stdin. So does an
+    /// empty path, which [`process_file`] accepts for stdin; upstream `xz` skips an empty
+    /// file name, which the command line parser rejects.
+    fn operand(path: &'a Path) -> Self {
+        Self {
+            path,
+            is_stdin: is_stdin_path(path),
+        }
+    }
+
+    /// Returns the input named in a list given with `--files` or `--files0`. Like upstream,
+    /// the name is taken literally, so `-` is a file name like any other.
+    fn listed(path: &'a Path) -> Self {
+        Self {
+            path,
+            is_stdin: false,
+        }
+    }
+
+    /// Returns the file to attribute diagnostics to, or `None` for stdin.
+    fn file(self) -> Option<&'a Path> {
+        (!self.is_stdin).then_some(self.path)
+    }
+}
+
+/// Input file names read from a list given with `--files` or `--files0`.
+#[derive(Debug, Clone, Default)]
+pub struct ListedFiles {
+    /// The names in the list, in order. Unlike on the command line, `-` is a file name like
+    /// any other.
+    pub names: Vec<PathBuf>,
+    /// Whether the list is read from stdin, which then cannot be processed as an input.
+    pub from_stdin: bool,
 }
 
 /// Processes a single file according to the CLI configuration.
@@ -75,7 +128,7 @@ fn is_stdin_path(input_path: &Path) -> bool {
 /// [`run_cli`] reports them too.
 pub fn process_file(input_path: &Path, config: &CliConfig) -> Result<Vec<Warning>> {
     let mut warnings = Vec::new();
-    match process_file_with_warnings(input_path, config, &mut warnings) {
+    match process_file_with_warnings(Input::operand(input_path), config, &mut warnings) {
         Ok(()) => Ok(warnings),
         Err(failure) => Err(failure.error),
     }
@@ -88,11 +141,14 @@ pub fn process_file(input_path: &Path, config: &CliConfig) -> Result<Vec<Warning
 /// Returns the error that made processing fail, together with warnings that upstream xz
 /// reports after the error.
 fn process_file_with_warnings(
-    input_path: &Path,
+    input: Input<'_>,
     config: &CliConfig,
     warnings: &mut Vec<Warning>,
 ) -> std::result::Result<(), FileFailure> {
-    let is_stdin = is_stdin_path(input_path);
+    let Input {
+        path: input_path,
+        is_stdin,
+    } = input;
 
     // Like upstream, this is checked before anything else when processing standard input.
     if is_stdin {
@@ -183,10 +239,10 @@ fn process_file_with_warnings(
             DEFAULT_BUFFER_SIZE,
             AbortOnSignal::new(file),
         )),
-        None => open_input(input_path)?,
+        None => open_stdin(),
     };
 
-    let result = run_operation(input, output, input_path, config, warnings);
+    let result = run_operation(input, output, input_path, is_stdin, config, warnings);
 
     // Like upstream, completing the output and removing the input is not interrupted by
     // signals. A signal caught meanwhile is handled after this file.
@@ -252,6 +308,7 @@ fn run_operation(
     input: Box<dyn io::Read>,
     output: &mut dyn io::Write,
     input_path: &Path,
+    is_stdin: bool,
     config: &CliConfig,
     warnings: &mut Vec<Warning>,
 ) -> Result<()> {
@@ -275,6 +332,9 @@ fn run_operation(
                     eprintln!("Test successful: {display}");
                 }
             }
+        }
+        OperationMode::List if is_stdin => {
+            return Err(DiagnosticCause::from(Error::ListModeStdinUnsupported));
         }
         OperationMode::List => {
             list_file(input_path, config)?;
@@ -360,7 +420,8 @@ pub fn parse_memory_limit(s: &str) -> Result<u64> {
 ///
 /// # Parameters
 ///
-/// * `files` - Slice of input file paths to list
+/// * `inputs` - Inputs to list, where stdin is refused (see [`refuse_stdin`])
+/// * `names_from_stdin` - Whether the names of input files are read from stdin
 /// * `config` - CLI configuration
 /// * `program` - Program name for error messages
 ///
@@ -371,14 +432,19 @@ pub fn parse_memory_limit(s: &str) -> Result<u64> {
 /// files are still listed if writing to standard output fails, e.g. with a broken pipe if
 /// `SIGPIPE` is ignored. The first such failure is reported once at the end, and only if no
 /// other error has been reported.
-fn process_list_files(files: &[PathBuf], config: &CliConfig, program: &str) -> Report {
+fn process_list_files(
+    inputs: &[Input<'_>],
+    names_from_stdin: bool,
+    config: &CliConfig,
+    program: &str,
+) -> Report {
     let mut report = Report::default();
-    let total = files.len();
+    let total = inputs.len();
     let mut header_printed = false;
     let mut totals = ListSummary::default();
     let mut stdout_error = None;
 
-    for (idx, file) in files.iter().enumerate() {
+    for (idx, input) in inputs.iter().enumerate() {
         let ctx = ListOutputContext {
             file_index: idx + 1,
             file_count: total,
@@ -386,7 +452,17 @@ fn process_list_files(files: &[PathBuf], config: &CliConfig, program: &str) -> R
         };
         header_printed |= ctx.print_header;
 
-        match list_file_with_context(file, config, ctx) {
+        let result = if input.is_stdin {
+            let error = if names_from_stdin {
+                Error::StdinUsedForFileList
+            } else {
+                Error::ListModeStdinUnsupported
+            };
+            Err(refuse_stdin(config, error))
+        } else {
+            list_file_with_context(input.path, config, ctx)
+        };
+        match result {
             Ok(summary) => {
                 totals.stream_count += summary.stream_count;
                 totals.block_count += summary.block_count;
@@ -397,7 +473,7 @@ fn process_list_files(files: &[PathBuf], config: &CliConfig, program: &str) -> R
             Err(err) if is_stdout_write_error(&err) => {
                 stdout_error.get_or_insert(err);
             }
-            Err(err) => report.record(err, program, Some(file)),
+            Err(err) => report.record(err, program, input.file()),
         }
     }
 
@@ -427,24 +503,46 @@ fn process_list_files(files: &[PathBuf], config: &CliConfig, program: &str) -> R
 ///
 /// # Parameters
 ///
-/// * `files` - Slice of input file paths to process
+/// * `inputs` - Inputs to process
+/// * `names_from_stdin` - Whether the names of input files are read from stdin, which is then
+///   refused as an input (see [`refuse_stdin`])
 /// * `config` - CLI configuration
 /// * `program` - Program name for error messages
 ///
 /// # Returns
 ///
-/// Returns `Ok(())` if all files were processed successfully.
-fn process_files(files: &[PathBuf], config: &CliConfig, program: &str) -> Report {
+/// Returns the [`Report`] of processing the files.
+fn process_files(
+    inputs: &[Input<'_>],
+    names_from_stdin: bool,
+    config: &CliConfig,
+    program: &str,
+) -> Report {
     let mut report = Report::default();
-    for file in files {
+    for &input in inputs {
         if signals::user_abort() {
             break;
         }
-        if process_and_record(file, config, program, Some(file), &mut report).is_break() {
+        if input.is_stdin && names_from_stdin {
+            let cause = refuse_stdin(config, Error::StdinUsedForFileList);
+            report.record(cause, program, None);
+            continue;
+        }
+        if process_and_record(input, config, program, &mut report).is_break() {
             break;
         }
     }
     report
+}
+
+/// Returns the error with which stdin is refused as an input.
+///
+/// Like upstream, reading compressed data from a terminal or writing it to one is refused
+/// before `error` is reported.
+fn refuse_stdin(config: &CliConfig, error: Error) -> DiagnosticCause {
+    check_stdin_processing(config)
+        .err()
+        .unwrap_or_else(|| DiagnosticCause::from(error))
 }
 
 /// Processes one file with [`process_file`] and records its diagnostics in `report` in the
@@ -452,10 +550,9 @@ fn process_files(files: &[PathBuf], config: &CliConfig, program: &str) -> Report
 ///
 /// # Parameters
 ///
-/// * `input_path` - Path to the input file, or empty string to read from stdin
+/// * `input` - Input to process
 /// * `config` - CLI configuration
 /// * `program` - Program name for error messages
-/// * `file` - File to attribute the diagnostics to, or `None` for stdin
 /// * `report` - Report receiving the diagnostics
 ///
 /// # Returns
@@ -466,14 +563,14 @@ fn process_files(files: &[PathBuf], config: &CliConfig, program: &str) -> Report
 /// write caused by the signal, or a broken pipe that upstream doesn't report. Like upstream,
 /// warnings about removing the output file are still recorded after a signal.
 fn process_and_record(
-    input_path: &Path,
+    input: Input<'_>,
     config: &CliConfig,
     program: &str,
-    file: Option<&Path>,
     report: &mut Report,
 ) -> ControlFlow<()> {
+    let file = input.file();
     let mut warnings = Vec::new();
-    let result = process_file_with_warnings(input_path, config, &mut warnings);
+    let result = process_file_with_warnings(input, config, &mut warnings);
 
     for warning in warnings {
         report.record(DiagnosticCause::from(warning), program, file);
@@ -511,7 +608,8 @@ fn process_and_record(
 ///
 /// # Parameters
 ///
-/// * `files` - Slice of input file paths to process. Empty slice reads from stdin.
+/// * `files` - Slice of input file paths to process, where `-` stands for stdin. Empty slice
+///   reads from stdin.
 /// * `config` - CLI configuration specifying operation mode and options.
 /// * `program` - Program name to include in error messages (e.g., "xz", "unxz").
 ///
@@ -524,28 +622,34 @@ fn process_and_record(
 /// This function does not fail fast. It continues processing remaining files
 /// after per-file errors and aggregates the exit code like upstream `xz`.
 pub fn run_cli(files: &[PathBuf], config: &CliConfig, program: &str) -> Report {
-    let mut report = Report::default();
+    run_cli_with_listed_files(files, None, config, program)
+}
 
-    if config.mode == OperationMode::List && files.is_empty() {
-        // Like upstream, reading compressed data from a terminal is refused first.
-        let cause = check_stdin_processing(config)
-            .err()
-            .unwrap_or_else(|| DiagnosticCause::from(Error::ListModeStdinUnsupported));
-        report.record(cause, program, None);
-        report.status = ExitStatus::Error;
-        return report;
+/// Runs a CLI command like [`run_cli`] over the input files named on the command line and
+/// then over those named in `listed`, if any.
+///
+/// Like upstream `xz`, stdin is processed for each `-` named on the command line, or if no
+/// input files are named on the command line and no list is given. It is refused as an input
+/// if the list is read from it.
+pub fn run_cli_with_listed_files(
+    files: &[PathBuf],
+    listed: Option<&ListedFiles>,
+    config: &CliConfig,
+    program: &str,
+) -> Report {
+    let mut inputs: Vec<Input<'_>> = files.iter().map(|file| Input::operand(file)).collect();
+    match listed {
+        Some(listed) => inputs.extend(listed.names.iter().map(|name| Input::listed(name))),
+        None if files.is_empty() => inputs.push(Input::stdin()),
+        None => {}
     }
+    let names_from_stdin = listed.is_some_and(|listed| listed.from_stdin);
 
-    if files.is_empty() {
-        // A broken pipe ends processing anyway, as there is only one input.
-        let _ = process_and_record(Path::new(""), config, program, None, &mut report);
-    } else if config.mode == OperationMode::List {
-        report = process_list_files(files, config, program);
+    if config.mode == OperationMode::List {
+        process_list_files(&inputs, names_from_stdin, config, program)
     } else {
-        report = process_files(files, config, program);
+        process_files(&inputs, names_from_stdin, config, program)
     }
-
-    report
 }
 
 /// Returns `true` if writing to stdout having failed with a broken pipe is reported as an
