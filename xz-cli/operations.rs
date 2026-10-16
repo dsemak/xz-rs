@@ -716,16 +716,9 @@ fn build_raw_decompression_options(config: &CliConfig) -> Result<DecompressionOp
 }
 
 /// Returns the warnings about the Streams whose integrity check isn't supported counted in
-/// `unsupported_checks`, one per Stream like upstream, unless `--no-warn` is used, and resets
-/// the count.
-fn unsupported_check_warnings(
-    unsupported_checks: &AtomicUsize,
-    config: &CliConfig,
-) -> Vec<Warning> {
+/// `unsupported_checks`, one per Stream like upstream, and resets the count.
+fn unsupported_check_warnings(unsupported_checks: &AtomicUsize) -> Vec<Warning> {
     let count = unsupported_checks.swap(0, Ordering::Relaxed);
-    if config.no_warn {
-        return Vec::new();
-    }
     vec![Warning::UnsupportedCheck; count]
 }
 
@@ -816,7 +809,7 @@ pub(crate) fn start_decompression<R: io::Read>(
     let options = build_decompression_options(config, &unsupported_checks)?;
 
     let result = prepare_decompress(input, &options);
-    warnings.extend(unsupported_check_warnings(&unsupported_checks, config));
+    warnings.extend(unsupported_check_warnings(&unsupported_checks));
     let decompression = result
         .map_err(|e| diagnostic_from_core_error(e, |message| Error::Decompression { message }))?;
 
@@ -842,7 +835,7 @@ impl<R: io::Read> StartedDecompression<R> {
         warnings: &mut Vec<Warning>,
     ) -> Result<()> {
         let result = self.decompression.run(output);
-        warnings.extend(unsupported_check_warnings(&self.unsupported_checks, config));
+        warnings.extend(unsupported_check_warnings(&self.unsupported_checks));
         let outcome = result.map_err(|e| {
             diagnostic_from_core_error(e, |message| Error::Decompression { message })
         })?;

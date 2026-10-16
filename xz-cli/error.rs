@@ -533,6 +533,11 @@ pub enum Error {
         #[source]
         source: IoErrorNoCode,
     },
+
+    /// The input file is a directory, which upstream `xzdec` reports as an error when it
+    /// tries to read it, unlike `xz`, which skips it with a warning.
+    #[error("Error reading input file: Is a directory")]
+    ReadInputDirectory,
 }
 
 impl Error {

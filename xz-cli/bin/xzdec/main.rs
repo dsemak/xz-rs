@@ -9,9 +9,28 @@ mod opts;
 
 use opts::XzDecOpts;
 
-use xz_cli::{format_diagnostic_for_stderr, restore_default_sigpipe, run_cli};
+use xz_cli::{
+    format_diagnostic_for_stderr, restore_default_sigpipe, run_cli, Diagnostic, DiagnosticCause,
+    Error, ExitStatus, Warning,
+};
 
 const PROGRAM_NAME: &str = "xzdec";
+
+/// Converts a diagnostic of the shared pipeline into the one upstream `xzdec` reports, if any.
+///
+/// Upstream `xzdec` has no warnings: it doesn't ask liblzma to tell about integrity checks
+/// that it doesn't support, so Streams whose integrity check isn't verified aren't reported,
+/// and it fails to read a directory instead of skipping it.
+fn upstream_diagnostic(diagnostic: Diagnostic) -> Option<Diagnostic> {
+    match diagnostic.cause.as_warning() {
+        Some(Warning::UnsupportedCheck) => None,
+        Some(Warning::Directory) => Some(Diagnostic {
+            cause: DiagnosticCause::from(Error::ReadInputDirectory),
+            ..diagnostic
+        }),
+        _ => Some(diagnostic),
+    }
+}
 
 fn main() {
     let opts = XzDecOpts::parse();
@@ -19,12 +38,28 @@ fn main() {
     // Like upstream, signals are not handled, so a closed pipe on stdout terminates xzdec.
     restore_default_sigpipe();
     let report = run_cli(opts.files(), &config, PROGRAM_NAME);
-    for diagnostic in &report.diagnostics {
-        if let Some(msg) = format_diagnostic_for_stderr(config.quiet, diagnostic) {
+    // An error can be indicated without a diagnostic, e.g. for a broken pipe on Windows.
+    let mut status = if report.status == ExitStatus::Error {
+        ExitStatus::Error
+    } else {
+        ExitStatus::Ok
+    };
+    for diagnostic in report
+        .diagnostics
+        .into_iter()
+        .filter_map(upstream_diagnostic)
+    {
+        status.observe_cli_error(&diagnostic.cause);
+        if let Some(msg) = format_diagnostic_for_stderr(config.quiet, &diagnostic) {
             eprintln!("{msg}");
         }
     }
-    let code = report.status.code();
+    // Like upstream, the exit status 2 is never used: anything left that the shared pipeline
+    // treats as a warning is a failure.
+    if status == ExitStatus::Warning {
+        status = ExitStatus::Error;
+    }
+    let code = status.code();
     if code != 0 {
         process::exit(code);
     }

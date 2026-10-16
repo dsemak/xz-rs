@@ -72,7 +72,9 @@ impl XzDecOpts {
             stdout: true,
             verbose: false,
             quiet: self.quiet,
-            no_warn: true,
+            // Upstream xzdec has no warnings; main() reports those of the shared pipeline the
+            // way upstream does.
+            no_warn: false,
             level: None,
             threads: None,
             compression_memory_limit: None,

@@ -1,5 +1,5 @@
 use crate::add_test;
-use crate::common::{generate_random_data, BinaryType, Fixture};
+use crate::common::{generate_random_data, BinaryType, Fixture, Vector};
 use crate::MB;
 
 // Test xzdec with corrupted file
@@ -14,6 +14,49 @@ add_test!(corrupted_file, async {
     // Should fail gracefully
     let output = fixture.run_cargo("xzdec", &[&file_path]).await;
     assert!(!output.status.success());
+});
+
+// Test that, like upstream, xzdec decompresses a Stream whose integrity check isn't
+// supported without reporting it.
+add_test!(unsupported_check_is_not_reported, async {
+    let vector = Vector::bundled("unsupported-check.xz");
+    let mut fixture = Fixture::with_vector(&vector);
+    let vector_path = fixture.path(vector.name());
+
+    let output = fixture.run_cargo("xzdec", &[&vector_path]).await;
+    assert_eq!(output.status.code(), Some(0), "{}", output.stderr);
+    assert_eq!(output.stdout_raw.as_slice(), b"Hello\nWorld!\n");
+    assert!(output.stderr.is_empty(), "{}", output.stderr);
+});
+
+// Test that, like upstream, xzdec fails to read a directory instead of skipping it with a
+// warning, also with -q and -Q.
+add_test!(directory_is_an_error, async {
+    let mut fixture = Fixture::with_file("dummy.txt", b"dummy");
+    std::fs::create_dir(fixture.path("dir")).unwrap();
+    let dir = fixture.path("dir");
+
+    for args in [&[][..], &["-q"], &["-Q"], &["-q", "-Q"]] {
+        let mut argv = args.to_vec();
+        argv.push(dir.as_str());
+        let output = fixture.run_cargo("xzdec", &argv).await;
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "xzdec {args:?}: {}",
+            output.stderr
+        );
+        assert!(output.stdout_raw.is_empty());
+        assert_eq!(
+            output.stderr,
+            format!("xzdec: {dir}: Error reading input file: Is a directory\n"),
+            "xzdec {args:?}"
+        );
+    }
+
+    let output = fixture.run_cargo("xzdec", &["-qq", &dir]).await;
+    assert_eq!(output.status.code(), Some(1), "{}", output.stderr);
+    assert!(output.stderr.is_empty(), "{}", output.stderr);
 });
 
 // Test xzdec with non-existent file

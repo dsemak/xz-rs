@@ -801,7 +801,9 @@ const BAD_CRC32_CHECK_XZ: &[u8] =
     include_bytes!("../lzma-safe/liblzma-sys/xz/tests/files/bad-1-check-crc32.xz");
 
 /// Test that decompressing warns once per Stream whose integrity check isn't supported,
-/// except with `--ignore-check` and `--no-warn`, and only about the decoded Streams.
+/// except with `--ignore-check`, and only about the decoded Streams. Like upstream,
+/// `--no-warn` doesn't hide the warnings: it only keeps them from affecting the exit status,
+/// which `run_cli_with_listed_files` takes care of.
 #[test]
 fn decompress_warns_once_per_unsupported_check_stream() {
     let input = [UNSUPPORTED_CHECK_XZ, UNSUPPORTED_CHECK_XZ].concat();
@@ -826,7 +828,7 @@ fn decompress_warns_once_per_unsupported_check_stream() {
                 no_warn: true,
                 ..Default::default()
             },
-            0,
+            2,
         ),
     ];
 

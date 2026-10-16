@@ -295,6 +295,26 @@ add_test!(
     }
 );
 
+// Test that `-Q` alone keeps the unsupported-check warning from affecting the exit status
+// but still reports it, like upstream.
+add_test!(unsupported_xz_integrity_check_no_warn_still_warns, async {
+    let vector = Vector::bundled("unsupported-check.xz");
+    let mut fixture = Fixture::with_vector(&vector);
+    let vector_path = fixture.path(vector.name());
+    let output = fixture
+        .run_cargo("xz", &["-d", "-c", "-Q", &vector_path])
+        .await;
+    assert_eq!(output.status.code(), Some(0), "{}", output.stderr);
+    assert_eq!(output.stdout_raw.as_slice(), HELLO_WORLD);
+    assert!(
+        output
+            .stderr
+            .contains("Unsupported type of integrity check"),
+        "expected unsupported integrity check warning: {}",
+        output.stderr,
+    );
+});
+
 /// Warning that upstream `xz` reports for every Stream whose integrity check isn't supported.
 const UNSUPPORTED_CHECK_WARNING: &str =
     "(stdin): Unsupported type of integrity check; not verifying file integrity";

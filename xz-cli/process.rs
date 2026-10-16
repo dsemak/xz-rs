@@ -687,11 +687,19 @@ pub fn run_cli_with_listed_files(
     }
     let names_from_stdin = listed.is_some_and(|listed| listed.from_stdin);
 
-    if config.mode == OperationMode::List {
+    let mut report = if config.mode == OperationMode::List {
         process_list_files(&inputs, names_from_stdin, config, program)
     } else {
         process_files(&inputs, names_from_stdin, config, program)
+    };
+
+    // Like upstream, `--no-warn` keeps warnings from affecting the exit status, but they are
+    // still reported.
+    if config.no_warn && report.status == ExitStatus::Warning {
+        report.status = ExitStatus::Ok;
     }
+
+    report
 }
 
 /// Returns `true` if writing to stdout having failed with a broken pipe is reported as an

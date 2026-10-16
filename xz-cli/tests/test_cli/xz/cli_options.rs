@@ -243,6 +243,57 @@ add_test!(quiet_suppresses_already_has_suffix_warning, async {
     assert!(output.stderr.is_empty());
 });
 
+// Test that -Q/--no-warn keeps warnings from affecting the exit status but still reports
+// them, while errors still make xz exit with status 1, like upstream.
+add_test!(no_warn_keeps_warnings_from_affecting_exit_status, async {
+    let mut fixture = Fixture::with_file("already.xz", b"data");
+    std::fs::create_dir(fixture.path("dir")).unwrap();
+    let dir = fixture.path("dir");
+    let already = fixture.path("already.xz");
+    let missing = fixture.path("missing");
+
+    for flag in ["-Q", "--no-warn"] {
+        let output = fixture.run_cargo("xz", &[flag, &dir, &already]).await;
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "xz {flag}: {}",
+            output.stderr
+        );
+        assert!(
+            output.stderr.contains("dir: Is a directory, skipping"),
+            "unexpected stderr: {}",
+            output.stderr
+        );
+        assert!(
+            output.stderr.contains("already.xz: ") && output.stderr.contains("suffix"),
+            "unexpected stderr: {}",
+            output.stderr
+        );
+
+        let output = fixture.run_cargo("xz", &["-l", flag, &dir]).await;
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "xz -l {flag}: {}",
+            output.stderr
+        );
+        assert!(
+            output.stderr.contains("dir: Is a directory, skipping"),
+            "unexpected stderr: {}",
+            output.stderr
+        );
+
+        let output = fixture.run_cargo("xz", &[flag, &dir, &missing]).await;
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "xz {flag}: {}",
+            output.stderr
+        );
+    }
+});
+
 // Test multiple files compression
 add_test!(multiple_files, async {
     const FILE_1: &str = "file1.txt";

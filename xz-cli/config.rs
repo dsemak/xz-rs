@@ -43,7 +43,7 @@ pub struct CliConfig {
     pub verbose: bool,
     /// Quiet mode level (0 = normal, 1 = suppress warnings, 2+ = suppress errors too)
     pub quiet: u8,
-    /// Suppress warnings and don't let them affect the exit status.
+    /// Don't let warnings affect the exit status. They are still reported.
     pub no_warn: bool,
     /// Compression level (0-9)
     pub level: Option<u32>,
