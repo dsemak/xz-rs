@@ -13,8 +13,11 @@ pub use sync::{compress, decompress};
 #[cfg(test)]
 mod tests {
     use std::io;
+    use std::sync::{Arc, Mutex};
 
     use tokio::io::AsyncRead;
+
+    use crate::options::DecompressionOptions;
 
     /// Sample text data for testing compression/decompression functionality
     pub const SAMPLE: &[u8] = b"The quick brown fox jumps over the lazy dog";
@@ -39,8 +42,28 @@ mod tests {
     pub const UNSUPPORTED_CHECK_XZ: &[u8] =
         include_bytes!("../../../lzma-safe/liblzma-sys/xz/tests/files/unsupported-check.xz");
 
-    /// Uncompressed contents of [`CRC32_CHECK_XZ`] and [`UNSUPPORTED_CHECK_XZ`].
+    /// `.xz` file of the upstream test suite whose CRC32 doesn't match its uncompressed
+    /// contents.
+    pub const BAD_CRC32_CHECK_XZ: &[u8] =
+        include_bytes!("../../../lzma-safe/liblzma-sys/xz/tests/files/bad-1-check-crc32.xz");
+
+    /// Uncompressed contents of [`CRC32_CHECK_XZ`], [`UNSUPPORTED_CHECK_XZ`] and
+    /// [`BAD_CRC32_CHECK_XZ`].
     pub const HELLO_WORLD: &[u8] = b"Hello\nWorld!\n";
+
+    /// Returns `options` with a callback that records the Check IDs of the Streams whose
+    /// integrity check isn't supported (see
+    /// [`DecompressionOptions::with_unsupported_check_handler`]), and the recorded IDs.
+    pub fn recording_unsupported_checks(
+        options: DecompressionOptions,
+    ) -> (DecompressionOptions, Arc<Mutex<Vec<u32>>>) {
+        let check_ids = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&check_ids);
+        let options = options.with_unsupported_check_handler(move |check_id| {
+            recorded.lock().unwrap().push(check_id);
+        });
+        (options, check_ids)
+    }
 
     /// Generates `len` bytes of deterministic data that is only moderately compressible.
     ///

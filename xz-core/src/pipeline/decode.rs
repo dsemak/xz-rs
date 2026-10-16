@@ -17,7 +17,7 @@ use crate::header::{
 use crate::io::read_retrying;
 #[cfg(feature = "async")]
 use crate::io::read_retrying_async;
-use crate::options::{BuiltDecoder, DecompressionOptions, Flags};
+use crate::options::{BuiltDecoder, DecompressionOptions, Flags, UnsupportedCheckHandler};
 
 /// Size of the I/O buffer used by the decoder during passthrough.
 const IO_BUFFER_SIZE: usize = 8192;
@@ -103,14 +103,9 @@ impl DecompressionProbe {
         &self.prefix
     }
 
-    /// Builds the final decompression outcome from a stream summary and the check IDs
-    /// collected by [`DecoderSession::into_unsupported_check_ids`].
-    pub fn build_outcome(
-        &self,
-        summary: StreamSummary,
-        unsupported_check_ids: Vec<u32>,
-    ) -> DecompressionOutcome {
-        DecompressionOutcome::new(summary, self.status, unsupported_check_ids)
+    /// Builds the final decompression outcome from a stream summary.
+    pub fn build_outcome(&self, summary: StreamSummary) -> DecompressionOutcome {
+        DecompressionOutcome::new(summary, self.status)
     }
 
     fn decoded(prefix: Vec<u8>) -> Self {
@@ -311,8 +306,9 @@ pub struct DecoderSession {
     /// The decoder has reached the end of a stream or member, and the input that follows
     /// hasn't been classified yet.
     stream_ended: bool,
-    /// Check IDs of the Streams whose integrity check the decoder reported as unsupported.
-    unsupported_check_ids: Vec<u32>,
+    /// Callback that learns about the Streams whose integrity check the decoder reports as
+    /// unsupported.
+    unsupported_check_handler: Option<UnsupportedCheckHandler>,
     /// Error of a step that has produced output before failing, returned by the next call
     /// of [`Self::run`] once that output has been handed to the caller.
     pending_error: Option<Error>,
@@ -334,7 +330,7 @@ impl DecoderSession {
             bootstrapped: false,
             finishing: false,
             stream_ended: false,
-            unsupported_check_ids: Vec::new(),
+            unsupported_check_handler: options.unsupported_check_handler(),
             pending_error: None,
         })
     }
@@ -491,17 +487,16 @@ impl DecoderSession {
         StreamSummary::new(self.total_in, self.total_out)
     }
 
-    /// Returns the check IDs of the Streams whose integrity check the decoder reported as
-    /// unsupported, in input order.
-    pub fn into_unsupported_check_ids(self) -> Vec<u32> {
-        self.unsupported_check_ids
-    }
-
     /// Records the status of a decoder step, returning the input bytes it consumed and the
     /// output bytes it produced.
-    fn record_progress(&mut self, progress: Progress) -> (usize, usize) {
-        if let Status::UnsupportedCheck { check_id } = progress.status {
-            self.unsupported_check_ids.push(check_id);
+    ///
+    /// A Stream whose integrity check isn't supported is reported to the callback set with
+    /// [`DecompressionOptions::with_unsupported_check_handler`] right away.
+    fn record_progress(&self, progress: Progress) -> (usize, usize) {
+        if let (Status::UnsupportedCheck { check_id }, Some(handler)) =
+            (progress.status, &self.unsupported_check_handler)
+        {
+            handler.report(check_id);
         }
         (progress.bytes_read, progress.bytes_written)
     }

@@ -89,6 +89,24 @@ impl fmt::Debug for AbortCheck {
     }
 }
 
+/// Callback set with [`DecompressionOptions::with_unsupported_check_handler`] that learns
+/// about the Streams whose integrity check isn't supported.
+#[derive(Clone)]
+pub(crate) struct UnsupportedCheckHandler(Arc<dyn Fn(u32) + Send + Sync>);
+
+impl UnsupportedCheckHandler {
+    /// Reports a Stream whose integrity check with the Check ID `check_id` isn't supported.
+    pub(crate) fn report(&self, check_id: u32) {
+        (self.0)(check_id);
+    }
+}
+
+impl fmt::Debug for UnsupportedCheckHandler {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("UnsupportedCheckHandler(..)")
+    }
+}
+
 /// Encoder built from [`CompressionOptions`].
 pub(crate) enum BuiltEncoder {
     Xz(Encoder),
@@ -504,6 +522,7 @@ pub struct DecompressionOptions {
     unknown_input_policy: UnknownInputPolicy,
     raw_lzma1: Option<lzma1::Lzma1Options>,
     timeout: Option<Duration>,
+    unsupported_check_handler: Option<UnsupportedCheckHandler>,
     input_buffer_size: NonZeroUsize,
     output_buffer_size: NonZeroUsize,
 }
@@ -519,6 +538,7 @@ impl Default for DecompressionOptions {
             unknown_input_policy: UnknownInputPolicy::Error,
             raw_lzma1: None,
             timeout: None,
+            unsupported_check_handler: None,
             input_buffer_size: NonZeroUsize::new(DEFAULT_INPUT_BUFFER).unwrap(),
             output_buffer_size: NonZeroUsize::new(DEFAULT_OUTPUT_BUFFER).unwrap(),
         }
@@ -629,6 +649,23 @@ impl DecompressionOptions {
     #[must_use]
     pub fn with_timeout(mut self, timeout: Option<Duration>) -> Self {
         self.timeout = timeout;
+        self
+    }
+
+    /// Sets a callback that is called with the Check ID of each `.xz` Stream whose integrity
+    /// check isn't supported by liblzma and so isn't verified, in input order.
+    ///
+    /// liblzma reports such Streams only if the decoder flags include
+    /// [`DecoderFlags::UNSUPPORTED_CHECK`] (see [`Self::with_flags`]). The callback is called
+    /// as soon as the decoder has read the Stream Header, so it also learns about the Streams
+    /// met before decompression fails, which upstream `xz` warns about before reporting the
+    /// error. Asynchronous decompression calls it on the thread of the decoder.
+    #[must_use]
+    pub fn with_unsupported_check_handler(
+        mut self,
+        handler: impl Fn(u32) + Send + Sync + 'static,
+    ) -> Self {
+        self.unsupported_check_handler = Some(UnsupportedCheckHandler(Arc::new(handler)));
         self
     }
 
@@ -782,6 +819,11 @@ impl DecompressionOptions {
 
     pub(crate) fn unknown_input_policy(&self) -> UnknownInputPolicy {
         self.unknown_input_policy
+    }
+
+    /// Returns the callback set with [`Self::with_unsupported_check_handler`], if any.
+    pub(crate) fn unsupported_check_handler(&self) -> Option<UnsupportedCheckHandler> {
+        self.unsupported_check_handler.clone()
     }
 }
 

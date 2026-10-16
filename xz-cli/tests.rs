@@ -796,6 +796,10 @@ fn single_stream_ignores_trailing_stream() {
 const UNSUPPORTED_CHECK_XZ: &[u8] =
     include_bytes!("../lzma-safe/liblzma-sys/xz/tests/files/unsupported-check.xz");
 
+/// `.xz` file of the upstream test suite whose CRC32 doesn't match its uncompressed contents.
+const BAD_CRC32_CHECK_XZ: &[u8] =
+    include_bytes!("../lzma-safe/liblzma-sys/xz/tests/files/bad-1-check-crc32.xz");
+
 /// Test that decompressing warns once per Stream whose integrity check isn't supported,
 /// except with `--ignore-check` and `--no-warn`, and only about the decoded Streams.
 #[test]
@@ -838,6 +842,29 @@ fn decompress_warns_once_per_unsupported_check_stream() {
         let streams = if config.single_stream { 1 } else { 2 };
         assert_eq!(output, b"Hello\nWorld!\n".repeat(streams), "{config:?}");
     }
+}
+
+/// Test that the warnings about the Streams whose integrity check isn't supported are kept
+/// when decompression fails afterwards, like upstream reports them before the error.
+#[test]
+fn decompress_keeps_unsupported_check_warnings_on_error() {
+    let input = [UNSUPPORTED_CHECK_XZ, BAD_CRC32_CHECK_XZ].concat();
+    let mut warnings = Vec::new();
+
+    let err = operations::decompress_file_with_warnings(
+        input.as_slice(),
+        std::io::sink(),
+        &CliConfig::default(),
+        &mut warnings,
+    )
+    .unwrap_err();
+
+    assert!(
+        matches!(&err, DiagnosticCause::Error(Error::Decompression { message })
+            if message == "Compressed data is corrupt"),
+        "{err:?}"
+    );
+    assert_eq!(warnings, [Warning::UnsupportedCheck]);
 }
 
 /// Test that warnings about the output file are reported for the output path, like upstream.

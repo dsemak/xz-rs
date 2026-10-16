@@ -13,7 +13,9 @@ use crate::format::list::{print_list_totals, ListOutputContext, ListSummary};
 use crate::io::{
     generate_output_filename, open_input, open_input_file, open_output, FileIdentity, OutputFile,
 };
-use crate::operations::{compress_file, decompress_file, list_file, list_file_with_context};
+use crate::operations::{
+    compress_file, decompress_file_with_warnings, list_file, list_file_with_context,
+};
 use crate::signals::{self, AbortOnSignal, BlockedSignals};
 use crate::terminal::check_stdin_processing;
 
@@ -258,11 +260,11 @@ fn run_operation(
             compress_file(input, output, config)?;
         }
         OperationMode::Decompress | OperationMode::Cat => {
-            warnings.extend(decompress_file(input, output, config)?);
+            decompress_file_with_warnings(input, output, config, warnings)?;
         }
         OperationMode::Test => {
             // In test mode, decompress but discard output
-            warnings.extend(decompress_file(input, io::sink(), config)?);
+            decompress_file_with_warnings(input, io::sink(), config, warnings)?;
 
             if config.verbose || config.robot {
                 if config.robot {

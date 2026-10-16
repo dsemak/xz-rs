@@ -99,7 +99,7 @@ where
     let probe = DecompressionProbe::read_sync(&mut reader, options)?;
     if probe.is_passthrough() {
         let summary = passthrough_sync(probe.prefix(), &mut reader, &mut writer)?;
-        return Ok(probe.build_outcome(summary, Vec::new()));
+        return Ok(probe.build_outcome(summary));
     }
 
     let mut session = DecoderSession::new(options)?;
@@ -108,7 +108,7 @@ where
     let prefix = probe.prefix().to_vec();
     let mut reader = std::io::Cursor::new(prefix).chain(reader);
     let summary = decompress_stream(&mut session, &mut reader, &mut writer, options)?;
-    Ok(probe.build_outcome(summary, session.into_unsupported_check_ids()))
+    Ok(probe.build_outcome(summary))
 }
 
 /// Drives `session` over the input of `reader` until the end of the decoded data, writing
@@ -167,9 +167,9 @@ mod tests {
         IntegrityCheck,
     };
     use crate::pipeline::tests::{
-        pseudo_random_text, FailingReader, FailingWriter, SlowReader, CRC32_CHECK_XZ, EMPTY_SAMPLE,
-        HELLO_WORLD, LARGE_SAMPLE, SAMPLE, TIMEOUT_BLOCK_SIZE, TIMEOUT_SAMPLE_SIZE,
-        UNSUPPORTED_CHECK_XZ,
+        pseudo_random_text, recording_unsupported_checks, FailingReader, FailingWriter, SlowReader,
+        BAD_CRC32_CHECK_XZ, CRC32_CHECK_XZ, EMPTY_SAMPLE, HELLO_WORLD, LARGE_SAMPLE, SAMPLE,
+        TIMEOUT_BLOCK_SIZE, TIMEOUT_SAMPLE_SIZE, UNSUPPORTED_CHECK_XZ,
     };
     use crate::threading::Threading;
 
@@ -825,7 +825,6 @@ mod tests {
         assert_eq!(outcome.status, DecompressionStatus::Passthrough);
         assert_eq!(outcome.bytes_read, input.len() as u64);
         assert_eq!(outcome.bytes_written, input.len() as u64);
-        assert!(outcome.unsupported_check_ids.is_empty());
         assert_eq!(output, input);
     }
 
@@ -1102,16 +1101,48 @@ mod tests {
 
         for options in [single_threaded, multithreaded] {
             for chunk_size in [1, 7, input.len()] {
+                let (options, check_ids) = recording_unsupported_checks(options.clone());
                 let mut decompressed = Vec::new();
-                let outcome = decompress(
+                decompress(
                     SlowReader::new(&input, chunk_size),
                     &mut decompressed,
                     &options,
                 )
                 .unwrap();
 
-                assert_eq!(outcome.unsupported_check_ids, [2, 2], "{options:?}");
+                assert_eq!(*check_ids.lock().unwrap(), [2, 2], "{options:?}");
                 assert_eq!(decompressed, HELLO_WORLD.repeat(3), "{options:?}");
+            }
+        }
+    }
+
+    /// Test that the unsupported integrity checks of the Streams met before decompression
+    /// fails are reported too.
+    #[test]
+    fn sync_reports_unsupported_check_before_error() {
+        let input = [UNSUPPORTED_CHECK_XZ, BAD_CRC32_CHECK_XZ].concat();
+        let flags = Flags::CONCATENATED | Flags::UNSUPPORTED_CHECK;
+        let single_threaded = DecompressionOptions::default().with_flags(flags);
+        let multithreaded = single_threaded
+            .clone()
+            .with_mode(DecodeMode::Xz)
+            .with_threads(Threading::Exact(2));
+
+        for options in [single_threaded, multithreaded] {
+            for chunk_size in [1, 7, input.len()] {
+                let (options, check_ids) = recording_unsupported_checks(options.clone());
+                let mut decompressed = Vec::new();
+                let result = decompress(
+                    SlowReader::new(&input, chunk_size),
+                    &mut decompressed,
+                    &options,
+                );
+
+                assert!(
+                    matches!(result, Err(Error::Backend(BackendError::DataError))),
+                    "{options:?}: {result:?}"
+                );
+                assert_eq!(*check_ids.lock().unwrap(), [2], "{options:?}");
             }
         }
     }
@@ -1120,12 +1151,14 @@ mod tests {
     /// [`Flags::UNSUPPORTED_CHECK`].
     #[test]
     fn sync_unsupported_check_is_not_reported_without_flag() {
-        let options = DecompressionOptions::default().with_flags(Flags::CONCATENATED);
+        let (options, check_ids) = recording_unsupported_checks(
+            DecompressionOptions::default().with_flags(Flags::CONCATENATED),
+        );
         let mut decompressed = Vec::new();
 
-        let outcome = decompress(UNSUPPORTED_CHECK_XZ, &mut decompressed, &options).unwrap();
+        decompress(UNSUPPORTED_CHECK_XZ, &mut decompressed, &options).unwrap();
 
-        assert!(outcome.unsupported_check_ids.is_empty());
+        assert!(check_ids.lock().unwrap().is_empty());
         assert_eq!(decompressed, HELLO_WORLD);
     }
 

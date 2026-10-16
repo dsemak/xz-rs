@@ -333,6 +333,28 @@ add_test!(unsupported_check_warns_for_every_stream, async {
     }
 });
 
+// Test that the warning about a Stream whose integrity check isn't supported is still
+// reported, before the error, when a later Stream is corrupt, like upstream.
+add_test!(unsupported_check_warning_precedes_later_error, async {
+    let unsupported = Vector::bundled("unsupported-check.xz");
+    let corrupt = Vector::bundled("bad-1-check-crc32.xz");
+    let input = [unsupported.data(), corrupt.data()].concat();
+    let expected_stderr =
+        format!("xz: {UNSUPPORTED_CHECK_WARNING}\nxz: (stdin): Compressed data is corrupt\n");
+    let mut fixture = Fixture::with_vectors(&[]);
+
+    for args in [
+        &["-dc"][..],
+        &["-dc", "-T2"],
+        &["-dc", "--format=xz", "-T2"],
+        &["-t"],
+    ] {
+        let output = fixture.run_cargo_like_upstream("xz", args, &input).await;
+        assert_eq!(output.status.code(), Some(1), "{args:?}: {}", output.stderr);
+        assert_eq!(output.stderr, expected_stderr, "{args:?}");
+    }
+});
+
 // Test that `--single-stream` warns only about the first Stream and that `--ignore-check`
 // doesn't warn at all, like upstream.
 add_test!(unsupported_check_warning_follows_decoded_streams, async {

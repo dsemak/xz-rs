@@ -3,6 +3,8 @@
 use std::io;
 use std::num::NonZeroU64;
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use xz_core::{
@@ -699,13 +701,13 @@ fn decompress_raw(
     Ok(())
 }
 
-/// Returns the warnings about the Streams whose integrity check isn't supported, one per
+/// Returns the warnings about `count` Streams whose integrity check isn't supported, one per
 /// Stream like upstream, unless `--no-warn` is used.
-fn unsupported_check_warnings(unsupported_check_ids: &[u32], config: &CliConfig) -> Vec<Warning> {
+fn unsupported_check_warnings(count: usize, config: &CliConfig) -> Vec<Warning> {
     if config.no_warn {
         return Vec::new();
     }
-    vec![Warning::UnsupportedCheck; unsupported_check_ids.len()]
+    vec![Warning::UnsupportedCheck; count]
 }
 
 /// Decompresses XZ or LZMA data from an input reader to an output writer.
@@ -726,7 +728,8 @@ fn unsupported_check_warnings(unsupported_check_ids: &[u32], config: &CliConfig)
 ///
 /// Returns the non-fatal warnings on successful decompression: one per `.xz` Stream whose
 /// integrity check isn't supported and so isn't verified, unless `--ignore-check` or
-/// `--no-warn` is used.
+/// `--no-warn` is used. If decompression fails, the warnings collected before the error
+/// are dropped; the command-line path ([`crate::run_cli`]) reports them.
 ///
 /// # Errors
 ///
@@ -738,13 +741,32 @@ fn unsupported_check_warnings(unsupported_check_ids: &[u32], config: &CliConfig)
 /// - Decompression operation failure from the underlying XZ library
 /// - I/O errors during read or write operations
 pub fn decompress_file(
+    input: impl io::Read,
+    output: impl io::Write,
+    config: &CliConfig,
+) -> Result<Vec<Warning>> {
+    let mut warnings = Vec::new();
+    decompress_file_with_warnings(input, output, config, &mut warnings)?;
+    Ok(warnings)
+}
+
+/// Performs [`decompress_file`], adding the warnings to `warnings`.
+///
+/// Like upstream, which warns about each Stream whose integrity check isn't supported as
+/// soon as it reaches it, these warnings are added even if decompression fails afterwards,
+/// e.g. because a later Stream is corrupt.
+///
+/// # Errors
+///
+/// Returns the errors of [`decompress_file`].
+pub(crate) fn decompress_file_with_warnings(
     mut input: impl io::Read,
     mut output: impl io::Write,
     config: &CliConfig,
-) -> Result<Vec<Warning>> {
+    warnings: &mut Vec<Warning>,
+) -> Result<()> {
     if config.format == xz_core::config::DecodeMode::Raw {
-        decompress_raw(&mut input, &mut output, config)?;
-        return Ok(Vec::new());
+        return decompress_raw(&mut input, &mut output, config);
     }
 
     // Upstream `xz` copies unrecognized input verbatim only with `--decompress --stdout
@@ -768,17 +790,24 @@ pub fn decompress_file(
         .with_flags(build_decoder_flags(config))
         .with_unknown_input_policy(unknown_input_policy);
     let options = apply_threads_for_decompression(options, config)?;
-    let options = apply_memlimit(options, config);
+    let unsupported_checks = Arc::new(AtomicUsize::new(0));
+    let options = {
+        let unsupported_checks = Arc::clone(&unsupported_checks);
+        apply_memlimit(options, config).with_unsupported_check_handler(move |_| {
+            unsupported_checks.fetch_add(1, Ordering::Relaxed);
+        })
+    };
 
-    let outcome = decompress(&mut input, &mut output, &options)
+    let result = decompress(&mut input, &mut output, &options);
+    warnings.extend(unsupported_check_warnings(
+        unsupported_checks.load(Ordering::Relaxed),
+        config,
+    ));
+    let outcome = result
         .map_err(|e| diagnostic_from_core_error(e, |message| Error::Decompression { message }))?;
 
     emit_decompress_summary(config, outcome.bytes_read, outcome.bytes_written);
-
-    Ok(unsupported_check_warnings(
-        &outcome.unsupported_check_ids,
-        config,
-    ))
+    Ok(())
 }
 
 /// Lists information about an XZ compressed file.
