@@ -562,6 +562,45 @@ fn stdin_is_not_read_with_empty_file_list() {
     }
 }
 
+/// Like upstream, which opens the list given with `--files` or `--files0` as soon as it
+/// parses the option, an error in opening the list is reported instead of the errors of the
+/// options after it and of the checks of the settings, but not instead of the error of an
+/// invalid option before it. An empty name of the list is not a usage error but fails to
+/// open.
+#[test]
+fn file_list_is_opened_when_its_option_is_parsed() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("list"), b"").unwrap();
+    let missing = "xz: missing: No such file or directory\n";
+    let not_integer = "xz: x: Value is not a non-negative decimal integer\n";
+
+    for (args, stderr) in [
+        (&["--files=missing", "-T", "x"][..], missing),
+        (&["--files0=missing", "-T", "x"], missing),
+        (&["--files=missing", "--lzma2=foo"], missing),
+        (&["--files=missing", "--filters-help"], missing),
+        (&["--files=missing", "--block-list=1:5"], missing),
+        (&["--files=missing", "-F", "raw"], missing),
+        (&["--files=missing", "-F", "lzma", "-C", "sha256"], missing),
+        (
+            &["--files=missing", "-9e", "--memlimit-compress=1"],
+            missing,
+        ),
+        (
+            &["--files=", "-T", "x"],
+            "xz: : No such file or directory\n",
+        ),
+        (&["--files0="], "xz: : No such file or directory\n"),
+        (&["-T", "x", "--files=missing"], not_integer),
+        (&["--files=list", "-T", "x"], not_integer),
+    ] {
+        let output = run_xz_in(dir.path(), args, b"");
+        assert_eq!(output.status.code(), Some(1), "{args:?}");
+        assert!(output.stdout.is_empty(), "{args:?}");
+        assert_eq!(String::from_utf8_lossy(&output.stderr), stderr, "{args:?}");
+    }
+}
+
 /// Like upstream, diagnostics about standard input named with `-` on the command line name
 /// it `(stdin)`.
 #[test]

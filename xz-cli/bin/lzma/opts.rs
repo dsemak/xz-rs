@@ -216,7 +216,7 @@ impl LzmaOpts {
     pub fn config(&self) -> Result<CliConfig, Box<dyn std::error::Error>> {
         // Like upstream, the options apply in command line order, so that `--lzma1` resets
         // the preset to the default and a later preset or `-e` forgets the filter chain.
-        let ParsedOptions { chains, limits } = self.ordered_options.parse()?;
+        let ParsedOptions { chains, limits, .. } = self.ordered_options.parse()?;
         let (level, extreme) = (chains.level(), chains.extreme());
         let (filters, block_filters) = chains.into_filters();
 

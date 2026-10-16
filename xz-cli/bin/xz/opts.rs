@@ -3,8 +3,10 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
+use clap::builder::{OsStringValueParser, TypedValueParser};
 use clap::{Args, CommandFactory, FromArgMatches, Parser};
 
+use xz_cli::argfiles::NameList;
 use xz_cli::{
     parse_block_list, parse_block_size, parse_check, parse_flush_timeout, parse_format, CliConfig,
     Error, OperationMode, OrderedOptions, ParsedOptions, PRESET_IDS,
@@ -199,6 +201,7 @@ pub struct XzOpts {
         value_name = "FILE",
         num_args = 0..=1,
         default_missing_value = "-",
+        value_parser = list_path_parser(),
         conflicts_with = "files0_from_file"
     )]
     pub files_from_file: Option<PathBuf>,
@@ -209,6 +212,7 @@ pub struct XzOpts {
         value_name = "FILE",
         num_args = 0..=1,
         default_missing_value = "-",
+        value_parser = list_path_parser(),
         conflicts_with = "files_from_file"
     )]
     pub files0_from_file: Option<PathBuf>,
@@ -428,15 +432,22 @@ impl XzOpts {
         !self.block_list.is_empty() && !compressing_to_xz
     }
 
-    /// Build CLI configuration from the parsed options
+    /// Build CLI configuration from the parsed options, and return it with the list of
+    /// input file names given with `--files` or `--files0`, if any
     ///
-    /// Like upstream, `--block-list` is dropped if it is ignored (see
-    /// [`Self::block_list_ignored`]). Otherwise using a filter chain other than the default
-    /// one in it is an error unless the chain is set with `--filters1` to `--filters9`.
-    pub fn config(&self) -> Result<CliConfig, Box<dyn std::error::Error>> {
+    /// Like upstream, the list is opened when its option is parsed (see
+    /// [`OrderedOptions::parse`]), but it is read only later. `--block-list` is dropped if
+    /// it is ignored (see [`Self::block_list_ignored`]). Otherwise using a filter chain
+    /// other than the default one in it is an error unless the chain is set with
+    /// `--filters1` to `--filters9`.
+    pub fn config(&self) -> Result<(CliConfig, Option<NameList>), Box<dyn std::error::Error>> {
         // Like upstream, the error of the first invalid option on the command line is
         // reported. The values parsed in order are valid then.
-        let ParsedOptions { chains, limits } = self.ordered_options.parse()?;
+        let ParsedOptions {
+            chains,
+            limits,
+            file_list,
+        } = self.ordered_options.parse()?;
         let format = self.file_format()?;
         let block_size = parse_last(&self.block_size, parse_block_size)?;
         let block_list = parse_last(&self.block_list, parse_block_list)?;
@@ -500,7 +511,7 @@ impl XzOpts {
             return Err(Error::BlockListChainNotSpecified { chain }.into());
         }
 
-        Ok(config)
+        Ok((config, file_list))
     }
 }
 
@@ -517,6 +528,14 @@ fn parse_last<T>(
         last = Some(parse(value)?);
     }
     Ok(last)
+}
+
+/// Returns the parser of the path of the list given with `--files` or `--files0`.
+///
+/// Unlike clap's default parser of paths, it accepts an empty path, so that like upstream
+/// `--files=` fails to open the list instead of being a usage error.
+fn list_path_parser() -> impl TypedValueParser<Value = PathBuf> {
+    OsStringValueParser::new().map(PathBuf::from)
 }
 
 #[cfg(test)]
@@ -536,6 +555,7 @@ mod tests {
             .unwrap_or_else(|e| panic!("failed to parse {args:?}: {e}"))
             .config()
             .unwrap_or_else(|e| panic!("failed to build config for {args:?}: {e}"))
+            .0
     }
 
     /// Returns the message of the error of the configuration for the command line arguments
@@ -628,7 +648,7 @@ mod tests {
             ..default_opts()
         };
         assert_eq!(opts.operation_mode(), OperationMode::Decompress);
-        let config = opts.config().unwrap();
+        let config = opts.config().unwrap().0;
         assert_eq!(config.mode, OperationMode::Decompress);
         assert!(!config.force);
 
@@ -637,7 +657,7 @@ mod tests {
             ..default_opts()
         };
         assert_eq!(opts.operation_mode(), OperationMode::Test);
-        let config = opts.config().unwrap();
+        let config = opts.config().unwrap().0;
         assert_eq!(config.mode, OperationMode::Test);
         assert!(!config.stdout);
     }
@@ -720,7 +740,7 @@ mod tests {
     fn filter_options_require_equals() {
         let opts = XzOpts::try_parse_from(["xz", "--lzma2", "dict=1MiB", "--x86="]).unwrap();
         assert_eq!(opts.files, [PathBuf::from("dict=1MiB")]);
-        let config = opts.config().unwrap();
+        let config = opts.config().unwrap().0;
         assert_eq!(
             filter_types(&config.filters),
             [FilterType::Lzma2, FilterType::X86]
@@ -850,7 +870,7 @@ mod tests {
 
         assert!(opts.decompress);
         assert!(opts.stdout);
-        assert_eq!(opts.config().unwrap().memory_limit, Some(1024 * 1024));
+        assert_eq!(opts.config().unwrap().0.memory_limit, Some(1024 * 1024));
         assert_eq!(opts.files, [PathBuf::from("file.xz")]);
     }
 
@@ -872,7 +892,8 @@ mod tests {
 
         let config = opts
             .config()
-            .unwrap_or_else(|e| panic!("failed to build config: {e}"));
+            .unwrap_or_else(|e| panic!("failed to build config: {e}"))
+            .0;
         assert_eq!(config.compression_memory_limit, Some(48 * 1024 * 1024));
         assert_eq!(config.memory_limit, Some(5 * 1024 * 1024));
         assert_eq!(config.mt_memory_limit, Some(3 * 1024 * 1024));
@@ -910,7 +931,8 @@ mod tests {
 
         let config = opts
             .config()
-            .unwrap_or_else(|e| panic!("failed to build config: {e}"));
+            .unwrap_or_else(|e| panic!("failed to build config: {e}"))
+            .0;
         assert_eq!(config.compression_memory_limit, Some(1024 * 1024));
         assert_eq!(config.memory_limit, Some(1024 * 1024));
         assert_eq!(config.mt_memory_limit, Some(1024 * 1024));
@@ -980,7 +1002,8 @@ mod tests {
         ])
         .unwrap()
         .config()
-        .unwrap();
+        .unwrap()
+        .0;
         assert_eq!(config.block_size, NonZeroU64::new(7));
         assert_eq!(
             config.block_list,
@@ -1042,7 +1065,8 @@ mod tests {
             let config = XzOpts::try_parse_from(args)
                 .unwrap_or_else(|e| panic!("failed to parse {args:?}: {e}"))
                 .config()
-                .unwrap_or_else(|e| panic!("failed to build config: {e}"));
+                .unwrap_or_else(|e| panic!("failed to build config: {e}"))
+                .0;
             assert_eq!(config.verbose, verbose, "{args:?}");
             assert_eq!(config.very_verbose, very_verbose, "{args:?}");
         }

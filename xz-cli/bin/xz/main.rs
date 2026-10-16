@@ -10,7 +10,7 @@ mod opts;
 
 use opts::XzOpts;
 
-use xz_cli::argfiles::{Delimiter, FileList};
+use xz_cli::argfiles::NameList;
 use xz_cli::{
     check_compressed_output, check_compression_settings, exit_if_signaled,
     format_diagnostic_for_stderr, format_option_error, install_signal_handlers, print_usage_error,
@@ -27,11 +27,11 @@ fn main() {
         show_filters_help(&opts, help);
     }
 
-    let config = opts.config();
+    let settings = opts.config();
 
     // Like upstream, this is reported once the options have been parsed, before the
     // configuration is checked any further.
-    let options_parsed = match &config {
+    let options_parsed = match &settings {
         Ok(_) => true,
         Err(err) => matches!(
             err.downcast_ref::<Error>(),
@@ -42,8 +42,8 @@ fn main() {
         eprintln!("{PROGRAM_NAME}: --block-list is ignored unless compressing to the .xz format");
     }
 
-    let config = match config {
-        Ok(config) => config,
+    let (config, name_list) = match settings {
+        Ok(settings) => settings,
         Err(err) => {
             // Match upstream `xz`: `-qq` suppresses runtime error messages but does
             // not suppress clap's own argument parsing errors.
@@ -61,11 +61,6 @@ fn main() {
         exit_with_error(&config, &Diagnostic::new(err, PROGRAM_NAME, None));
     }
 
-    let name_list = match NameList::open(&opts) {
-        Ok(name_list) => name_list,
-        Err(diagnostic) => exit_with_error(&config, &diagnostic),
-    };
-
     // Like upstream, this is checked before reading any name from the list, which may be
     // typed on the terminal.
     if let Err(err) = check_compressed_output(&config, &opts.files, name_list.is_some()) {
@@ -73,7 +68,7 @@ fn main() {
         process::exit(1);
     }
 
-    let listed = name_list.map(|name_list| match name_list.read() {
+    let listed = name_list.map(|name_list| match read_name_list(name_list) {
         Ok(listed) => listed,
         Err(diagnostic) => exit_with_error(&config, &diagnostic),
     });
@@ -138,60 +133,20 @@ fn exit_with_error(config: &CliConfig, diagnostic: &Diagnostic) -> ! {
     process::exit(1);
 }
 
-/// List of input file names given with `--files` or `--files0`.
-struct NameList<'a> {
-    /// Opened source of the list
-    source: FileList,
-    /// Delimiter of the names in the list
-    delimiter: Delimiter,
-    /// Path of the list, or `None` if it is read from standard input
-    path: Option<&'a Path>,
-}
-
-impl<'a> NameList<'a> {
-    /// Opens the list given with `--files` or `--files0`, if any.
-    fn open(opts: &'a XzOpts) -> std::result::Result<Option<Self>, Diagnostic> {
-        let (path, delimiter) = match (&opts.files_from_file, &opts.files0_from_file) {
-            (Some(path), _) => (path.as_path(), Delimiter::Line),
-            (None, Some(path)) => (path.as_path(), Delimiter::Nul),
-            (None, None) => return Ok(None),
-        };
-        let path = (path != Path::new("-")).then_some(path);
-        match FileList::open(path) {
-            Ok(source) => Ok(Some(Self {
-                source,
-                delimiter,
-                path,
-            })),
-            Err(source) => Err(list_error(
-                Error::OpenInput {
-                    source: IoErrorNoCode::new(source),
-                },
-                path,
-            )),
-        }
-    }
-
-    /// Reads the names in the list.
-    fn read(self) -> std::result::Result<ListedFiles, Diagnostic> {
-        let path = self.path;
-        match self.source.read(self.delimiter) {
-            Ok(names) => Ok(ListedFiles {
-                names,
-                from_stdin: path.is_none(),
+/// Reads the names in the list of input file names given with `--files` or `--files0`.
+fn read_name_list(name_list: NameList) -> std::result::Result<ListedFiles, Diagnostic> {
+    let path = name_list.path().map(Path::to_path_buf);
+    match name_list.read() {
+        Ok(names) => Ok(ListedFiles {
+            names,
+            from_stdin: path.is_none(),
+        }),
+        Err(source) => Err(Diagnostic::new(
+            DiagnosticCause::Error(Error::ReadFileList {
+                source: IoErrorNoCode::new(source),
             }),
-            Err(source) => Err(list_error(
-                Error::ReadFileList {
-                    source: IoErrorNoCode::new(source),
-                },
-                path,
-            )),
-        }
+            PROGRAM_NAME,
+            path.as_deref(),
+        )),
     }
-}
-
-/// Returns the diagnostic for `err` in opening or reading the list of input file names in
-/// `path` (standard input if `None`).
-fn list_error(err: Error, path: Option<&Path>) -> Diagnostic {
-    Diagnostic::new(DiagnosticCause::Error(err), PROGRAM_NAME, path)
 }

@@ -5,12 +5,16 @@
 //! on the command line is the one reported, and `--filters-help` shows the help at once. The
 //! presets and the filter options build the filter chain in command line order. Of the
 //! options that set the same memory usage limit or the number of threads, the last one wins.
+//! The list of input file names given with `--files` or `--files0` is opened at once, so
+//! that an error in opening it is reported before the errors of the options after it.
 //! clap parses all of the command line first, so [`OrderedOptions`] keeps these options in
 //! command line order to handle them like upstream afterwards.
 //!
 //! The options are found in the clap matches by the IDs of the fields of the options of the
 //! `xz` binary, such as `memory` for `-M`/`--memory` and `level_9` for `-9`. A program that
 //! doesn't define some of them, such as `lzma`, just doesn't get them.
+
+use std::path::PathBuf;
 
 use clap::parser::ValueSource;
 use clap::ArgMatches;
@@ -21,8 +25,10 @@ use xz_core::options::{FilterType, IntegrityCheck};
 use crate::args::{
     parse_block_list, parse_block_size, parse_flush_timeout, Limits, MemlimitOption,
 };
+use crate::error::{Error, IoErrorNoCode};
 use crate::filters::{filters_help, FilterChains};
 use crate::io::validate_suffix;
+use crate::utils::argfiles::{Delimiter, NameList};
 
 /// IDs of the preset options `-0` to `-9`, by level.
 ///
@@ -59,6 +65,12 @@ const MEMLIMIT_OPTIONS: [(&str, MemlimitOption); 4] = [
     ("memlimit_compress", MemlimitOption::Compress),
     ("memlimit_decompress", MemlimitOption::Decompress),
     ("memlimit_mt_decompress", MemlimitOption::MtDecompress),
+];
+
+/// IDs of `--files` and `--files0`, with the delimiters of the names in their lists.
+const FILE_LIST_OPTIONS: [(&str, Delimiter); 2] = [
+    ("files_from_file", Delimiter::Line),
+    ("files0_from_file", Delimiter::Nul),
 ];
 
 /// IDs of the other options whose values upstream checks as soon as it reads them, with the
@@ -126,6 +138,12 @@ impl OrderedOptions {
                     (index, OptionEvent::Checked(option, value.to_string()))
                 }));
         }
+        for (id, delimiter) in FILE_LIST_OPTIONS {
+            events.extend(
+                typed_values_with_indices::<PathBuf>(matches, id)
+                    .map(|(index, path)| (index, OptionEvent::FileList(delimiter, path.clone()))),
+            );
+        }
         events.sort_by_key(|&(index, _)| index);
         Self {
             events: events.into_iter().map(|(_, event)| event).collect(),
@@ -159,14 +177,16 @@ impl OrderedOptions {
     }
 
     /// Parses the options in command line order, and returns the filter chains that the
-    /// presets and the filter options set and the limits that the memory usage limit
-    /// options and `-T`/`--threads` set. `--filters-help` is ignored.
+    /// presets and the filter options set, the limits that the memory usage limit options
+    /// and `-T`/`--threads` set, and the list of input file names opened for `--files` or
+    /// `--files0`. `--filters-help` is ignored.
     ///
     /// # Errors
     ///
     /// Returns the error of the first invalid option, worded like upstream: the options of
     /// a filter or a filter chain string is invalid, the chain gets more than four filters,
-    /// or the value of another option such as `--memlimit` is invalid.
+    /// the value of another option such as `--memlimit` is invalid, or the list of input
+    /// file names cannot be opened.
     pub fn parse(&self) -> Result<ParsedOptions, Box<dyn std::error::Error>> {
         let mut parsed = ParsedOptions::default();
         for event in &self.events {
@@ -185,6 +205,8 @@ pub struct ParsedOptions {
     /// that set the same limit wins, so that `-M` replaces an earlier
     /// `--memlimit-compress` and vice versa
     pub limits: Limits,
+    /// The list of input file names given with `--files` or `--files0`, if any
+    pub file_list: Option<NameList>,
 }
 
 /// An option that upstream `xz` parses as soon as it reads it.
@@ -212,6 +234,9 @@ enum OptionEvent {
     Threads(String),
     /// Another option whose value is checked as soon as it is read, with its value
     Checked(CheckedOption, String),
+    /// `--files[=FILE]` or `--files0[=FILE]`, with the delimiter of the names in the list
+    /// and the path of the list, `-` for standard input
+    FileList(Delimiter, PathBuf),
 }
 
 impl OptionEvent {
@@ -220,8 +245,9 @@ impl OptionEvent {
     ///
     /// # Errors
     ///
-    /// Returns an error worded like upstream if the value of the option is invalid, or a
-    /// filter option would add a fifth filter to the chain.
+    /// Returns an error worded like upstream if the value of the option is invalid, a
+    /// filter option would add a fifth filter to the chain, or the list of input file names
+    /// cannot be opened.
     fn apply(&self, parsed: &mut ParsedOptions) -> Result<(), Box<dyn std::error::Error>> {
         let chains = &mut parsed.chains;
         match self {
@@ -236,6 +262,14 @@ impl OptionEvent {
             Self::Memlimit(option, value) => parsed.limits.set_memlimit(*option, value)?,
             Self::Threads(value) => parsed.limits.set_threads(value)?,
             Self::Checked(option, value) => option.check(value)?,
+            Self::FileList(delimiter, path) => {
+                let list =
+                    NameList::open(path, *delimiter).map_err(|source| Error::OpenFileList {
+                        path: path.clone(),
+                        source: IoErrorNoCode::new(source),
+                    })?;
+                parsed.file_list = Some(list);
+            }
         }
         Ok(())
     }
@@ -331,6 +365,15 @@ fn values_with_indices<'a>(
     matches: &'a ArgMatches,
     id: &str,
 ) -> impl Iterator<Item = (usize, &'a str)> + 'a {
+    typed_values_with_indices::<String>(matches, id).map(|(index, value)| (index, value.as_str()))
+}
+
+/// Returns the values of type `T` of the option `id` in `matches` with their command line
+/// indices.
+fn typed_values_with_indices<'a, T: Clone + Send + Sync + 'static>(
+    matches: &'a ArgMatches,
+    id: &str,
+) -> impl Iterator<Item = (usize, &'a T)> + 'a {
     let present = present(matches, id);
     let indices = present
         .then(|| matches.indices_of(id))
@@ -338,11 +381,10 @@ fn values_with_indices<'a>(
         .into_iter()
         .flatten();
     let values = present
-        .then(|| matches.get_many::<String>(id))
+        .then(|| matches.get_many::<T>(id))
         .flatten()
         .into_iter()
-        .flatten()
-        .map(String::as_str);
+        .flatten();
     indices.zip(values)
 }
 

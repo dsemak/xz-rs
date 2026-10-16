@@ -699,6 +699,17 @@ pub enum Error {
         source: IoErrorNoCode,
     },
 
+    /// Failed to open the list of input file names given with `--files` or `--files0`,
+    /// which is reported with the name given on the command line like upstream `xz` does
+    #[error("{}: {source}", path.display())]
+    OpenFileList {
+        /// Path of the list as given on the command line
+        path: PathBuf,
+        /// Underlying I/O error
+        #[source]
+        source: IoErrorNoCode,
+    },
+
     /// Failed to read the list of input file names given with `--files` or `--files0`
     #[error("Error reading filenames: {source}")]
     ReadFileList {
@@ -761,6 +772,7 @@ impl Error {
             Error::ListModeStdinUnsupported
                 | Error::ListFormatUnsupported { .. }
                 | Error::StdinUsedForFileList
+                | Error::OpenFileList { .. }
                 | Error::RawFormatRequiresSuffix
                 | Error::NotNonNegativeInteger { .. }
                 | Error::InvalidMultiplierSuffix { .. }
