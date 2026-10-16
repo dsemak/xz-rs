@@ -118,7 +118,12 @@ impl<'a> NameList<'a> {
                 delimiter,
                 path,
             })),
-            Err(err) => Err(list_error(err, path)),
+            Err(source) => Err(list_error(
+                Error::OpenInput {
+                    source: IoErrorNoCode::new(source),
+                },
+                path,
+            )),
         }
     }
 
@@ -130,16 +135,18 @@ impl<'a> NameList<'a> {
                 names,
                 from_stdin: path.is_none(),
             }),
-            Err(err) => Err(list_error(err, path)),
+            Err(source) => Err(list_error(
+                Error::ReadFileList {
+                    source: IoErrorNoCode::new(source),
+                },
+                path,
+            )),
         }
     }
 }
 
-/// Returns the diagnostic for an error in opening or reading the list of input file names in
+/// Returns the diagnostic for `err` in opening or reading the list of input file names in
 /// `path` (standard input if `None`).
-fn list_error(source: std::io::Error, path: Option<&Path>) -> Diagnostic {
-    let cause = DiagnosticCause::Error(Error::OpenInput {
-        source: IoErrorNoCode::new(source),
-    });
-    Diagnostic::new(cause, PROGRAM_NAME, path)
+fn list_error(err: Error, path: Option<&Path>) -> Diagnostic {
+    Diagnostic::new(DiagnosticCause::Error(err), PROGRAM_NAME, path)
 }

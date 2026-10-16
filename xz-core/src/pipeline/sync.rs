@@ -3,7 +3,7 @@
 use std::io::{Chain, Cursor, Read, Write};
 
 use crate::config::{DecompressionOutcome, StreamSummary};
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::io::read_retrying;
 use crate::options::{CompressionOptions, DecompressionOptions};
 
@@ -82,18 +82,21 @@ impl<R: Read> PreparedCompression<R> {
         loop {
             let outcome = session.run()?;
             if outcome.written > 0 {
-                writer.write_all(session.output_chunk(outcome.written))?;
+                writer
+                    .write_all(session.output_chunk(outcome.written))
+                    .map_err(Error::Write)?;
                 session.record_output(outcome.written);
             }
 
             match outcome.action {
                 EncodeAction::Continue => {}
                 EncodeAction::Read => {
-                    let read = read_retrying(&mut self.reader, session.read_buffer_mut())?;
+                    let read = read_retrying(&mut self.reader, session.read_buffer_mut())
+                        .map_err(Error::Read)?;
                     session.commit_read(read);
                 }
                 EncodeAction::Finished => {
-                    writer.flush()?;
+                    writer.flush().map_err(Error::Write)?;
                     return Ok(session.summary());
                 }
             }
@@ -218,7 +221,7 @@ fn read_first_chunk<R: Read>(
     let buffer = session.read_buffer_mut(options, ReadMode::Replace)?;
     let mut filled = 0;
     while filled < buffer.len() {
-        let read = read_retrying(reader, &mut buffer[filled..])?;
+        let read = read_retrying(reader, &mut buffer[filled..]).map_err(Error::Read)?;
         if read == 0 {
             break;
         }
@@ -246,20 +249,22 @@ where
     loop {
         let outcome = session.run(options)?;
         if outcome.written > 0 {
-            writer.write_all(session.output_chunk(outcome.written))?;
+            writer
+                .write_all(session.output_chunk(outcome.written))
+                .map_err(Error::Write)?;
             session.record_output(outcome.written);
         }
 
         match outcome.action {
             RunAction::Continue => {}
             RunAction::Finished => {
-                writer.flush()?;
+                writer.flush().map_err(Error::Write)?;
                 return Ok(session.summary());
             }
             RunAction::Read(mode) => {
                 let read = {
                     let buffer = session.read_buffer_mut(options, mode)?;
-                    read_retrying(&mut reader, buffer)?
+                    read_retrying(&mut reader, buffer).map_err(Error::Read)?
                 };
                 session.commit_read(options, mode, read)?;
             }
@@ -839,9 +844,7 @@ mod tests {
 
         let result = compress(failing_reader, &mut compressed, &options);
 
-        // Should fail with I/O error
-        assert!(result.is_err());
-        matches!(result.unwrap_err(), crate::error::Error::Io(_));
+        assert!(matches!(result, Err(Error::Read(_))), "{result:?}");
     }
 
     /// Test error handling - I/O errors during writing
@@ -852,9 +855,7 @@ mod tests {
         let options = CompressionOptions::default();
         let result = compress(SAMPLE, failing_writer, &options);
 
-        // Should fail with I/O error
-        assert!(result.is_err());
-        matches!(result.unwrap_err(), crate::error::Error::Io(_));
+        assert!(matches!(result, Err(Error::Write(_))), "{result:?}");
     }
 
     /// Test error handling - very small buffer sizes

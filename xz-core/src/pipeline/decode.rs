@@ -64,12 +64,12 @@ pub struct DecompressionProbe {
 
 impl DecompressionProbe {
     /// Probe a synchronous reader before creating the decode stream.
-    pub fn read_sync<R: Read>(reader: &mut R, options: &DecompressionOptions) -> io::Result<Self> {
+    pub fn read_sync<R: Read>(reader: &mut R, options: &DecompressionOptions) -> Result<Self> {
         if options.mode() == DecodeMode::Raw {
             return Ok(Self::decoded(Vec::new()));
         }
 
-        let prefix = read_decode_format_probe_prefix(reader)?;
+        let prefix = read_decode_format_probe_prefix(reader).map_err(Error::Read)?;
         Ok(Self::classify(prefix, options))
     }
 
@@ -155,12 +155,12 @@ pub fn passthrough_sync<R: Read, W: io::Write>(
     prefix: &[u8],
     reader: &mut R,
     writer: &mut W,
-) -> io::Result<StreamSummary> {
+) -> Result<StreamSummary> {
     let mut bytes_read = 0_u64;
     let mut bytes_written = 0_u64;
 
     if !prefix.is_empty() {
-        writer.write_all(prefix)?;
+        writer.write_all(prefix).map_err(Error::Write)?;
         let prefix_len = prefix.len() as u64;
         bytes_read += prefix_len;
         bytes_written += prefix_len;
@@ -168,17 +168,17 @@ pub fn passthrough_sync<R: Read, W: io::Write>(
 
     let mut buffer = [0_u8; IO_BUFFER_SIZE];
     loop {
-        let read = read_retrying(reader, &mut buffer)?;
+        let read = read_retrying(reader, &mut buffer).map_err(Error::Read)?;
         if read == 0 {
             break;
         }
 
-        writer.write_all(&buffer[..read])?;
+        writer.write_all(&buffer[..read]).map_err(Error::Write)?;
         bytes_read += read as u64;
         bytes_written += read as u64;
     }
 
-    writer.flush()?;
+    writer.flush().map_err(Error::Write)?;
     Ok(StreamSummary::new(bytes_read, bytes_written))
 }
 
@@ -230,7 +230,7 @@ where
 pub async fn probe_async<R>(
     reader: &mut R,
     options: &DecompressionOptions,
-) -> io::Result<DecompressionProbe>
+) -> Result<DecompressionProbe>
 where
     R: tokio::io::AsyncRead + Unpin,
 {
@@ -243,7 +243,9 @@ where
 
     while prefix.len() < buffer.len() {
         let offset = prefix.len();
-        let read = read_retrying_async(reader, &mut buffer[offset..]).await?;
+        let read = read_retrying_async(reader, &mut buffer[offset..])
+            .await
+            .map_err(Error::Read)?;
         if read == 0 {
             break;
         }
@@ -259,7 +261,7 @@ pub async fn passthrough_async<R, W>(
     prefix: &[u8],
     reader: &mut R,
     writer: &mut W,
-) -> io::Result<StreamSummary>
+) -> Result<StreamSummary>
 where
     R: tokio::io::AsyncRead + Unpin,
     W: tokio::io::AsyncWrite + Unpin,
@@ -268,7 +270,9 @@ where
     let mut bytes_written = 0_u64;
 
     if !prefix.is_empty() {
-        tokio::io::AsyncWriteExt::write_all(writer, prefix).await?;
+        tokio::io::AsyncWriteExt::write_all(writer, prefix)
+            .await
+            .map_err(Error::Write)?;
         let prefix_len = prefix.len() as u64;
         bytes_read += prefix_len;
         bytes_written += prefix_len;
@@ -276,17 +280,23 @@ where
 
     let mut buffer = [0_u8; IO_BUFFER_SIZE];
     loop {
-        let read = read_retrying_async(reader, &mut buffer).await?;
+        let read = read_retrying_async(reader, &mut buffer)
+            .await
+            .map_err(Error::Read)?;
         if read == 0 {
             break;
         }
 
-        tokio::io::AsyncWriteExt::write_all(writer, &buffer[..read]).await?;
+        tokio::io::AsyncWriteExt::write_all(writer, &buffer[..read])
+            .await
+            .map_err(Error::Write)?;
         bytes_read += read as u64;
         bytes_written += read as u64;
     }
 
-    tokio::io::AsyncWriteExt::flush(writer).await?;
+    tokio::io::AsyncWriteExt::flush(writer)
+        .await
+        .map_err(Error::Write)?;
     Ok(StreamSummary::new(bytes_read, bytes_written))
 }
 

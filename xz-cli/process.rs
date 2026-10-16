@@ -160,19 +160,12 @@ fn process_file_with_warnings(
         check_stdin_processing(config)?;
     }
 
-    if matches!(config.format, xz_core::config::DecodeMode::Raw)
-        && matches!(
-            config.mode,
-            OperationMode::Compress | OperationMode::Decompress
-        )
-        && !is_stdin
-        && !config.stdout
-        && config.suffix.is_none()
-    {
+    // `xz` refuses this configuration before processing any file, like upstream does. This
+    // only keeps library callers that don't from deriving the output name of raw data, and
+    // then reports the error for each file named.
+    if !is_stdin && config.raw_format_requires_suffix() {
         return Err(FileFailure::from(DiagnosticCause::from(
-            Error::InvalidOption {
-                message: "--format=raw requires --suffix in file mode".into(),
-            },
+            Error::RawFormatRequiresSuffix,
         )));
     }
 

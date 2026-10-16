@@ -232,7 +232,7 @@ pub enum Warning {
     },
 
     /// Input file already has the target suffix
-    #[error("Already has `{}` suffix, skipping", suffix)]
+    #[error("File already has '{suffix}' suffix, skipping")]
     AlreadyHasSuffix {
         /// Path to the input file
         path: PathBuf,
@@ -342,7 +342,7 @@ pub enum Error {
     },
 
     /// Failed to create output file
-    #[error("{}: {source}", path.display())]
+    #[error("{source}")]
     CreateOutput {
         /// Path to the output file
         path: PathBuf,
@@ -359,7 +359,7 @@ pub enum Error {
     },
 
     /// Existing output file could not be removed for `--force`
-    #[error("{}: Cannot remove: {source}", path.display())]
+    #[error("Cannot remove: {source}")]
     RemoveOutput {
         /// Path to the output file
         path: PathBuf,
@@ -418,8 +418,9 @@ pub enum Error {
         source: IoErrorNoCode,
     },
 
-    /// Output file already exists
-    #[error("{}: Output file already exists", path.display())]
+    /// Output file already exists, reported like upstream reports failing to create it
+    /// with `EEXIST`
+    #[error("File exists")]
     OutputExists {
         /// Path to the existing file
         path: PathBuf,
@@ -491,14 +492,25 @@ pub enum Error {
         limit: u64,
     },
 
-    /// Failed to extract file information
-    #[error("File format not recognized ({message})")]
+    /// Failed to extract the information about a file for `--list`
+    #[error("{message}")]
     FileInfoExtraction {
-        /// Path to the file
-        path: String,
-        /// Error message
+        /// Error message, worded like upstream's liblzma error messages
         message: String,
     },
+
+    /// The file to list with `--list` is empty
+    #[error("File is empty")]
+    ListFileEmpty,
+
+    /// The file to list with `--list` is smaller than a Stream Header and a Stream Footer
+    #[error("Too small to be a valid .xz file")]
+    ListFileTooSmall,
+
+    /// `--format=raw` is used to compress or decompress files without `--suffix`, while
+    /// the output is not written to stdout.
+    #[error("With --format=raw, --suffix=.SUF is required unless writing to stdout")]
+    RawFormatRequiresSuffix,
 
     /// List mode does not support reading from stdin.
     #[error("--list does not support reading from standard input")]
@@ -525,31 +537,72 @@ pub enum Error {
         source: IoErrorNoCode,
     },
 
-    /// Failed to write the compressed or decompressed data to stdout, worded like upstream
-    /// `xzdec` does.
-    #[error("Cannot write to standard output: {source}")]
+    /// Failed to read the data to compress, decompress or list
+    #[error("Read error: {source}")]
+    ReadInput {
+        /// Underlying I/O error
+        #[source]
+        source: IoErrorNoCode,
+    },
+
+    /// Failed to seek in the input file to list with `--list`
+    #[error("Error seeking the file: {source}")]
+    SeekInput {
+        /// Underlying I/O error
+        #[source]
+        source: IoErrorNoCode,
+    },
+
+    /// Failed to read the list of input file names given with `--files` or `--files0`
+    #[error("Error reading filenames: {source}")]
+    ReadFileList {
+        /// Underlying I/O error
+        #[source]
+        source: IoErrorNoCode,
+    },
+
+    /// Failed to write the compressed or decompressed data to stdout, which is reported
+    /// about `(stdout)` like upstream `xz` does
+    #[error("Write error: {source}")]
     WriteCodedOutput {
         /// Underlying I/O error.
         #[source]
         source: IoErrorNoCode,
     },
 
-    /// The input file is a directory, which upstream `xzdec` reports as an error when it
-    /// tries to read it, unlike `xz`, which skips it with a warning.
-    #[error("Error reading input file: Is a directory")]
-    ReadInputDirectory,
+    /// Failed to read the input, worded like upstream `xzdec` does
+    #[error("Error reading input file: {source}")]
+    XzdecReadInput {
+        /// Underlying I/O error
+        #[source]
+        source: IoErrorNoCode,
+    },
+
+    /// Failed to write the decompressed data to stdout, worded like upstream `xzdec` does
+    #[error("Cannot write to standard output: {source}")]
+    XzdecWriteOutput {
+        /// Underlying I/O error
+        #[source]
+        source: IoErrorNoCode,
+    },
 }
 
 impl Error {
     /// Returns the output file (or, for [`Error::OpenOutputDirectory`], its directory) this
     /// error is about, if it concerns the output rather than the input.
+    ///
+    /// Like upstream, [`Error::WriteCodedOutput`] is about `(stdout)`.
     pub fn output_path(&self) -> Option<&Path> {
         match self {
-            Error::OpenOutputDirectory { path, .. }
+            Error::CreateOutput { path, .. }
+            | Error::RemoveOutput { path, .. }
+            | Error::OutputExists { path }
+            | Error::OpenOutputDirectory { path, .. }
             | Error::WriteOutputFile { path, .. }
             | Error::SyncOutput { path, .. }
             | Error::SyncOutputDirectory { path, .. }
             | Error::CloseOutput { path, .. } => Some(path),
+            Error::WriteCodedOutput { .. } => Some(Path::new("(stdout)")),
             _ => None,
         }
     }
@@ -561,11 +614,12 @@ impl Error {
             self,
             Error::ListModeStdinUnsupported
                 | Error::StdinUsedForFileList
+                | Error::RawFormatRequiresSuffix
                 | Error::MemlimitTooLow { .. }
                 | Error::CompressedOutputToTerminal
                 | Error::CompressedInputFromTerminal
                 | Error::WriteOutput { .. }
-                | Error::WriteCodedOutput { .. }
+                | Error::XzdecWriteOutput { .. }
         )
     }
 

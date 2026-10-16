@@ -25,7 +25,7 @@ use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::config::{DecompressionOutcome, StreamSummary};
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::io::read_retrying_async;
 use crate::options::{CompressionOptions, DecompressionOptions};
 
@@ -210,9 +210,11 @@ where
     // The requests end once `coder` has returned and dropped its senders.
     while let Some(request) = request_rx.recv().await {
         match request {
-            Request::Write(chunk) => writer.write_all(&chunk).await?,
+            Request::Write(chunk) => writer.write_all(&chunk).await.map_err(Error::Write)?,
             Request::Read(mut buffer) => {
-                let read = read_retrying_async(&mut reader, &mut buffer).await?;
+                let read = read_retrying_async(&mut reader, &mut buffer)
+                    .await
+                    .map_err(Error::Read)?;
                 buffer.truncate(read);
                 if input_tx.send(buffer).await.is_err() {
                     break;
@@ -236,7 +238,7 @@ where
     };
     // Like upstream `xz`, the output produced before an error of `coder` is written out
     // before the error is returned, and an error writing it out takes precedence.
-    writer.flush().await?;
+    writer.flush().await.map_err(Error::Write)?;
     result
 }
 
@@ -907,9 +909,7 @@ mod tests {
 
         let result = compress_async(failing_reader, &mut compressed, &options).await;
 
-        // Should fail with I/O error
-        assert!(result.is_err());
-        matches!(result.unwrap_err(), crate::error::Error::Io(_));
+        assert!(matches!(result, Err(Error::Read(_))), "{result:?}");
     });
 
     // Test that the abort check stops compression before the encoder is advanced.
@@ -1660,7 +1660,7 @@ mod tests {
         let result = compress_async(input.as_slice(), FailingWriter::new(100), &options).await;
 
         assert!(
-            matches!(&result, Err(Error::Io(err)) if err.kind() == std::io::ErrorKind::WriteZero),
+            matches!(&result, Err(Error::Write(err)) if err.kind() == std::io::ErrorKind::WriteZero),
             "{result:?}"
         );
     });

@@ -94,19 +94,54 @@ fn has_compression_extension_no_extension() {
     assert!(!has_compression_extension(Path::new("/path/to/file")));
 }
 
+/// Test that only compressing or decompressing raw data into files needs `--suffix`.
+#[test]
+fn raw_format_requires_suffix_only_for_files() {
+    let raw = CliConfig {
+        format: xz_core::config::DecodeMode::Raw,
+        ..Default::default()
+    };
+    assert!(raw.raw_format_requires_suffix());
+    assert!(CliConfig {
+        mode: OperationMode::Decompress,
+        ..raw.clone()
+    }
+    .raw_format_requires_suffix());
+
+    for config in [
+        CliConfig::default(),
+        CliConfig {
+            stdout: true,
+            ..raw.clone()
+        },
+        CliConfig {
+            suffix: Some(".raw".into()),
+            ..raw.clone()
+        },
+        CliConfig {
+            mode: OperationMode::Test,
+            ..raw.clone()
+        },
+        CliConfig {
+            mode: OperationMode::List,
+            ..raw.clone()
+        },
+    ] {
+        assert!(!config.raw_format_requires_suffix(), "{config:?}");
+    }
+}
+
 /// Test compression output filename generation
 #[test]
 fn generate_output_filename_compress_basic() {
     let input = Path::new("test.txt");
     let output =
-        generate_output_filename(input, OperationMode::Compress, None, XZ_EXTENSION)
-            .unwrap();
+        generate_output_filename(input, OperationMode::Compress, None, XZ_EXTENSION).unwrap();
     assert_eq!(output, PathBuf::from("test.txt.xz"));
 
     let input = Path::new("test");
     let output =
-        generate_output_filename(input, OperationMode::Compress, None, XZ_EXTENSION)
-            .unwrap();
+        generate_output_filename(input, OperationMode::Compress, None, XZ_EXTENSION).unwrap();
     assert_eq!(output, PathBuf::from("test.xz"));
 }
 
@@ -115,14 +150,12 @@ fn generate_output_filename_compress_basic() {
 fn generate_output_filename_compress_trailing_dots() {
     let input = Path::new("file.");
     let output =
-        generate_output_filename(input, OperationMode::Compress, None, XZ_EXTENSION)
-            .unwrap();
+        generate_output_filename(input, OperationMode::Compress, None, XZ_EXTENSION).unwrap();
     assert_eq!(output, PathBuf::from("file..xz"));
 
     let input = Path::new("file..");
     let output =
-        generate_output_filename(input, OperationMode::Compress, None, XZ_EXTENSION)
-            .unwrap();
+        generate_output_filename(input, OperationMode::Compress, None, XZ_EXTENSION).unwrap();
     assert_eq!(output, PathBuf::from("file...xz"));
 }
 
@@ -131,8 +164,7 @@ fn generate_output_filename_compress_trailing_dots() {
 fn generate_output_filename_compress_double_extension() {
     let input = Path::new("file.tar");
     let output =
-        generate_output_filename(input, OperationMode::Compress, None, XZ_EXTENSION)
-            .unwrap();
+        generate_output_filename(input, OperationMode::Compress, None, XZ_EXTENSION).unwrap();
     assert_eq!(output, PathBuf::from("file.tar.xz"));
 }
 
@@ -141,8 +173,7 @@ fn generate_output_filename_compress_double_extension() {
 fn generate_output_filename_compress_with_path() {
     let input = Path::new("/path/to/file.txt");
     let output =
-        generate_output_filename(input, OperationMode::Compress, None, XZ_EXTENSION)
-            .unwrap();
+        generate_output_filename(input, OperationMode::Compress, None, XZ_EXTENSION).unwrap();
     assert_eq!(output, PathBuf::from("/path/to/file.txt.xz"));
 }
 
@@ -151,14 +182,12 @@ fn generate_output_filename_compress_with_path() {
 fn generate_output_filename_decompress_basic() {
     let input = Path::new("test.txt.xz");
     let output =
-        generate_output_filename(input, OperationMode::Decompress, None, XZ_EXTENSION)
-            .unwrap();
+        generate_output_filename(input, OperationMode::Decompress, None, XZ_EXTENSION).unwrap();
     assert_eq!(output, PathBuf::from("test.txt"));
 
     let input = Path::new("test.lzma");
     let output =
-        generate_output_filename(input, OperationMode::Decompress, None, XZ_EXTENSION)
-            .unwrap();
+        generate_output_filename(input, OperationMode::Decompress, None, XZ_EXTENSION).unwrap();
     assert_eq!(output, PathBuf::from("test"));
 }
 
@@ -167,8 +196,7 @@ fn generate_output_filename_decompress_basic() {
 fn generate_output_filename_decompress_with_path() {
     let input = Path::new("/path/to/archive.xz");
     let output =
-        generate_output_filename(input, OperationMode::Decompress, None, XZ_EXTENSION)
-            .unwrap();
+        generate_output_filename(input, OperationMode::Decompress, None, XZ_EXTENSION).unwrap();
     assert_eq!(output, PathBuf::from("/path/to/archive"));
 }
 
@@ -176,8 +204,7 @@ fn generate_output_filename_decompress_with_path() {
 #[test]
 fn generate_output_filename_cat_mode() {
     let input = Path::new("test.txt.xz");
-    let output =
-        generate_output_filename(input, OperationMode::Cat, None, XZ_EXTENSION).unwrap();
+    let output = generate_output_filename(input, OperationMode::Cat, None, XZ_EXTENSION).unwrap();
     assert_eq!(output, PathBuf::from("test.txt"));
 }
 
@@ -185,8 +212,7 @@ fn generate_output_filename_cat_mode() {
 #[test]
 fn generate_output_filename_test_mode() {
     let input = Path::new("test.xz");
-    let output =
-        generate_output_filename(input, OperationMode::Test, None, XZ_EXTENSION).unwrap();
+    let output = generate_output_filename(input, OperationMode::Test, None, XZ_EXTENSION).unwrap();
     assert_eq!(output, PathBuf::new());
 }
 
@@ -194,8 +220,7 @@ fn generate_output_filename_test_mode() {
 #[test]
 fn generate_output_filename_decompress_invalid_extension() {
     let input = Path::new("test.txt");
-    let result =
-        generate_output_filename(input, OperationMode::Decompress, None, XZ_EXTENSION);
+    let result = generate_output_filename(input, OperationMode::Decompress, None, XZ_EXTENSION);
     assert!(result.is_err());
     assert!(matches!(
         result.unwrap_err(),
@@ -207,8 +232,7 @@ fn generate_output_filename_decompress_invalid_extension() {
 #[test]
 fn generate_output_filename_decompress_no_extension() {
     let input = Path::new("test");
-    let result =
-        generate_output_filename(input, OperationMode::Decompress, None, XZ_EXTENSION);
+    let result = generate_output_filename(input, OperationMode::Decompress, None, XZ_EXTENSION);
     assert!(result.is_err());
 }
 
@@ -216,23 +240,14 @@ fn generate_output_filename_decompress_no_extension() {
 #[test]
 fn generate_output_filename_compress_custom_suffix() {
     let input = Path::new("test.txt");
-    let output = generate_output_filename(
-        input,
-        OperationMode::Compress,
-        Some("myext"),
-        XZ_EXTENSION,
-    )
-    .unwrap();
+    let output =
+        generate_output_filename(input, OperationMode::Compress, Some("myext"), XZ_EXTENSION)
+            .unwrap();
     assert_eq!(output, PathBuf::from("test.txt.myext"));
 
     let input = Path::new("file");
-    let output = generate_output_filename(
-        input,
-        OperationMode::Compress,
-        Some("gz"),
-        XZ_EXTENSION,
-    )
-    .unwrap();
+    let output =
+        generate_output_filename(input, OperationMode::Compress, Some("gz"), XZ_EXTENSION).unwrap();
     assert_eq!(output, PathBuf::from("file.gz"));
 }
 
@@ -296,8 +311,7 @@ fn generate_output_filename_decompress_custom_suffix_mismatch() {
 #[test]
 fn generate_output_filename_compress_already_has_suffix() {
     let input = Path::new("test.txt.xz");
-    let result =
-        generate_output_filename(input, OperationMode::Compress, None, XZ_EXTENSION);
+    let result = generate_output_filename(input, OperationMode::Compress, None, XZ_EXTENSION);
     assert!(result.is_err());
     assert!(matches!(
         result,
@@ -305,12 +319,8 @@ fn generate_output_filename_compress_already_has_suffix() {
     ));
 
     let input = Path::new("test.custom");
-    let result = generate_output_filename(
-        input,
-        OperationMode::Compress,
-        Some("custom"),
-        XZ_EXTENSION,
-    );
+    let result =
+        generate_output_filename(input, OperationMode::Compress, Some("custom"), XZ_EXTENSION);
     assert!(result.is_err());
     assert!(matches!(
         result,
@@ -318,12 +328,8 @@ fn generate_output_filename_compress_already_has_suffix() {
     ));
 
     let input = Path::new("test.myext");
-    let result = generate_output_filename(
-        input,
-        OperationMode::Compress,
-        Some(".myext"),
-        XZ_EXTENSION,
-    );
+    let result =
+        generate_output_filename(input, OperationMode::Compress, Some(".myext"), XZ_EXTENSION);
     assert!(result.is_err());
     assert!(matches!(
         result,
@@ -335,12 +341,8 @@ fn generate_output_filename_compress_already_has_suffix() {
 #[test]
 fn generate_output_filename_compress_already_has_format_suffix_with_custom() {
     let input = Path::new("test.txt.xz");
-    let result = generate_output_filename(
-        input,
-        OperationMode::Compress,
-        Some("newxz"),
-        XZ_EXTENSION,
-    );
+    let result =
+        generate_output_filename(input, OperationMode::Compress, Some("newxz"), XZ_EXTENSION);
     assert!(result.is_err());
     assert!(matches!(
         result,
@@ -351,8 +353,7 @@ fn generate_output_filename_compress_already_has_format_suffix_with_custom() {
     ));
 
     let input = Path::new("archive.txz");
-    let result =
-        generate_output_filename(input, OperationMode::Compress, None, XZ_EXTENSION);
+    let result = generate_output_filename(input, OperationMode::Compress, None, XZ_EXTENSION);
     assert!(result.is_err());
     assert!(matches!(
         result,
@@ -364,13 +365,9 @@ fn generate_output_filename_compress_already_has_format_suffix_with_custom() {
 
     // .lzma is not a format suffix for xz; compressing with a custom suffix is allowed.
     let input = Path::new("test.lzma");
-    let output = generate_output_filename(
-        input,
-        OperationMode::Compress,
-        Some("newxz"),
-        XZ_EXTENSION,
-    )
-    .unwrap();
+    let output =
+        generate_output_filename(input, OperationMode::Compress, Some("newxz"), XZ_EXTENSION)
+            .unwrap();
     assert_eq!(output, PathBuf::from("test.lzma.newxz"));
 }
 
@@ -386,12 +383,8 @@ fn generate_output_filename_compress_suffix_check_ignores_force() {
     ));
 
     let input = Path::new("test.custom");
-    let result = generate_output_filename(
-        input,
-        OperationMode::Compress,
-        Some("custom"),
-        XZ_EXTENSION,
-    );
+    let result =
+        generate_output_filename(input, OperationMode::Compress, Some("custom"), XZ_EXTENSION);
     assert!(result.is_err());
     assert!(matches!(
         result,
@@ -905,47 +898,81 @@ impl std::io::Write for FailingWriter {
     }
 }
 
-/// Writing the output failing with a broken pipe is kept as a write error to standard
-/// output, which is reported like upstream `xzdec` does, while other write errors are
-/// reported as failures of the operation.
+/// A reader that fails with an error of `kind`.
+#[derive(Clone, Copy)]
+struct FailingReader {
+    kind: std::io::ErrorKind,
+}
+
+impl std::io::Read for FailingReader {
+    fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+        Err(self.kind.into())
+    }
+}
+
+/// Like upstream, failing to write the output is a write error about standard output, which
+/// a broken pipe is kept as too, so that it can be handled like upstream `xz` and `xzdec` do.
 #[test]
-fn broken_pipe_is_reported_as_stdout_write_error() {
+fn write_errors_are_reported_about_stdout() {
     let compressed = compress_to_xz_bytes(b"data");
     let compress_config = CliConfig {
         mode: OperationMode::Compress,
         ..Default::default()
     };
-    let broken_pipe = FailingWriter {
-        kind: std::io::ErrorKind::BrokenPipe,
+
+    for kind in [
+        std::io::ErrorKind::BrokenPipe,
+        std::io::ErrorKind::PermissionDenied,
+    ] {
+        let writer = FailingWriter { kind };
+        for err in [
+            compress_file(&b"data"[..], writer, &compress_config).unwrap_err(),
+            decompress_file(&compressed[..], writer, &CliConfig::default()).unwrap_err(),
+        ] {
+            let source_kind = match err.as_error() {
+                Some(Error::WriteCodedOutput { source }) => source.kind(),
+                _ => panic!("unexpected error: {err:?}"),
+            };
+            assert_eq!(source_kind, kind);
+            let message = Diagnostic::new(err, "xz", Some(Path::new("file.xz"))).to_string();
+            assert!(
+                message.starts_with("xz: (stdout): Write error: ") && !message.contains("os error"),
+                "unexpected message: {message}"
+            );
+        }
+    }
+}
+
+/// Like upstream, failing to read the input is a read error about the input.
+#[test]
+fn read_errors_are_reported_about_input() {
+    let reader = FailingReader {
+        kind: std::io::ErrorKind::PermissionDenied,
     };
-    let other = FailingWriter {
-        kind: std::io::ErrorKind::Other,
+    let compress_config = CliConfig {
+        mode: OperationMode::Compress,
+        ..Default::default()
     };
 
     for err in [
-        compress_file(&b"data"[..], broken_pipe, &compress_config).unwrap_err(),
-        decompress_file(&compressed[..], broken_pipe, &CliConfig::default()).unwrap_err(),
+        compress_file(reader, Vec::new(), &compress_config).unwrap_err(),
+        decompress_file(reader, Vec::new(), &CliConfig::default()).unwrap_err(),
     ] {
-        let kind = match err.as_error() {
-            Some(Error::WriteCodedOutput { source }) => source.kind(),
-            _ => panic!("unexpected error: {err:?}"),
-        };
-        assert_eq!(kind, std::io::ErrorKind::BrokenPipe);
+        assert!(
+            matches!(err.as_error(), Some(Error::ReadInput { .. })),
+            "unexpected error: {err:?}"
+        );
         let message = Diagnostic::new(err, "xz", Some(Path::new("file.xz"))).to_string();
         assert!(
-            message.starts_with("xz: Cannot write to standard output: "),
+            message.starts_with("xz: file.xz: Read error: ") && !message.contains("os error"),
             "unexpected message: {message}"
         );
     }
 
-    let err = compress_file(&b"data"[..], other, &compress_config).unwrap_err();
+    let err = decompress_file(reader, Vec::new(), &CliConfig::default()).unwrap_err();
+    let message = Diagnostic::new(err, "xz", None).to_string();
     assert!(
-        matches!(err.as_error(), Some(Error::Compression { .. })),
-        "unexpected error: {err:?}"
-    );
-    let err = decompress_file(&compressed[..], other, &CliConfig::default()).unwrap_err();
-    assert!(
-        matches!(err.as_error(), Some(Error::Decompression { .. })),
-        "unexpected error: {err:?}"
+        message.starts_with("xz: (stdin): Read error: "),
+        "unexpected message: {message}"
     );
 }

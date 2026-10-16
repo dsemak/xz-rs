@@ -268,7 +268,7 @@ async fn xz_utils_version(path: &str) -> Option<(u32, u32)> {
 
 /// Finds the upstream XZ Utils binary `name` if a release recent enough to compare
 /// diagnostics with is installed.
-async fn find_upstream_binary(name: &str) -> Option<String> {
+pub async fn find_upstream_binary(name: &str) -> Option<String> {
     let path = find_system_binary(name)?;
     let version = xz_utils_version(&path).await?;
     (version >= UPSTREAM_MIN_VERSION).then_some(path)
@@ -278,7 +278,7 @@ async fn find_upstream_binary(name: &str) -> Option<String> {
 /// `programs`.
 ///
 /// Lines without such a prefix are kept unchanged.
-fn strip_program_names(stderr: &str, programs: &[&str]) -> String {
+pub fn strip_program_names(stderr: &str, programs: &[&str]) -> String {
     stderr
         .lines()
         .map(|line| {

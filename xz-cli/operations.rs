@@ -17,7 +17,7 @@ use xz_core::{
         MemlimitAdjustment,
     },
     pipeline::{prepare_compress, prepare_decompress, PreparedCompression, PreparedDecompression},
-    ratio, Error as CoreError, UnknownInputPolicy,
+    ratio, Error as CoreError, UnknownInputPolicy, XZ_STREAM_HEADER_SIZE,
 };
 
 use crate::config::CliConfig;
@@ -50,19 +50,21 @@ fn xz_message_from_core_error(err: &CoreError) -> String {
 /// Converts an error of the compression or decompression pipeline into a diagnostic, wrapping
 /// its message with `to_error`.
 ///
-/// A broken pipe is kept as [`Error::WriteCodedOutput`] instead, so that it can be handled
-/// like upstream `xz` and `xzdec` do. Only writing to standard output can fail with it, as
-/// output files are regular files and reading never does.
+/// Like upstream, failing to read the input is a read error about the input. Failing to write
+/// the output is a write error about standard output, which a broken pipe is kept as too, so
+/// that it can be handled like upstream `xz` and `xzdec` do. When the output is written to a
+/// file, [`crate::io::OutputFile::abort`] reports a write error about that file instead.
 ///
 /// Errors about the memory usage limit keep the required memory and the limit, which
 /// upstream reports on a second line (see [`Error::detail`]).
 fn diagnostic_from_core_error(err: CoreError, to_error: fn(String) -> Error) -> DiagnosticCause {
     match err {
-        CoreError::Io(source) if source.kind() == io::ErrorKind::BrokenPipe => {
-            DiagnosticCause::from(Error::WriteCodedOutput {
-                source: IoErrorNoCode::new(source),
-            })
-        }
+        CoreError::Read(source) => DiagnosticCause::from(Error::ReadInput {
+            source: IoErrorNoCode::new(source),
+        }),
+        CoreError::Write(source) => DiagnosticCause::from(Error::WriteCodedOutput {
+            source: IoErrorNoCode::new(source),
+        }),
         CoreError::MemlimitTooLow {
             required, limit, ..
         } => DiagnosticCause::from(Error::MemlimitTooLow { required, limit }),
@@ -949,13 +951,28 @@ pub fn list_file_with_context(
 ) -> Result<ListSummary> {
     let mut file = crate::io::open_input_file(input_path, config)?;
 
-    // Extract file info
+    // Like upstream, files too small to be valid are refused before anything is decoded.
+    let file_size = file
+        .metadata()
+        .map_err(|source| {
+            DiagnosticCause::from(Error::OpenInput {
+                source: IoErrorNoCode::new(source),
+            })
+        })?
+        .len();
+    if file_size == 0 {
+        return Err(DiagnosticCause::from(Error::ListFileEmpty));
+    }
+    if file_size < 2 * XZ_STREAM_HEADER_SIZE as u64 {
+        return Err(DiagnosticCause::from(Error::ListFileTooSmall));
+    }
+
     let memlimit = config.memory_limit.and_then(std::num::NonZeroU64::new);
-    let info = file_info::extract_file_info(&mut file, memlimit).map_err(|e| {
-        DiagnosticCause::from(Error::FileInfoExtraction {
-            path: input_path.display().to_string(),
-            message: e.to_string(),
-        })
+    let info = file_info::extract_file_info(&mut file, memlimit).map_err(|err| match err {
+        CoreError::Io(source) => DiagnosticCause::from(Error::SeekInput {
+            source: IoErrorNoCode::new(source),
+        }),
+        err => diagnostic_from_core_error(err, |message| Error::FileInfoExtraction { message }),
     })?;
 
     let summary = ListSummary {

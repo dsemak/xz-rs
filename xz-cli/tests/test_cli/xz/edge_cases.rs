@@ -201,7 +201,9 @@ add_test!(already_compressed, async {
         .run_cargo("xz", &["-f", "-k", &compressed_path])
         .await;
     assert!(!output.status.success());
-    assert!(output.stderr.contains("Already has `.xz` suffix, skipping"));
+    assert!(output
+        .stderr
+        .contains("File already has '.xz' suffix, skipping"));
     assert!(!fixture.file_exists(&format!("{FILE_NAME}.xz.xz")));
 });
 
@@ -363,7 +365,7 @@ add_test!(
             output.stderr,
             format!(
                 "xz: {input_path}: Unsupported type of integrity check; not verifying file \
-             integrity\nxz: {input_path}: {output_path}: Output file already exists\n"
+             integrity\nxz: {output_path}: File exists\n"
             )
         );
         fixture.assert_files(
@@ -390,10 +392,7 @@ add_test!(decompress_raw_keeps_existing_output, async {
     args.extend(["-d", &raw_path]);
     let output = fixture.run_cargo("xz", &args).await;
     assert_eq!(output.status.code(), Some(1));
-    assert_eq!(
-        output.stderr,
-        format!("xz: {raw_path}: {data_path}: Output file already exists\n")
-    );
+    assert_eq!(output.stderr, format!("xz: {data_path}: File exists\n"));
     fixture.assert_files(&["data", "data.raw"], &[b"data\n", &raw]);
 });
 

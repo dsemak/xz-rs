@@ -3,6 +3,7 @@
 //! A minimal decompression-only utility for XZ files that serves as a drop-in
 //! replacement for xz --decompress --stdout in common scenarios.
 
+use std::io;
 use std::process;
 
 mod opts;
@@ -11,7 +12,7 @@ use opts::XzDecOpts;
 
 use xz_cli::{
     format_diagnostic_for_stderr, restore_default_sigpipe, run_cli, Diagnostic, DiagnosticCause,
-    Error, ExitStatus, Warning,
+    Error, ExitStatus, IoErrorNoCode, Warning,
 };
 
 const PROGRAM_NAME: &str = "xzdec";
@@ -20,15 +21,36 @@ const PROGRAM_NAME: &str = "xzdec";
 ///
 /// Upstream `xzdec` has no warnings: it doesn't ask liblzma to tell about integrity checks
 /// that it doesn't support, so Streams whose integrity check isn't verified aren't reported,
-/// and it fails to read a directory instead of skipping it.
+/// and it fails to read a directory instead of skipping it. Read and write errors are worded
+/// differently from upstream `xz`.
 fn upstream_diagnostic(diagnostic: Diagnostic) -> Option<Diagnostic> {
-    match diagnostic.cause.as_warning() {
-        Some(Warning::UnsupportedCheck) => None,
-        Some(Warning::Directory) => Some(Diagnostic {
-            cause: DiagnosticCause::from(Error::ReadInputDirectory),
-            ..diagnostic
-        }),
-        _ => Some(diagnostic),
+    let cause = match diagnostic.cause {
+        DiagnosticCause::Warning(Warning::UnsupportedCheck) => return None,
+        DiagnosticCause::Warning(Warning::Directory) => Error::XzdecReadInput {
+            source: IoErrorNoCode::new(is_a_directory()),
+        },
+        DiagnosticCause::Error(Error::ReadInput { source }) => Error::XzdecReadInput { source },
+        DiagnosticCause::Error(Error::WriteCodedOutput { source }) => {
+            Error::XzdecWriteOutput { source }
+        }
+        _ => return Some(diagnostic),
+    };
+    Some(Diagnostic {
+        cause: DiagnosticCause::from(cause),
+        ..diagnostic
+    })
+}
+
+/// Returns the error that reading a directory fails with, which upstream `xzdec` reports.
+fn is_a_directory() -> io::Error {
+    #[cfg(unix)]
+    {
+        io::Error::from_raw_os_error(libc::EISDIR)
+    }
+    // Elsewhere, raw OS error codes are not errno values, so the text is spelled out.
+    #[cfg(not(unix))]
+    {
+        io::Error::other("Is a directory")
     }
 }
 

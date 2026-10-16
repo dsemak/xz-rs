@@ -162,7 +162,7 @@ pub mod pipeline;
 pub use crate::error::{BackendError, Error, Result};
 pub use crate::header::{
     is_known_decode_format, read_decode_format_probe_prefix, LZMA_ALONE_HEADER_SIZE,
-    XZ_STREAM_HEADER_MAGIC,
+    XZ_STREAM_HEADER_MAGIC, XZ_STREAM_HEADER_SIZE,
 };
 pub use crate::threading::Threading;
 pub use buffer::{Allocator, Buffer, Deallocator, DeallocatorFn, GlobalAllocator};

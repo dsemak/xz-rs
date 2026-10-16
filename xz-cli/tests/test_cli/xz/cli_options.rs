@@ -787,7 +787,9 @@ add_test!(custom_suffix_already_present, async {
         .run_cargo("xz", &["-S", "newxz", "-k", &file_path])
         .await;
     assert!(!output.status.success());
-    assert!(output.stderr.contains("Already has `.xz` suffix, skipping"));
+    assert!(output
+        .stderr
+        .contains("File already has '.xz' suffix, skipping"));
     assert!(!fixture.file_exists("already.xz.newxz"));
 });
 

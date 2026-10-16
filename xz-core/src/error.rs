@@ -16,8 +16,15 @@ pub enum Error {
     /// Failure returned by the safe liblzma wrapper.
     Backend(BackendError),
 
-    /// I/O failure while reading input or writing output.
+    /// I/O failure other than reading the input or writing the output, e.g. of creating a
+    /// thread.
     Io(std::io::Error),
+
+    /// Reading the input failed.
+    Read(std::io::Error),
+
+    /// Writing the output failed.
+    Write(std::io::Error),
 
     /// The requested thread count exceeds the safe limit for the host.
     InvalidThreadCount {
@@ -84,6 +91,8 @@ impl fmt::Display for Error {
         match self {
             Error::Backend(err) => write!(f, "liblzma backend error: {err}"),
             Error::Io(err) => write!(f, "I/O error: {err}"),
+            Error::Read(err) => write!(f, "read error: {err}"),
+            Error::Write(err) => write!(f, "write error: {err}"),
             Error::InvalidThreadCount { requested, maximum } => write!(
                 f,
                 "requested {requested} threads exceeds safe limit of {maximum}",
@@ -121,7 +130,7 @@ impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Error::Backend(err) => Some(err),
-            Error::Io(err) => Some(err),
+            Error::Io(err) | Error::Read(err) | Error::Write(err) => Some(err),
             _ => None,
         }
     }

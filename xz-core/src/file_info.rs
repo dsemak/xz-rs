@@ -1,12 +1,12 @@
 //! High-level API for extracting metadata from XZ files.
 
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{self, Read, Seek, SeekFrom};
 use std::num::NonZeroU64;
 
 use lzma_safe::stream::StreamFlags;
 use lzma_safe::{BlockInfo as LzmaBlockInfo, Index, IndexEntry, StreamInfo as LzmaStreamInfo};
 
-use crate::{Error, Result};
+use crate::{BackendError, Error, Result};
 
 /// Size of an XZ Stream Header/Footer in bytes.
 const STREAM_HEADER_SIZE: usize = lzma_safe::stream::HEADER_SIZE;
@@ -152,11 +152,35 @@ impl BlockInfo {
     }
 }
 
+/// Returns the error that liblzma's file info decoder reports when the structure of the file
+/// is invalid.
+fn corrupt() -> Error {
+    Error::Backend(BackendError::DataError)
+}
+
+/// Converts `err` of decoding a part of the file other than the first Stream Header like
+/// liblzma's file info decoder does: once the file is known to begin with a Stream Header,
+/// Magic Bytes that don't match mean that the data is corrupt, not that its format is
+/// unknown.
+fn hide_format_error(err: BackendError) -> Error {
+    match err {
+        BackendError::FormatError => corrupt(),
+        err => Error::Backend(err),
+    }
+}
+
 /// Read exactly `buf.len()` bytes at an absolute file offset.
+///
+/// A file that ends before is reported like liblzma reports input that ends too early.
 fn read_exact_at<R: Read + Seek>(reader: &mut R, offset: u64, buf: &mut [u8]) -> Result<()> {
     reader.seek(SeekFrom::Start(offset))?;
-    reader.read_exact(buf)?;
-    Ok(())
+    reader.read_exact(buf).map_err(|err| {
+        if err.kind() == io::ErrorKind::UnexpectedEof {
+            Error::Backend(BackendError::BufError)
+        } else {
+            Error::Read(err)
+        }
+    })
 }
 
 /// Read an XZ Stream Header (`LZMA_STREAM_HEADER_SIZE`) at an absolute file offset.
@@ -210,13 +234,26 @@ fn consume_stream_padding<R: Read + Seek>(reader: &mut R, mut pos: u64) -> Resul
 /// a multiple of four bytes.
 fn checked_index_len(index_size: u64) -> Result<usize> {
     if !index_size.is_multiple_of(STREAM_PADDING_ALIGNMENT_BYTES) {
-        return Err(Error::InvalidOption(
-            "Index size in Stream Footer is not a multiple of 4".into(),
-        ));
+        return Err(corrupt());
     }
 
-    usize::try_from(index_size)
-        .map_err(|_| Error::InvalidOption("Index size is too large for this platform".into()))
+    // An Index that doesn't fit into the address space cannot be decoded.
+    usize::try_from(index_size).map_err(|_| Error::Backend(BackendError::MemError))
+}
+
+/// Decode the Index field `index_buf`, whose decoded form may use up to `memlimit` bytes.
+fn decode_index(index_buf: &[u8], memlimit: u64) -> Result<Index> {
+    let mut required = memlimit;
+    Index::decode_xz_index_field(index_buf, &mut required).map_err(|err| match err {
+        BackendError::MemLimitError => Error::MemlimitExceeded {
+            required,
+            limit: memlimit,
+        },
+        // The Index field is decoded from a buffer of its exact size, so needing more input
+        // means that it is corrupt.
+        BackendError::BufError => corrupt(),
+        err => hide_format_error(err),
+    })
 }
 
 /// Parse a single XZ Stream by reading the Stream Footer, Index field, and Stream Header.
@@ -228,54 +265,41 @@ fn parse_stream_from_end<R: Read + Seek>(
     memlimit: u64,
 ) -> Result<(Index, u64)> {
     if footer_end < MIN_STREAM_SIZE {
-        return Err(Error::InvalidOption(
-            "File is too small to contain a complete XZ stream".into(),
-        ));
+        return Err(corrupt());
     }
 
     let footer_start = footer_end - STREAM_HEADER_SIZE_U64;
     let footer = read_stream_footer_at(reader, footer_start)?;
 
-    let footer_flags = StreamFlags::decode_footer(&footer).map_err(Error::Backend)?;
+    let footer_flags = StreamFlags::decode_footer(&footer).map_err(hide_format_error)?;
     let Some(index_size_u64) = footer_flags.backward_size else {
-        return Err(Error::InvalidOption(
-            "Stream Footer did not contain Backward Size".into(),
-        ));
+        return Err(corrupt());
     };
 
     let index_len = checked_index_len(index_size_u64)?;
 
     let index_end = footer_start;
     if index_end < index_size_u64 {
-        return Err(Error::InvalidOption(
-            "Stream Footer Backward Size points outside of the file".into(),
-        ));
+        return Err(corrupt());
     }
     let index_start = index_end - index_size_u64;
 
     let mut index_buf = vec![0u8; index_len];
     read_exact_at(reader, index_start, &mut index_buf)?;
 
-    let mut index = Index::decode_xz_index_field(&index_buf, memlimit).map_err(Error::Backend)?;
+    let mut index = decode_index(&index_buf, memlimit)?;
     index
         .set_stream_flags_from_footer(&footer)
-        .map_err(Error::Backend)?;
+        .map_err(hide_format_error)?;
 
     let stream_size = index.stream_size();
-    if stream_size < MIN_STREAM_SIZE {
-        return Err(Error::InvalidOption(
-            "Decoded stream size is too small".into(),
-        ));
-    }
-    if stream_size > footer_end {
-        return Err(Error::InvalidOption(
-            "Decoded stream size points outside of the file".into(),
-        ));
+    if stream_size < MIN_STREAM_SIZE || stream_size > footer_end {
+        return Err(corrupt());
     }
 
     let stream_start = footer_end - stream_size;
     let header = read_stream_header_at(reader, stream_start)?;
-    StreamFlags::compare_header_footer(&header, &footer).map_err(Error::Backend)?;
+    StreamFlags::compare_header_footer(&header, &footer).map_err(hide_format_error)?;
 
     Ok((index, stream_start))
 }
@@ -296,25 +320,28 @@ fn parse_stream_from_end<R: Read + Seek>(
 ///
 /// # Errors
 ///
-/// Returns an error if:
+/// Errors are reported like liblzma's file info decoder reports them:
 ///
-/// - The file is not a valid XZ file
-/// - Seeking fails
-/// - The file is corrupted
-/// - Memory limit is exceeded
+/// - [`Error::Backend`] with [`BackendError::FormatError`] if the file doesn't begin with
+///   the Magic Bytes of an XZ Stream Header
+/// - [`Error::Backend`] with [`BackendError::DataError`] if the file is corrupt, or with
+///   [`BackendError::BufError`] if it ends earlier than its structure says
+/// - [`Error::MemlimitExceeded`] if decoding an Index needs more memory than `memlimit`
+/// - [`Error::Read`] if reading fails, or [`Error::Io`] if seeking fails
 pub fn extract_file_info<R: Read + Seek>(
     reader: &mut R,
     memlimit: Option<NonZeroU64>,
 ) -> Result<FileInfo> {
     let file_size = reader.seek(SeekFrom::End(0))?;
-    if file_size == 0 {
-        return Err(Error::InvalidOption("File is empty".into()));
-    }
 
-    if file_size < MIN_STREAM_SIZE {
-        return Err(Error::InvalidOption(
-            "File is too small to be a valid XZ file".into(),
-        ));
+    // Like liblzma, the Stream Header at the beginning of the file is checked first, so that
+    // only a file whose Magic Bytes don't match is reported as having an unknown format.
+    if file_size < STREAM_HEADER_SIZE_U64 {
+        return Err(Error::Backend(BackendError::FormatError));
+    }
+    StreamFlags::decode_header(&read_stream_header_at(reader, 0)?).map_err(Error::Backend)?;
+    if !file_size.is_multiple_of(STREAM_PADDING_ALIGNMENT_BYTES) {
+        return Err(corrupt());
     }
 
     let memlimit_value = memlimit.map_or(u64::MAX, std::num::NonZero::get);
@@ -332,24 +359,12 @@ pub fn extract_file_info<R: Read + Seek>(
 
         indices_rev.push(index);
         pos = stream_start;
-
-        // If we've reached the beginning, stop.
-        if pos == 0 {
-            break;
-        }
     }
 
-    if indices_rev.is_empty() {
-        return Err(Error::InvalidOption(
-            "No XZ streams were found in the input".into(),
-        ));
-    }
-
+    // The file is not empty, so at least one Stream has been parsed.
     indices_rev.reverse();
     let mut it = indices_rev.into_iter();
-    let mut combined = it
-        .next()
-        .ok_or_else(|| Error::InvalidOption("No XZ streams were found in the input".into()))?;
+    let mut combined = it.next().ok_or_else(corrupt)?;
     for idx in it {
         combined.append(idx).map_err(Error::Backend)?;
     }
@@ -660,5 +675,108 @@ mod tests {
             let ratio = ratio(block.total_size, block.uncompressed_size);
             assert!(ratio > 0.0);
         }
+    }
+
+    /// Compresses `data` into a single XZ Stream with the default options.
+    fn compress_to_xz(data: &[u8]) -> Vec<u8> {
+        let mut compressed = Vec::new();
+        crate::pipeline::compress(
+            data,
+            &mut compressed,
+            &crate::options::CompressionOptions::default(),
+        )
+        .unwrap();
+        compressed
+    }
+
+    /// Test that errors are classified like liblzma's file info decoder does: only a file that
+    /// doesn't begin with the Magic Bytes has an unrecognized format, and any other problem in
+    /// its structure means that it is corrupt.
+    #[test]
+    fn test_extract_file_info_errors_match_liblzma() {
+        let compressed = compress_to_xz(b"The quick brown fox jumps over the lazy dog");
+        let mut padded_unaligned = compressed.clone();
+        padded_unaligned.extend_from_slice(&[0; 3]);
+        let mut trailing_garbage = compressed.clone();
+        trailing_garbage.extend_from_slice(b"garbage!");
+        let mut corrupt_index = compressed.clone();
+        let index_byte = compressed.len() - STREAM_HEADER_SIZE - 2;
+        corrupt_index[index_byte] ^= 0xFF;
+
+        let cases: [(&str, Vec<u8>, BackendError); 8] = [
+            ("empty", Vec::new(), BackendError::FormatError),
+            (
+                "shorter than a header",
+                b"short".to_vec(),
+                BackendError::FormatError,
+            ),
+            ("text", vec![b'x'; 64], BackendError::FormatError),
+            (
+                "header only",
+                compressed[..STREAM_HEADER_SIZE].to_vec(),
+                BackendError::DataError,
+            ),
+            (
+                "truncated",
+                compressed[..compressed.len() - 4].to_vec(),
+                BackendError::DataError,
+            ),
+            (
+                "unaligned padding",
+                padded_unaligned,
+                BackendError::DataError,
+            ),
+            (
+                "trailing garbage",
+                trailing_garbage,
+                BackendError::DataError,
+            ),
+            ("corrupt index", corrupt_index, BackendError::DataError),
+        ];
+        for (name, data, expected) in cases {
+            let result = extract_file_info(&mut Cursor::new(data), None);
+            assert!(
+                matches!(&result, Err(Error::Backend(err)) if *err == expected),
+                "{name}: {:?}",
+                result.err()
+            );
+        }
+    }
+
+    /// Test that an Index that needs more memory than the limit reports the memory needed.
+    #[test]
+    fn test_extract_file_info_memlimit() {
+        let compressed = compress_to_xz(b"The quick brown fox jumps over the lazy dog");
+
+        let result = extract_file_info(&mut Cursor::new(compressed), NonZeroU64::new(1));
+
+        assert!(
+            matches!(result, Err(Error::MemlimitExceeded { required, limit: 1 }) if required > 1),
+            "{:?}",
+            result.err()
+        );
+    }
+
+    /// Test that failing to read the file is reported as a read error.
+    #[test]
+    fn test_extract_file_info_read_error() {
+        /// A seekable reader whose reads fail.
+        struct FailingReader;
+
+        impl Read for FailingReader {
+            fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+                Err(io::Error::other("read failed"))
+            }
+        }
+
+        impl Seek for FailingReader {
+            fn seek(&mut self, _pos: SeekFrom) -> io::Result<u64> {
+                Ok(64)
+            }
+        }
+
+        let result = extract_file_info(&mut FailingReader, None);
+
+        assert!(matches!(result, Err(Error::Read(_))), "{:?}", result.err());
     }
 }

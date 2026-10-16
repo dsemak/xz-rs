@@ -335,6 +335,23 @@ add_test!(raw_format_stdin_writes_to_stdout, async {
     assert!(!output.stdout_raw.is_empty());
 });
 
+// Test that, like upstream, raw mode without --suffix is not refused when only standard input
+// is named, as its output is written to stdout.
+add_test!(raw_format_stdin_operands_do_not_require_suffix, async {
+    let mut fixture = Fixture::with_file("stdin-anchor.txt", b"anchor");
+
+    let output = fixture
+        .run_with_stdin_raw(
+            BinaryType::cargo("xz"),
+            &["--format=raw", "--lzma1=preset=0", "-", "-"],
+            b"foo",
+        )
+        .await;
+    assert!(output.status.success(), "{}", output.stderr);
+    assert!(output.stderr.is_empty(), "{}", output.stderr);
+    assert!(!output.stdout_raw.is_empty());
+});
+
 // Test raw mode reports empty input as truncated, from stdin and from files, like upstream.
 add_test!(raw_format_empty_input_is_unexpected_end, async {
     const FILE_NAME: &str = "empty.raw";
@@ -775,7 +792,9 @@ add_test!(already_xz_extension, async {
     // Compress file that already has .xz extension
     let output = fixture.run_cargo("xz", &["-f", "-k", &file_path]).await;
     assert!(!output.status.success());
-    assert!(output.stderr.contains("Already has `.xz` suffix, skipping"));
+    assert!(output
+        .stderr
+        .contains("File already has '.xz' suffix, skipping"));
     assert!(!fixture.file_exists("file.xz.xz"));
 });
 

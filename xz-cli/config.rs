@@ -124,3 +124,22 @@ impl Default for CliConfig {
         }
     }
 }
+
+impl CliConfig {
+    /// Returns `true` if input files named on the command line or in a list can't be
+    /// processed with this configuration, because the name of the output file can't be
+    /// derived from that of the input without `--suffix` when compressing or decompressing
+    /// raw data into a file.
+    ///
+    /// Like upstream `xz`, standard input can be processed anyway, as its output is written
+    /// to standard output (see [`crate::Error::RawFormatRequiresSuffix`]).
+    pub fn raw_format_requires_suffix(&self) -> bool {
+        self.format == DecodeMode::Raw
+            && matches!(
+                self.mode,
+                OperationMode::Compress | OperationMode::Decompress
+            )
+            && !self.stdout
+            && self.suffix.is_none()
+    }
+}

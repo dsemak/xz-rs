@@ -1,10 +1,10 @@
 //! Command line argument parsing for xz utility
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use clap::Parser;
 
-use xz_cli::{parse_memory_limit, validate_suffix, CliConfig, OperationMode};
+use xz_cli::{parse_memory_limit, validate_suffix, CliConfig, Error, OperationMode};
 use xz_core::{config::DecodeMode, options::IntegrityCheck};
 
 /// Modern XZ compression utility
@@ -274,9 +274,7 @@ impl XzOpts {
         format: DecodeMode,
     ) -> Result<IntegrityCheck, Box<dyn std::error::Error>> {
         match (format, self.check.as_deref()) {
-            (DecodeMode::Lzma | DecodeMode::Raw, Some("none") | None) => {
-                Ok(IntegrityCheck::None)
-            }
+            (DecodeMode::Lzma | DecodeMode::Raw, Some("none") | None) => Ok(IntegrityCheck::None),
             (DecodeMode::Lzma, Some(other)) => {
                 Err(format!("{other}: Integrity checks are not supported in .lzma format").into())
             }
@@ -320,7 +318,7 @@ impl XzOpts {
         let memory_limit = self.memlimit_decompress.or(self.memory);
         let compression_memory_limit = self.memlimit_compress.or(self.memory);
         let mt_memory_limit = self.memlimit_mt_decompress.or(self.memory);
-        Ok(CliConfig {
+        let config = CliConfig {
             mode: self.operation_mode(),
             force: self.force,
             keep: self.keep,
@@ -348,7 +346,18 @@ impl XzOpts {
             synchronous: !self.no_sync,
             refuse_terminal: true,
             report_short_input_truncated: false,
-        })
+        };
+
+        // Like upstream, this is refused before anything is processed if any input other
+        // than standard input is named on the command line or in a list.
+        let names_files = self.files_from_file.is_some()
+            || self.files0_from_file.is_some()
+            || self.files.iter().any(|file| file != Path::new("-"));
+        if names_files && config.raw_format_requires_suffix() {
+            return Err(Error::RawFormatRequiresSuffix.into());
+        }
+
+        Ok(config)
     }
 }
 

@@ -1,4 +1,6 @@
 pub mod common;
+#[cfg(unix)]
+mod diagnostics;
 mod lzcat;
 mod lzma;
 #[cfg(unix)]

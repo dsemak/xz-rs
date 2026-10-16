@@ -78,13 +78,15 @@ impl Index {
 
     /// Decode an XZ Index field (as stored in the Stream) into an [`Index`].
     ///
+    /// If decoding fails with [`Error::MemLimitError`], `memlimit` is set to the amount of
+    /// memory that would have been needed, which is left unchanged otherwise.
+    ///
     /// # Errors
     ///
     /// Returns an error if the Index field is corrupted, truncated, or if
     /// decoding exceeds `memlimit`.
-    pub fn decode_xz_index_field(index_field: &[u8], memlimit: u64) -> Result<Self> {
-        let mut limit = memlimit;
-        let (index, consumed) = ffi::decode_xz_index_field(&mut limit, index_field, None)?;
+    pub fn decode_xz_index_field(index_field: &[u8], memlimit: &mut u64) -> Result<Self> {
+        let (index, consumed) = ffi::decode_xz_index_field(memlimit, index_field, None)?;
         if consumed != index_field.len() {
             // The caller should provide exactly the Index field bytes.
             return Err(Error::DataError);
@@ -834,7 +836,8 @@ mod tests {
         let index = decoder.index().unwrap();
 
         let encoded = index.encode_xz_index_field().unwrap();
-        let mut decoded_index = Index::decode_xz_index_field(&encoded, u64::MAX).unwrap();
+        let mut memlimit = u64::MAX;
+        let mut decoded_index = Index::decode_xz_index_field(&encoded, &mut memlimit).unwrap();
         let footer = compressed[compressed.len() - crate::stream::HEADER_SIZE..]
             .try_into()
             .unwrap();
@@ -846,6 +849,24 @@ mod tests {
         assert_eq!(decoded_index.uncompressed_size(), index.uncompressed_size());
         assert_eq!(decoded_index.stream_size(), index.stream_size());
         assert_eq!(decoded_index.checks(), index.checks());
+    }
+
+    /// Test that decoding an Index field over the memory usage limit reports the memory
+    /// needed, and that the limit is left unchanged on success.
+    #[test]
+    fn index_xz_index_field_reports_memory_needed() {
+        let compressed = compress_to_xz_stream(b"Lazzy dog jumps over the lazy fox").unwrap();
+        let decoder = create_test_decoder_from_compressed(&compressed).unwrap();
+        let encoded = decoder.index().unwrap().encode_xz_index_field().unwrap();
+
+        let mut memlimit = 1;
+        let result = Index::decode_xz_index_field(&encoded, &mut memlimit);
+        assert!(matches!(result, Err(Error::MemLimitError)));
+        assert!(memlimit > 1, "{memlimit}");
+
+        let needed = memlimit;
+        Index::decode_xz_index_field(&encoded, &mut memlimit).unwrap();
+        assert_eq!(memlimit, needed);
     }
 
     /// Test `IndexIterator` with Stream mode using Iterator trait.
