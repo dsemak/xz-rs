@@ -36,8 +36,11 @@ pub struct Encoder {
     total_in: u64,
     /// Total number of bytes written to output so far.
     total_out: u64,
-    /// Keeps filter option buffers alive for the duration of the encoder (used for MT).
-    _prepared_filters: Option<options::RawFilters>,
+    /// Keeps the option buffers of every filter chain passed to liblzma alive until the
+    /// encoder is dropped. liblzma keeps shallow copies of the chains, which still point to
+    /// these buffers (such as a preset dictionary), and may initialize a Block encoder from
+    /// an older copy even after the chain has been changed with [`Encoder::update_filters`].
+    prepared_filters: Vec<options::RawFilters>,
 }
 
 impl Encoder {
@@ -78,7 +81,7 @@ impl Encoder {
             stream: Some(stream),
             total_in: 0,
             total_out: 0,
-            _prepared_filters: None,
+            prepared_filters: Vec::new(),
         })
     }
 
@@ -117,7 +120,7 @@ impl Encoder {
             stream: Some(stream),
             total_in: 0,
             total_out: 0,
-            _prepared_filters: Some(prepared_filters),
+            prepared_filters: vec![prepared_filters],
         })
     }
 
@@ -147,7 +150,7 @@ impl Encoder {
             stream: Some(stream),
             total_in: 0,
             total_out: 0,
-            _prepared_filters: prepared_filters,
+            prepared_filters: prepared_filters.into_iter().collect(),
         })
     }
 
@@ -266,11 +269,18 @@ impl Encoder {
     /// Returns [`crate::Error::MemError`] if memory allocation fails.
     /// Returns [`crate::Error::ProgError`] if the encoder has finished or can't change the
     /// filter chain at this point.
+    ///
+    /// The option buffers of every chain passed in, such as a preset dictionary, are kept
+    /// until the encoder is dropped, because the multi-threaded encoder may still initialize
+    /// Blocks from older chains.
     pub fn update_filters(&mut self, filters: &[options::FilterConfig]) -> Result<()> {
         let Some(stream) = self.stream.as_mut() else {
             return Err(crate::Error::ProgError);
         };
-        crate::ffi::lzma_filters_update(stream, &options::prepare_filters(filters))
+        let prepared_filters = options::prepare_filters(filters);
+        crate::ffi::lzma_filters_update(stream, &prepared_filters)?;
+        self.prepared_filters.push(prepared_filters);
+        Ok(())
     }
 
     /// Whether the underlying stream has been closed.

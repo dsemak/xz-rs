@@ -734,15 +734,17 @@ pub(crate) fn lzma_str_list_encoder_filters() -> Result<String> {
 
 /// Change the filter chain of an encoder with `lzma_filters_update`.
 ///
-/// liblzma copies the filter chain, so `filters` needs to stay valid only during this call.
+/// liblzma copies the filter chain, but the copy is shallow: it still points to the option
+/// buffers of `filters`, such as a preset dictionary, so on success the caller has to keep
+/// `filters` alive until the encoder is ended.
 pub(crate) fn lzma_filters_update(
     stream: &mut Stream,
     filters: &encoder::options::RawFilters,
 ) -> Result<()> {
     // SAFETY: The stream is valid and initialized by liblzma, which returns
     // `LZMA_PROG_ERROR` if its coder doesn't support changing the filter chain. `filters` is
-    // a terminated filter chain whose option buffers stay valid for the duration of this
-    // call.
+    // a terminated filter chain whose option buffers the caller keeps valid for as long as
+    // the encoder may use them.
     let ret = unsafe { liblzma_sys::lzma_filters_update(stream.lzma_stream(), filters.as_ptr()) };
     result_from_lzma_ret(ret, ())
 }

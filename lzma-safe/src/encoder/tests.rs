@@ -744,6 +744,91 @@ fn update_filters_between_blocks() {
     }
 }
 
+/// Test that the preset dictionary of a filter chain given to [`Encoder::update_filters`]
+/// stays valid for all the following Blocks of the single-threaded and the multi-threaded
+/// encoder after the caller's chain has been dropped, so that every Block decodes with it.
+#[test]
+fn update_filters_keeps_the_preset_dictionary_alive() {
+    // Pseudo-random bytes don't compress, so the Blocks are small only if they use the
+    // preset dictionary.
+    let mut state = 1u32;
+    let dict: Vec<u8> = (0..1 << 18)
+        .map(|_| {
+            state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            (state >> 16) as u8
+        })
+        .collect();
+    let input = &dict[1 << 16..1 << 17];
+    let lzma2_with_dict = || {
+        let mut config = lzma2(Compression::Level1);
+        if let Some(options::FilterOptions::Lzma(lzma)) = config.options.as_mut() {
+            lzma.preset_dict = Some(dict.clone());
+        }
+        config
+    };
+
+    let mt_options = Options::default()
+        .with_threads(2)
+        .with_filters(vec![lzma2(Compression::Level1)]);
+    let encoders = [
+        Encoder::new_with_filters(
+            vec![lzma2(Compression::Level1)],
+            IntegrityCheck::Crc64,
+            Stream::default(),
+        )
+        .unwrap(),
+        Encoder::new_mt(mt_options, Stream::default()).unwrap(),
+    ];
+    for mut encoder in encoders {
+        let threads = encoder.threads();
+        let mut first_block = Vec::new();
+        complete_action(&mut encoder, input, Action::FullFlush, &mut first_block);
+
+        let chain = vec![lzma2_with_dict()];
+        encoder.update_filters(&chain).unwrap();
+        drop(chain);
+        // Reuse the memory a freed copy of the dictionary would have occupied, so that the
+        // Blocks don't decode if liblzma read the dictionary from there. An allocator that
+        // unmaps the freed memory makes the encoder crash instead.
+        let overwrites: Vec<Vec<u8>> = (0..4).map(|_| vec![0x55; dict.len()]).collect();
+
+        // Unlike `Action::FullBarrier`, `Action::FullFlush` waits for all the output of the
+        // Block also in the multi-threaded encoder. Each Block starts with its Block Header,
+        // whose size is stored in its first byte, followed by the LZMA2 data of the Block.
+        for block_number in 2..=4 {
+            let mut block = Vec::new();
+            complete_action(&mut encoder, input, Action::FullFlush, &mut block);
+            assert!(
+                block.len() < input.len() / 8,
+                "threads {threads}, Block {block_number}"
+            );
+
+            let header_size = (usize::from(block[0]) + 1) * 4;
+            let mut decoder = RawDecoder::new(
+                u64::MAX,
+                Flags::empty(),
+                &[lzma2_with_dict()],
+                Stream::default(),
+            )
+            .unwrap();
+            let mut decoded = vec![0u8; 2 * input.len()];
+            let (_, written) = decoder
+                .process(&block[header_size..], &mut decoded, Action::Run)
+                .unwrap();
+            assert!(
+                decoder.is_finished(),
+                "threads {threads}, Block {block_number}"
+            );
+            assert_eq!(
+                &decoded[..written],
+                input,
+                "threads {threads}, Block {block_number}"
+            );
+        }
+        drop(overwrites);
+    }
+}
+
 /// Test that the raw encoder encodes with a filter chain, flushes with
 /// [`Action::SyncFlush`] without ending the stream, and that the raw decoder decodes the
 /// output with the same chain.
