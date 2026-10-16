@@ -8,7 +8,10 @@ mod sync;
 
 #[cfg(feature = "async")]
 pub use r#async::{compress_async, decompress_async};
-pub use sync::{compress, decompress};
+pub use sync::{
+    compress, decompress, prepare_compress, prepare_decompress, PreparedCompression,
+    PreparedDecompression,
+};
 
 #[cfg(test)]
 mod tests {

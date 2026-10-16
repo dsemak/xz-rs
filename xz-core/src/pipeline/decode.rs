@@ -472,6 +472,45 @@ impl DecoderSession {
         self.bootstrap_if_needed(options)
     }
 
+    /// Decodes the headers at the start of the pending input without producing any output,
+    /// like upstream `xz` does before it opens the output file.
+    ///
+    /// The decoder is advanced until it would have to produce output or needs more input, so
+    /// that e.g. a corrupt Stream Header or a first Block that needs more memory than allowed
+    /// is reported before the output is opened. A Stream whose integrity check isn't
+    /// supported is reported like in [`Self::run`], and decoding goes on after it as
+    /// upstream does. Nothing is decoded in [`DecodeMode::Raw`], whose input has no headers,
+    /// or before the first decoder has been created (see [`Self::commit_read`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of the decoder.
+    pub fn decode_headers(&mut self, options: &DecompressionOptions) -> Result<()> {
+        if options.mode() == DecodeMode::Raw || !self.bootstrapped {
+            return Ok(());
+        }
+
+        while !self.stream_ended {
+            let Some(decoder) = self.decoder.as_mut() else {
+                unreachable!("decoder session always retains a decoder")
+            };
+            let input = &self.input[self.consumed..self.pending_len];
+            let progress = match decoder.process(input, &mut [], Action::Run) {
+                Ok(progress) => progress,
+                Err(failure) => return self.fail_step(failure).map(drop),
+            };
+            self.stream_ended = decoder.is_finished();
+            let (used, _) = self.record_progress(progress);
+            self.consumed += used;
+            self.total_in += used as u64;
+
+            if !matches!(progress.status, Status::UnsupportedCheck { .. }) {
+                break;
+            }
+        }
+        Ok(())
+    }
+
     /// Returns the output bytes produced by the last decoder step.
     pub fn output_chunk(&self, written: usize) -> &[u8] {
         &self.output[..written]

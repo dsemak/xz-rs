@@ -16,7 +16,7 @@ use xz_core::{
         DeltaOptions, FilterConfig, FilterOptions, FilterType, Flags, LzmaOptions,
         MemlimitAdjustment,
     },
-    pipeline::{compress, decompress},
+    pipeline::{prepare_compress, prepare_decompress, PreparedCompression, PreparedDecompression},
     ratio, Error as CoreError, UnknownInputPolicy,
 };
 
@@ -569,14 +569,44 @@ fn emit_compress_summary(config: &CliConfig, bytes_read: u64, bytes_written: u64
 ///
 /// This function does not panic during compression conversion.
 pub fn compress_file(
-    mut input: impl io::Read,
-    mut output: impl io::Write,
+    input: impl io::Read,
+    output: impl io::Write,
     config: &CliConfig,
 ) -> Result<()> {
-    let options = build_compression_options(config)?;
+    finish_compression(start_compression(input, config)?, output, config)
+}
 
-    // Perform compression and handle errors
-    let summary = compress(&mut input, &mut output, &options)
+/// Starts compressing `input` without reading or writing anything, like upstream `xz`
+/// creates the encoder before it opens the output file.
+///
+/// So invalid options are reported before the output file is named and created, and an
+/// existing output file is left alone even with `--force`.
+///
+/// # Errors
+///
+/// Returns the errors of [`compress_file`] that occur before compressing any data.
+pub(crate) fn start_compression<R: io::Read>(
+    input: R,
+    config: &CliConfig,
+) -> Result<PreparedCompression<R>> {
+    let options = build_compression_options(config)?;
+    prepare_compress(input, &options)
+        .map_err(|e| diagnostic_from_core_error(e, |message| Error::Compression { message }))
+}
+
+/// Finishes the compression started by [`start_compression`], writing the compressed data
+/// to `output`.
+///
+/// # Errors
+///
+/// Returns the errors of [`compress_file`] that occur while compressing.
+pub(crate) fn finish_compression<R: io::Read>(
+    compression: PreparedCompression<R>,
+    output: impl io::Write,
+    config: &CliConfig,
+) -> Result<()> {
+    let summary = compression
+        .run(output)
         .map_err(|e| diagnostic_from_core_error(e, |message| Error::Compression { message }))?;
 
     emit_compress_summary(config, summary.bytes_read, summary.bytes_written);
@@ -685,24 +715,14 @@ fn build_raw_decompression_options(config: &CliConfig) -> Result<DecompressionOp
     Ok(apply_memlimit(options, config))
 }
 
-/// Decompress a raw LZMA stream (no container framing).
-fn decompress_raw(
-    input: &mut impl io::Read,
-    output: &mut impl io::Write,
+/// Returns the warnings about the Streams whose integrity check isn't supported counted in
+/// `unsupported_checks`, one per Stream like upstream, unless `--no-warn` is used, and resets
+/// the count.
+fn unsupported_check_warnings(
+    unsupported_checks: &AtomicUsize,
     config: &CliConfig,
-) -> Result<()> {
-    let options = build_raw_decompression_options(config)?;
-
-    let outcome = decompress(input, output, &options)
-        .map_err(|e| diagnostic_from_core_error(e, |message| Error::Decompression { message }))?;
-
-    emit_decompress_summary(config, outcome.bytes_read, outcome.bytes_written);
-    Ok(())
-}
-
-/// Returns the warnings about `count` Streams whose integrity check isn't supported, one per
-/// Stream like upstream, unless `--no-warn` is used.
-fn unsupported_check_warnings(count: usize, config: &CliConfig) -> Vec<Warning> {
+) -> Vec<Warning> {
+    let count = unsupported_checks.swap(0, Ordering::Relaxed);
     if config.no_warn {
         return Vec::new();
     }
@@ -759,13 +779,87 @@ pub fn decompress_file(
 ///
 /// Returns the errors of [`decompress_file`].
 pub(crate) fn decompress_file_with_warnings(
-    mut input: impl io::Read,
-    mut output: impl io::Write,
+    input: impl io::Read,
+    output: impl io::Write,
     config: &CliConfig,
     warnings: &mut Vec<Warning>,
 ) -> Result<()> {
+    start_decompression(input, config, warnings)?.finish(output, config, warnings)
+}
+
+/// Decompression of an input started by [`start_decompression`].
+pub(crate) struct StartedDecompression<R> {
+    decompression: PreparedDecompression<R>,
+    /// Number of Streams whose integrity check isn't supported that the decoder has reported
+    /// since the warnings about them were last added.
+    unsupported_checks: Arc<AtomicUsize>,
+}
+
+/// Starts decompressing `input` without producing any output, like upstream `xz` detects
+/// the format and decodes the headers before it opens the output file.
+///
+/// So input that can't be decompressed (e.g. because it isn't in the selected format, its
+/// headers are corrupt, or it needs more memory than allowed) is reported as such before
+/// the output file is named and created, and an existing output file is left alone even
+/// with `--force`. The warnings about the Streams whose integrity check isn't supported that
+/// have been reached are added to `warnings`, also if this fails.
+///
+/// # Errors
+///
+/// Returns the errors of [`decompress_file`] that occur before any output is produced.
+pub(crate) fn start_decompression<R: io::Read>(
+    input: R,
+    config: &CliConfig,
+    warnings: &mut Vec<Warning>,
+) -> Result<StartedDecompression<R>> {
+    let unsupported_checks = Arc::new(AtomicUsize::new(0));
+    let options = build_decompression_options(config, &unsupported_checks)?;
+
+    let result = prepare_decompress(input, &options);
+    warnings.extend(unsupported_check_warnings(&unsupported_checks, config));
+    let decompression = result
+        .map_err(|e| diagnostic_from_core_error(e, |message| Error::Decompression { message }))?;
+
+    Ok(StartedDecompression {
+        decompression,
+        unsupported_checks,
+    })
+}
+
+impl<R: io::Read> StartedDecompression<R> {
+    /// Finishes the decompression, writing the decompressed data to `output`.
+    ///
+    /// The warnings about the Streams whose integrity check isn't supported are added to
+    /// `warnings`, also if decompression fails.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`decompress_file`] that occur while decompressing.
+    pub(crate) fn finish(
+        self,
+        output: impl io::Write,
+        config: &CliConfig,
+        warnings: &mut Vec<Warning>,
+    ) -> Result<()> {
+        let result = self.decompression.run(output);
+        warnings.extend(unsupported_check_warnings(&self.unsupported_checks, config));
+        let outcome = result.map_err(|e| {
+            diagnostic_from_core_error(e, |message| Error::Decompression { message })
+        })?;
+
+        emit_decompress_summary(config, outcome.bytes_read, outcome.bytes_written);
+        Ok(())
+    }
+}
+
+/// Builds the decompression options from the CLI configuration, counting the Streams whose
+/// integrity check isn't supported in `unsupported_checks`.
+fn build_decompression_options(
+    config: &CliConfig,
+    unsupported_checks: &Arc<AtomicUsize>,
+) -> Result<DecompressionOptions> {
     if config.format == xz_core::config::DecodeMode::Raw {
-        return decompress_raw(&mut input, &mut output, config);
+        return build_raw_decompression_options(config);
     }
 
     // Upstream `xz` copies unrecognized input verbatim only with `--decompress --stdout
@@ -789,24 +883,12 @@ pub(crate) fn decompress_file_with_warnings(
         .with_flags(build_decoder_flags(config))
         .with_unknown_input_policy(unknown_input_policy);
     let options = apply_threads_for_decompression(options, config)?;
-    let unsupported_checks = Arc::new(AtomicUsize::new(0));
-    let options = {
-        let unsupported_checks = Arc::clone(&unsupported_checks);
+    let unsupported_checks = Arc::clone(unsupported_checks);
+    Ok(
         apply_memlimit(options, config).with_unsupported_check_handler(move |_| {
             unsupported_checks.fetch_add(1, Ordering::Relaxed);
-        })
-    };
-
-    let result = decompress(&mut input, &mut output, &options);
-    warnings.extend(unsupported_check_warnings(
-        unsupported_checks.load(Ordering::Relaxed),
-        config,
-    ));
-    let outcome = result
-        .map_err(|e| diagnostic_from_core_error(e, |message| Error::Decompression { message }))?;
-
-    emit_decompress_summary(config, outcome.bytes_read, outcome.bytes_written);
-    Ok(())
+        }),
+    )
 }
 
 /// Lists information about an XZ compressed file.

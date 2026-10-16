@@ -1,13 +1,13 @@
 //! Synchronous XZ compression and decompression pipeline.
 
-use std::io::{Read, Write};
+use std::io::{Chain, Cursor, Read, Write};
 
 use crate::config::{DecompressionOutcome, StreamSummary};
 use crate::error::Result;
 use crate::io::read_retrying;
 use crate::options::{CompressionOptions, DecompressionOptions};
 
-use super::decode::{passthrough_sync, DecoderSession, DecompressionProbe, RunAction};
+use super::decode::{passthrough_sync, DecoderSession, DecompressionProbe, ReadMode, RunAction};
 use super::encode::{EncodeAction, EncoderSession};
 
 /// Compresses data from a reader into a writer using the provided options.
@@ -33,33 +33,69 @@ use super::encode::{EncodeAction, EncoderSession};
 /// - Threading limits are exceeded
 /// - The abort check set with [`CompressionOptions::with_abort_check`] asks to stop, in which
 ///   case [`crate::Error::Aborted`] is returned
-pub fn compress<R, W>(
-    mut reader: R,
-    mut writer: W,
-    options: &CompressionOptions,
-) -> Result<StreamSummary>
+pub fn compress<R, W>(reader: R, writer: W, options: &CompressionOptions) -> Result<StreamSummary>
 where
     R: Read,
     W: Write,
 {
-    let mut session = EncoderSession::new(options)?;
+    prepare_compress(reader, options)?.run(writer)
+}
 
-    loop {
-        let outcome = session.run()?;
-        if outcome.written > 0 {
-            writer.write_all(session.output_chunk(outcome.written))?;
-            session.record_output(outcome.written);
-        }
+/// Compression of the data of a reader whose encoder has been created, before its output is
+/// written anywhere.
+///
+/// Created by [`prepare_compress`].
+pub struct PreparedCompression<R> {
+    reader: R,
+    session: EncoderSession,
+}
 
-        match outcome.action {
-            EncodeAction::Continue => {}
-            EncodeAction::Read => {
-                let read = read_retrying(&mut reader, session.read_buffer_mut())?;
-                session.commit_read(read);
+/// Creates the encoder for compressing the data of `reader` with `options`, without reading
+/// or writing anything.
+///
+/// Like upstream `xz` does before it opens the output file, this checks that compression
+/// can start at all, so that a caller can open the output only then. [`compress`] is the
+/// same as calling [`PreparedCompression::run`] on the result.
+///
+/// # Errors
+///
+/// Returns the errors of [`compress`] that occur before any data is compressed, e.g. if the
+/// encoder cannot be built from `options`.
+pub fn prepare_compress<R: Read>(
+    reader: R,
+    options: &CompressionOptions,
+) -> Result<PreparedCompression<R>> {
+    Ok(PreparedCompression {
+        reader,
+        session: EncoderSession::new(options)?,
+    })
+}
+
+impl<R: Read> PreparedCompression<R> {
+    /// Compresses the data of the reader into `writer`, like [`compress`].
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`compress`] that occur while compressing.
+    pub fn run<W: Write>(mut self, mut writer: W) -> Result<StreamSummary> {
+        let session = &mut self.session;
+        loop {
+            let outcome = session.run()?;
+            if outcome.written > 0 {
+                writer.write_all(session.output_chunk(outcome.written))?;
+                session.record_output(outcome.written);
             }
-            EncodeAction::Finished => {
-                writer.flush()?;
-                return Ok(session.summary());
+
+            match outcome.action {
+                EncodeAction::Continue => {}
+                EncodeAction::Read => {
+                    let read = read_retrying(&mut self.reader, session.read_buffer_mut())?;
+                    session.commit_read(read);
+                }
+                EncodeAction::Finished => {
+                    writer.flush()?;
+                    return Ok(session.summary());
+                }
             }
         }
     }
@@ -88,27 +124,107 @@ where
 /// - Memory limits are exceeded during decompression
 /// - Threading is requested for unsupported decode modes
 pub fn decompress<R, W>(
-    mut reader: R,
-    mut writer: W,
+    reader: R,
+    writer: W,
     options: &DecompressionOptions,
 ) -> Result<DecompressionOutcome>
 where
     R: Read,
     W: Write,
 {
+    prepare_decompress(reader, options)?.run(writer)
+}
+
+/// Decompression of the data of a reader whose format has been detected and whose headers
+/// have been decoded, before any output is written anywhere.
+///
+/// Created by [`prepare_decompress`].
+pub struct PreparedDecompression<R> {
+    options: DecompressionOptions,
+    probe: DecompressionProbe,
+    /// The input, including the bytes read to detect its format.
+    reader: Chain<Cursor<Vec<u8>>, R>,
+    /// The decoder session, or `None` if the input is passed through unchanged.
+    session: Option<DecoderSession>,
+}
+
+/// Starts decompressing the data of `reader` with `options` without producing any output,
+/// like upstream `xz` does before it opens the output file.
+///
+/// This detects the format of the input, creates the decoder and decodes the headers at the
+/// start of the input (see [`DecompressionOptions::with_unsupported_check_handler`] for the
+/// Streams whose integrity check isn't supported), so that a caller can open the output only
+/// once decompression has started successfully. [`decompress`] is the same as calling
+/// [`PreparedDecompression::run`] on the result.
+///
+/// # Errors
+///
+/// Returns the errors of [`decompress`] that occur before any output is produced, e.g. if
+/// the input isn't in a format accepted by the decode mode, its headers are corrupt, or its
+/// first Block needs more memory than allowed.
+pub fn prepare_decompress<R: Read>(
+    mut reader: R,
+    options: &DecompressionOptions,
+) -> Result<PreparedDecompression<R>> {
     let probe = DecompressionProbe::read_sync(&mut reader, options)?;
-    if probe.is_passthrough() {
-        let summary = passthrough_sync(probe.prefix(), &mut reader, &mut writer)?;
-        return Ok(probe.build_outcome(summary));
+    let mut reader = Cursor::new(probe.prefix().to_vec()).chain(reader);
+
+    let session = if probe.is_passthrough() {
+        None
+    } else {
+        let mut session = DecoderSession::new(options)?;
+        probe.check_format()?;
+        read_first_chunk(&mut session, &mut reader, options)?;
+        session.decode_headers(options)?;
+        Some(session)
+    };
+
+    Ok(PreparedDecompression {
+        options: options.clone(),
+        probe,
+        reader,
+        session,
+    })
+}
+
+impl<R: Read> PreparedDecompression<R> {
+    /// Decompresses the data of the reader into `writer`, like [`decompress`].
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`decompress`] that occur while decompressing.
+    pub fn run<W: Write>(mut self, mut writer: W) -> Result<DecompressionOutcome> {
+        let summary = match self.session.as_mut() {
+            Some(session) => {
+                decompress_stream(session, &mut self.reader, &mut writer, &self.options)?
+            }
+            None => passthrough_sync(&[], &mut self.reader, &mut writer)?,
+        };
+        Ok(self.probe.build_outcome(summary))
     }
+}
 
-    let mut session = DecoderSession::new(options)?;
-    probe.check_format()?;
-
-    let prefix = probe.prefix().to_vec();
-    let mut reader = std::io::Cursor::new(prefix).chain(reader);
-    let summary = decompress_stream(&mut session, &mut reader, &mut writer, options)?;
-    Ok(probe.build_outcome(summary))
+/// Fills the input buffer of `session` from `reader` like upstream `xz` does with its first
+/// read, which it decodes the headers from.
+///
+/// # Errors
+///
+/// Returns the I/O errors of `reader` and the errors of creating the decoder.
+fn read_first_chunk<R: Read>(
+    session: &mut DecoderSession,
+    reader: &mut R,
+    options: &DecompressionOptions,
+) -> Result<()> {
+    let buffer = session.read_buffer_mut(options, ReadMode::Replace)?;
+    let mut filled = 0;
+    while filled < buffer.len() {
+        let read = read_retrying(reader, &mut buffer[filled..])?;
+        if read == 0 {
+            break;
+        }
+        filled += read;
+    }
+    session.commit_read(options, ReadMode::Replace, filled)
 }
 
 /// Drives `session` over the input of `reader` until the end of the decoded data, writing
@@ -1368,6 +1484,52 @@ mod tests {
         assert!(sample_decompression_options(DecodeMode::Raw)
             .validate()
             .is_ok());
+    }
+
+    /// Test that preparing decompression decodes the headers at the start of the input, so
+    /// that a first Block that needs more memory than allowed or a corrupt Stream Header is
+    /// reported before any output is written, like upstream `xz` does before it opens the
+    /// output file.
+    #[test]
+    fn sync_prepare_decompress_decodes_headers() {
+        // Like in upstream `xz`, the `.lzma` decoder doesn't decode its header without room
+        // for output, so only the `.xz` headers are checked in advance.
+        let compressed = compress_sample(EncodeFormat::Xz);
+        for mode in [DecodeMode::Auto, DecodeMode::Xz] {
+            let options = sample_decompression_options(mode)
+                .with_threads(Threading::Exact(1))
+                .with_memlimit(TINY_MEMLIMIT)
+                .with_memlimit_stop(Some(TINY_MEMLIMIT));
+
+            let err = prepare_decompress(compressed.as_slice(), &options).err();
+
+            assert!(
+                matches!(
+                    err,
+                    Some(
+                        Error::MemlimitExceeded { limit: 1024, .. }
+                            | Error::MemlimitTooLow { limit: 1024, .. }
+                    )
+                ),
+                "{mode:?}: {err:?}"
+            );
+        }
+
+        let mut corrupt = compress_sample(EncodeFormat::Xz);
+        // Change the Check ID in the Stream Flags, which no longer match their CRC32.
+        corrupt[7] ^= 1;
+        let err = prepare_decompress(corrupt.as_slice(), &DecompressionOptions::default()).err();
+        assert!(
+            matches!(err, Some(Error::Backend(BackendError::DataError))),
+            "{err:?}"
+        );
+
+        let prepared =
+            prepare_decompress(compressed.as_slice(), &DecompressionOptions::default()).unwrap();
+        let mut decompressed = Vec::new();
+        let outcome = prepared.run(&mut decompressed).unwrap();
+        assert_eq!(decompressed, SAMPLE);
+        assert_eq!(outcome.bytes_read, compressed.len() as u64);
     }
 
     /// Test that empty and truncated raw input fail like upstream `xz`, with

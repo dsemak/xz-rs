@@ -4,7 +4,7 @@ use xz_core::options::DecompressionOptions;
 use xz_core::pipeline::decompress;
 
 use crate::add_test;
-use crate::common::{generate_random_data, BinaryType, Fixture, SAMPLE_TEXT};
+use crate::common::{generate_random_data, BinaryType, Fixture, Vector, SAMPLE_TEXT};
 use crate::MB;
 
 #[cfg(unix)]
@@ -215,18 +215,206 @@ add_test!(non_existent_file, async {
     assert!(!output.status.success());
 });
 
-// Test `xz -d` skips files with unknown suffix like upstream xz.
+// Test `xz -d` skips `.xz` files with an unknown suffix like upstream xz.
 add_test!(decompress_unknown_suffix_is_skipped, async {
     const FILE_NAME: &str = "unknown_suffix_input.bin";
 
-    let mut fixture = Fixture::with_file(FILE_NAME, b"not compressed");
+    let mut fixture = Fixture::with_file(FILE_NAME, b"compressed");
     let file_path = fixture.path(FILE_NAME);
+    let output = fixture.run_cargo("xz", &[&file_path]).await;
+    assert!(output.status.success(), "{}", output.stderr);
+    std::fs::rename(fixture.compressed_path(FILE_NAME), &file_path).unwrap();
 
-    let output = fixture.run_cargo("xz", &["-d", &file_path]).await;
+    let output = fixture
+        .run_cargo_like_upstream("xz", &["-d", &file_path], b"")
+        .await;
     assert_eq!(output.status.code(), Some(2));
-    assert!(output
-        .stderr
-        .contains("Filename has an unknown suffix, skipping"));
+    assert_eq!(
+        output.stderr,
+        format!("xz: {file_path}: Filename has an unknown suffix, skipping\n")
+    );
+});
+
+// Test `xz -d` reports input that isn't compressed as such rather than its suffix, like
+// upstream xz, which detects the format before it names the output file.
+add_test!(decompress_unrecognized_input_with_unknown_suffix, async {
+    let mut fixture = Fixture::with_files(&["b.txt", "b.gz"], &[b"plain\n", b"plain\n"]);
+    let txt_path = fixture.path("b.txt");
+    let gz_path = fixture.path("b.gz");
+
+    for args in [vec!["-d", &txt_path], vec!["-df", &gz_path]] {
+        let output = fixture.run_cargo_like_upstream("xz", &args, b"").await;
+        assert_eq!(output.status.code(), Some(1));
+        assert_eq!(
+            output.stderr,
+            format!("xz: {}: File format not recognized\n", args[1])
+        );
+    }
+    fixture.assert_files(&["b.txt", "b.gz"], &[b"plain\n", b"plain\n"]);
+});
+
+// Test `xz -d` reports input that isn't in the selected format instead of an existing
+// output file, and leaves that file alone even with `--force`, like upstream xz.
+add_test!(decompress_unrecognized_input_keeps_existing_output, async {
+    let mut fixture = Fixture::with_files(
+        &["plain.xz", "plain", "empty.xz", "empty", "b.txt"],
+        &[
+            b"plain\n",
+            b"existing\n",
+            b"",
+            b"existing\n",
+            b"compressed\n",
+        ],
+    );
+    let output = fixture
+        .run_cargo("xz", &["-k", &fixture.path("b.txt")])
+        .await;
+    assert!(output.status.success(), "{}", output.stderr);
+    let plain_path = fixture.path("plain.xz");
+    let empty_path = fixture.path("empty.xz");
+    let xz_path = fixture.compressed_path("b.txt");
+
+    for args in [
+        vec!["-d", &plain_path],
+        vec!["-df", &plain_path],
+        vec!["-d", &empty_path],
+        vec!["-d", "-F", "lzma", &xz_path],
+    ] {
+        let output = fixture.run_cargo_like_upstream("xz", &args, b"").await;
+        assert_eq!(output.status.code(), Some(1));
+        let input = args.last().unwrap();
+        assert_eq!(
+            output.stderr,
+            format!("xz: {input}: File format not recognized\n")
+        );
+    }
+    fixture.assert_files(
+        &["plain.xz", "plain", "empty", "b.txt"],
+        &[b"plain\n", b"existing\n", b"existing\n", b"compressed\n"],
+    );
+    assert!(fixture.file_exists("empty.xz"));
+    assert!(fixture.file_exists("b.txt.xz"));
+});
+
+// Test `xz -d` reports a first Block that needs more memory than allowed or a corrupt Stream
+// Header instead of an existing output file, and leaves that file alone even with `--force`,
+// like upstream xz, which decodes the headers before it opens the output file.
+add_test!(decompress_header_errors_keep_existing_output, async {
+    let mut fixture = Fixture::with_files(&["big", "bad"], &[b"big\n", b"bad\n"]);
+    let big_path = fixture.path("big");
+    let bad_path = fixture.path("bad");
+    let output = fixture
+        .run_cargo("xz", &["--lzma2=dict=8MiB", &big_path, &bad_path])
+        .await;
+    assert!(output.status.success(), "{}", output.stderr);
+    let big_xz_path = fixture.compressed_path("big");
+    let bad_xz_path = fixture.compressed_path("bad");
+    let big_xz = std::fs::read(&big_xz_path).unwrap();
+    let mut bad_xz = std::fs::read(&bad_xz_path).unwrap();
+    // Change the Check ID in the Stream Flags, which no longer match their CRC32.
+    bad_xz[7] ^= 1;
+    std::fs::write(&bad_xz_path, &bad_xz).unwrap();
+    std::fs::write(&big_path, b"existing\n").unwrap();
+    std::fs::write(&bad_path, b"existing\n").unwrap();
+
+    for args in [&["-d"][..], &["-df"]] {
+        let mut big_args = args.to_vec();
+        big_args.extend(["-M1MiB", &big_xz_path]);
+        let output = fixture.run_cargo("xz", &big_args).await;
+        assert_eq!(output.status.code(), Some(1), "{big_args:?}");
+        assert!(
+            output
+                .stderr
+                .starts_with(&format!("xz: {big_xz_path}: Memory usage limit reached\n")),
+            "{big_args:?}: {}",
+            output.stderr
+        );
+
+        let mut bad_args = args.to_vec();
+        bad_args.push(&bad_xz_path);
+        let output = fixture.run_cargo_like_upstream("xz", &bad_args, b"").await;
+        assert_eq!(output.status.code(), Some(1), "{bad_args:?}");
+        assert_eq!(
+            output.stderr,
+            format!("xz: {bad_xz_path}: Compressed data is corrupt\n"),
+            "{bad_args:?}"
+        );
+    }
+    fixture.assert_files(
+        &["big", "bad", "big.xz", "bad.xz"],
+        &[b"existing\n", b"existing\n", &big_xz, &bad_xz],
+    );
+});
+
+// Test `xz -d` warns about an unsupported integrity check before it reports an existing
+// output file, like upstream xz, which decodes the headers before it opens the output file.
+add_test!(
+    decompress_unsupported_check_warning_precedes_existing_output,
+    async {
+        let vector = Vector::bundled("unsupported-check.xz");
+        let mut fixture = Fixture::with_vector(&vector);
+        let input_path = fixture.path(vector.name());
+        let output_path = fixture.path("unsupported-check");
+        std::fs::write(&output_path, b"existing\n").unwrap();
+
+        let output = fixture.run_cargo("xz", &["-d", &input_path]).await;
+        assert_eq!(output.status.code(), Some(1));
+        assert_eq!(
+            output.stderr,
+            format!(
+                "xz: {input_path}: Unsupported type of integrity check; not verifying file \
+             integrity\nxz: {input_path}: {output_path}: Output file already exists\n"
+            )
+        );
+        fixture.assert_files(
+            &[vector.name(), "unsupported-check"],
+            &[vector.data(), b"existing\n"],
+        );
+    }
+);
+
+// Test `xz -d --format=raw` reports an existing output file without touching the input or
+// that file.
+add_test!(decompress_raw_keeps_existing_output, async {
+    let mut fixture = Fixture::with_file("data", b"data\n");
+    let data_path = fixture.path("data");
+    let raw_args = ["--format=raw", "--lzma1=preset=6", "--suffix=.raw"];
+    let mut args = raw_args.to_vec();
+    args.extend(["-k", &data_path]);
+    let output = fixture.run_cargo("xz", &args).await;
+    assert!(output.status.success(), "{}", output.stderr);
+    let raw_path = fixture.path("data.raw");
+    let raw = std::fs::read(&raw_path).unwrap();
+
+    let mut args = raw_args.to_vec();
+    args.extend(["-d", &raw_path]);
+    let output = fixture.run_cargo("xz", &args).await;
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(
+        output.stderr,
+        format!("xz: {raw_path}: {data_path}: Output file already exists\n")
+    );
+    fixture.assert_files(&["data", "data.raw"], &[b"data\n", &raw]);
+});
+
+// Test `xz -f` reports options that the encoder rejects without removing an existing output
+// file, like upstream xz, which creates the encoder before it opens the output file.
+add_test!(compress_invalid_options_keep_existing_output, async {
+    let mut fixture = Fixture::with_files(&["data", "data.xz"], &[b"data\n", b"existing\n"]);
+    let data_path = fixture.path("data");
+
+    let output = fixture
+        .run_cargo("xz", &["-f", "--lzma2=dict=4KiB,lc=4,lp=4", &data_path])
+        .await;
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        output
+            .stderr
+            .ends_with(": The sum of lc and lp must not exceed 4\n"),
+        "{}",
+        output.stderr
+    );
+    fixture.assert_files(&["data", "data.xz"], &[b"data\n", b"existing\n"]);
 });
 
 // Test `-` as stdin in the middle of the file list.

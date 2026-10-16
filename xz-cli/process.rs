@@ -5,6 +5,8 @@ use std::io;
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 
+use xz_core::pipeline::PreparedCompression;
+
 use crate::config::{CliConfig, OperationMode, DEFAULT_BUFFER_SIZE};
 use crate::error::{
     DiagnosticCause, Error, ExitStatus, FileFailure, IoErrorNoCode, Report, Result, Warning,
@@ -14,7 +16,8 @@ use crate::io::{
     generate_output_filename, open_input_file, open_output, open_stdin, FileIdentity, OutputFile,
 };
 use crate::operations::{
-    compress_file, decompress_file_with_warnings, list_file, list_file_with_context,
+    finish_compression, list_file, list_file_with_context, start_compression, start_decompression,
+    StartedDecompression,
 };
 use crate::signals::{self, AbortOnSignal, BlockedSignals};
 use crate::terminal::check_stdin_processing;
@@ -83,12 +86,14 @@ pub struct ListedFiles {
 /// the complete workflow:
 ///
 /// 1. Opens the input file (or stdin if path is empty)
-/// 2. Generates the output filename (if needed)
-/// 3. Opens the output destination (file or stdout)
-/// 4. Performs the requested operation (compress/decompress/cat/test)
-/// 5. Copies the owner, permissions and timestamps of the input to the output file and,
+/// 2. Starts the requested operation (compress/decompress/cat/test): like upstream, this
+///    creates the encoder, or detects the format of the input and decodes its headers
+/// 3. Generates the output filename (if needed)
+/// 4. Opens the output destination (file or stdout)
+/// 5. Completes the operation
+/// 6. Copies the owner, permissions and timestamps of the input to the output file and,
 ///    unless `--keep` or `--no-sync` is used, synchronizes it to permanent storage
-/// 6. Removes the input file unless `--keep` is used or the output is written to stdout
+/// 7. Removes the input file unless `--keep` is used or the output is written to stdout
 ///
 /// # Parameters
 ///
@@ -177,49 +182,64 @@ fn process_file_with_warnings(
         Some(open_input_file(input_path, config)?)
     };
 
-    // Determine output path
-    let output_path = if is_stdin
-        || config.stdout
-        || config.mode == OperationMode::Cat
-        || config.mode == OperationMode::Test
-    {
-        None
-    } else {
-        let default_extension = match (config.mode, config.format) {
-            (OperationMode::Compress, xz_core::config::DecodeMode::Lzma) => {
-                crate::config::LZMA_EXTENSION
-            }
-            _ => crate::config::XZ_EXTENSION,
-        };
-        Some(generate_output_filename(
-            input_path,
+    // Only the output of compressing or decompressing a file goes to a file; everything else
+    // is written to stdout.
+    let output_to_file = !is_stdin
+        && !config.stdout
+        && matches!(
             config.mode,
-            config.suffix.as_deref(),
-            default_extension,
-        )?)
+            OperationMode::Compress | OperationMode::Decompress
+        );
+
+    // When writing to a file, keep the metadata the input had before it was read, so that
+    // the attributes can be copied once the output is complete.
+    let input_metadata = match &input_file {
+        Some(input_file) if output_to_file => Some(input_file.metadata().map_err(|source| {
+            DiagnosticCause::from(Error::OpenInput {
+                source: IoErrorNoCode::new(source),
+            })
+        })?),
+        _ => None,
     };
 
-    // Open output. When writing to a file, keep the metadata the input had before it was
-    // read, so that the attributes can be copied once the output is complete.
-    let mut output_file = match (config.mode, output_path.as_deref(), &input_file) {
-        (OperationMode::Compress | OperationMode::Decompress, Some(path), Some(input_file)) => {
-            let input_metadata = input_file.metadata().map_err(|source| {
-                DiagnosticCause::from(Error::OpenInput {
-                    source: IoErrorNoCode::new(source),
-                })
-            })?;
+    let input: Box<dyn io::Read> = match input_file {
+        Some(file) => Box::new(io::BufReader::with_capacity(
+            DEFAULT_BUFFER_SIZE,
+            AbortOnSignal::new(file),
+        )),
+        None => open_stdin(),
+    };
+
+    // Like upstream, the operation is started before the output file is named and created,
+    // so that input that can't be processed is reported as such, and an existing output file
+    // is left alone even with `--force`.
+    let operation = start_operation(input, config, warnings)?;
+
+    // Name and create the output file.
+    let mut output_file = match input_metadata {
+        Some(input_metadata) => {
+            let default_extension = match (config.mode, config.format) {
+                (OperationMode::Compress, xz_core::config::DecodeMode::Lzma) => {
+                    crate::config::LZMA_EXTENSION
+                }
+                _ => crate::config::XZ_EXTENSION,
+            };
+            let path = generate_output_filename(
+                input_path,
+                config.mode,
+                config.suffix.as_deref(),
+                default_extension,
+            )?;
             // When decompressing to a file, attempt to create sparse output by seeking over
             // long zero runs.
             let sparse = config.mode == OperationMode::Decompress && config.sparse;
             // Like upstream, the output is synchronized only if the input is going to be
             // removed.
             let synchronous = config.synchronous && !config.keep;
-            let file = OutputFile::create(path, config, sparse, synchronous)?;
+            let file = OutputFile::create(&path, config, sparse, synchronous)?;
             Some((file, input_metadata))
         }
-        // Only the output of compress and decompress goes to a file; everything else is
-        // written to stdout.
-        _ => None,
+        None => None,
     };
     let mut file_output;
     let mut stdout_output;
@@ -234,15 +254,7 @@ fn process_file_with_warnings(
         }
     };
 
-    let input: Box<dyn io::Read> = match input_file {
-        Some(file) => Box::new(io::BufReader::with_capacity(
-            DEFAULT_BUFFER_SIZE,
-            AbortOnSignal::new(file),
-        )),
-        None => open_stdin(),
-    };
-
-    let result = run_operation(input, output, input_path, is_stdin, config, warnings);
+    let result = run_operation(operation, output, input_path, is_stdin, config, warnings);
 
     // Like upstream, completing the output and removing the input is not interrupted by
     // signals. A signal caught meanwhile is handled after this file.
@@ -298,30 +310,57 @@ fn complete_file(
     Ok(())
 }
 
-/// Performs the operation of `config.mode` for [`process_file`], adding warnings to
-/// `warnings`.
+/// The operation of `config.mode` on an input, started before its output is opened.
+///
+/// The started operations are boxed, as their buffers and coder state are large.
+enum Operation {
+    Compress(Box<PreparedCompression<Box<dyn io::Read>>>),
+    /// Decompression for `--decompress`, `--stdout` and `--test`.
+    Decompress(Box<StartedDecompression<Box<dyn io::Read>>>),
+    List,
+}
+
+/// Starts the operation of `config.mode` on `input` for [`process_file`] without writing
+/// any output, adding warnings to `warnings`.
+///
+/// # Errors
+///
+/// Returns an error if the operation cannot be started.
+fn start_operation(
+    input: Box<dyn io::Read>,
+    config: &CliConfig,
+    warnings: &mut Vec<Warning>,
+) -> Result<Operation> {
+    Ok(match config.mode {
+        OperationMode::Compress => Operation::Compress(Box::new(start_compression(input, config)?)),
+        OperationMode::Decompress | OperationMode::Cat | OperationMode::Test => {
+            Operation::Decompress(Box::new(start_decompression(input, config, warnings)?))
+        }
+        OperationMode::List => Operation::List,
+    })
+}
+
+/// Performs the `operation` started by [`start_operation`] for [`process_file`], adding
+/// warnings to `warnings`.
 ///
 /// # Errors
 ///
 /// Returns an error if the operation fails.
 fn run_operation(
-    input: Box<dyn io::Read>,
+    operation: Operation,
     output: &mut dyn io::Write,
     input_path: &Path,
     is_stdin: bool,
     config: &CliConfig,
     warnings: &mut Vec<Warning>,
 ) -> Result<()> {
-    match config.mode {
-        OperationMode::Compress => {
-            compress_file(input, output, config)?;
+    match operation {
+        Operation::Compress(compression) => {
+            finish_compression(*compression, output, config)?;
         }
-        OperationMode::Decompress | OperationMode::Cat => {
-            decompress_file_with_warnings(input, output, config, warnings)?;
-        }
-        OperationMode::Test => {
+        Operation::Decompress(decompression) if config.mode == OperationMode::Test => {
             // In test mode, decompress but discard output
-            decompress_file_with_warnings(input, io::sink(), config, warnings)?;
+            decompression.finish(io::sink(), config, warnings)?;
 
             if config.verbose || config.robot {
                 if config.robot {
@@ -333,10 +372,13 @@ fn run_operation(
                 }
             }
         }
-        OperationMode::List if is_stdin => {
+        Operation::Decompress(decompression) => {
+            decompression.finish(output, config, warnings)?;
+        }
+        Operation::List if is_stdin => {
             return Err(DiagnosticCause::from(Error::ListModeStdinUnsupported));
         }
-        OperationMode::List => {
+        Operation::List => {
             list_file(input_path, config)?;
         }
     }
