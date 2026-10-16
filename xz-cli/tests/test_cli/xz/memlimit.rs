@@ -578,9 +578,11 @@ add_test!(last_memlimit_option_wins, async {
         assert_eq!(output.stderr, ADJUSTED_LZMA2_50_MIB, "{args:?}");
     }
 
-    for args in [
-        &["-M", "50MiB", "--memlimit-compress=1MiB"][..],
-        &["--memlimit=50MiB", "-M", "1MiB"],
+    for (args, limit) in [
+        (&["-M", "50MiB", "--memlimit-compress=1MiB"][..], "1 MiB"),
+        (&["--memlimit=50MiB", "-M", "1MiB"], "1 MiB"),
+        // Upstream reports a limit below 1 KiB in bytes.
+        (&["--memlimit-compress=max", "-M", "1"], "1 B"),
     ] {
         let output = fixture
             .run_cargo_like_upstream("xz", &[&["-T1", "-9", "-c"], args].concat(), &data)
@@ -588,8 +590,10 @@ add_test!(last_memlimit_option_wins, async {
         assert_eq!(output.status.code(), Some(1), "{args:?}");
         assert_eq!(
             output.stderr,
-            "xz: Memory usage limit is too low for the given filter setup.\n\
-             xz: 13 MiB of memory is required. The limit is 1 MiB.\n",
+            format!(
+                "xz: Memory usage limit is too low for the given filter setup.\n\
+                 xz: 13 MiB of memory is required. The limit is {limit}.\n"
+            ),
             "{args:?}"
         );
     }
@@ -609,11 +613,24 @@ add_test!(last_memlimit_option_wins, async {
     let compressed = compress_with(&mut fixture, &["--format=lzma", "-9", "-c"], b"data").await;
     for args in [
         &["--memlimit-decompress=1KiB", "-M", "0"][..],
+        &["--memlimit-decompress=1", "-M", "max"],
         &["-M", "1KiB", "--memlimit-decompress=0"],
         &["-M", "1KiB", "-M", "0"],
+        &["--memlimit-decompress=1", "--memlimit-decompress=max"],
     ] {
         let output = fixture
             .run_cargo_like_upstream("xz", &[&["-dc"], args].concat(), &compressed)
+            .await;
+        assert!(output.status.success(), "{args:?}: {}", output.stderr);
+        assert_eq!(output.stdout_raw, b"data", "{args:?}");
+    }
+    let compressed_xz = compress_with(&mut fixture, &["-T1", "-c"], b"data").await;
+    for args in [
+        &["--memlimit-decompress=1", "-M", "max"][..],
+        &["-M", "1", "--memlimit-decompress=max"],
+    ] {
+        let output = fixture
+            .run_cargo_like_upstream("xz", &[&["-dc"], args].concat(), &compressed_xz)
             .await;
         assert!(output.status.success(), "{args:?}: {}", output.stderr);
         assert_eq!(output.stdout_raw, b"data", "{args:?}");
