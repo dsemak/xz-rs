@@ -14,7 +14,7 @@ pub use file_info::FileInfoDecoder;
 pub use index::IndexDecoder;
 pub use options::Options;
 pub use raw::RawDecoder;
-pub use status::{Progress, Status};
+pub use status::{Failure, Progress, Status};
 
 /// Safe wrapper around an `lzma_stream` configured for decompression.
 pub struct Decoder {
@@ -211,6 +211,8 @@ impl Decoder {
     ///
     /// Returns a tuple `(bytes_read, bytes_written)` on success, indicating how much input was consumed and output produced.
     /// Unconsumed input (`input[bytes_read..]`) is not retained and must be passed again on the next call.
+    /// The progress made by a failing call is not reported; use [`Self::process_with_status`]
+    /// to get it.
     pub fn process(
         &mut self,
         input: &[u8],
@@ -219,6 +221,7 @@ impl Decoder {
     ) -> Result<(usize, usize)> {
         self.process_with_status(input, output, action)
             .map(|progress| (progress.bytes_read, progress.bytes_written))
+            .map_err(crate::Error::from)
     }
 
     /// Decompresses input data like [`Self::process`], also returning the status of the
@@ -237,7 +240,9 @@ impl Decoder {
     ///
     /// # Errors
     ///
-    /// Returns the same errors as [`Self::process`].
+    /// Returns a [`Failure`] with the same errors as [`Self::process`], together with the
+    /// input consumed and the output produced by the call before the error was detected,
+    /// e.g. the data that precedes corrupt input.
     ///
     /// # Returns
     ///
@@ -248,11 +253,15 @@ impl Decoder {
         input: &[u8],
         output: &mut [u8],
         action: Action,
-    ) -> Result<Progress> {
+    ) -> std::result::Result<Progress, Failure> {
         // Take ownership of the stream for this operation.
         let Some(mut stream) = self.stream.take() else {
             // Stream is already finished or dropped; this is a logic error.
-            return Err(crate::Error::ProgError);
+            return Err(Failure {
+                error: crate::Error::ProgError,
+                bytes_read: 0,
+                bytes_written: 0,
+            });
         };
 
         // Always replace the input window: `input` is only borrowed for this call, so a pointer
@@ -318,10 +327,14 @@ impl Decoder {
                     status,
                 })
             }
-            Err(err) => {
+            Err(error) => {
                 // On error, retain the stream for possible recovery or inspection.
                 self.stream = Some(stream);
-                Err(err)
+                Err(Failure {
+                    error,
+                    bytes_read,
+                    bytes_written,
+                })
             }
         }
     }

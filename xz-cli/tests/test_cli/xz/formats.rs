@@ -1,7 +1,7 @@
 use std::fs;
 
 use crate::add_test;
-use crate::common::{BinaryType, Fixture, SAMPLE_TEXT};
+use crate::common::{generated_random, BinaryType, Fixture, SAMPLE_TEXT};
 
 // Test .xz format compatibility
 add_test!(xz_format, async {
@@ -409,6 +409,93 @@ add_test!(raw_and_lzma_formats_reject_trailing_input, async {
             assert_eq!(output.stdout_raw, b"hello\n", "{format:?}");
             assert!(output.stderr.is_empty(), "{format:?}: {}", output.stderr);
         }
+    }
+});
+
+// Test the output decoded before an error is written, like upstream, also when the decoder
+// detects the error in the same step: a complete stream followed by a corrupt `.xz` Stream
+// or by a second `.lzma` stream (which can't be concatenated), from stdin and from a file.
+add_test!(output_before_corrupt_stream_is_written, async {
+    const FILE_NAME: &str = "corrupt";
+    let mut fixture = Fixture::with_file(FILE_NAME, b"");
+
+    let mut inputs = Vec::new();
+    for format in ["--format=xz", "--format=lzma"] {
+        let compressed = fixture
+            .run_with_stdin_raw(BinaryType::cargo("xz"), &["-c", format], b"hello\n")
+            .await;
+        assert!(
+            compressed.status.success(),
+            "{format}: {}",
+            compressed.stderr
+        );
+        let stream = compressed.stdout_raw;
+        let mut second_stream = stream.clone();
+        if format == "--format=xz" {
+            // Corrupt the CRC32 of the Stream Header, which follows the magic bytes and the
+            // Stream Flags.
+            second_stream[8] ^= 0x01;
+        }
+        inputs.push([stream, second_stream].concat());
+    }
+
+    let file_path = fixture.path(FILE_NAME);
+    for input in &inputs {
+        fs::write(&file_path, input).unwrap();
+        for (args, name) in [
+            (&["-dc"][..], "(stdin)"),
+            (&["-dc", "-T2"], "(stdin)"),
+            (&["-dc", &file_path], file_path.as_str()),
+        ] {
+            let output = fixture.run_cargo_like_upstream("xz", args, input).await;
+            assert_eq!(output.status.code(), Some(1), "{args:?}");
+            assert_eq!(output.stdout_raw, b"hello\n", "{args:?}");
+            assert_eq!(
+                output.stderr,
+                format!("xz: {name}: Compressed data is corrupt\n"),
+                "{args:?}"
+            );
+        }
+    }
+});
+
+// Test that decompressing a Stream corrupted in the middle writes the data decoded before
+// the corruption was detected, and the same data as upstream when it's installed.
+add_test!(output_before_corruption_is_written, async {
+    const FILE_NAME: &str = "random.bin";
+    const CORRUPT_NAME: &str = "corrupt.xz";
+
+    let data = generated_random();
+    let mut fixture = Fixture::with_file(FILE_NAME, &data);
+    let file_path = fixture.path(FILE_NAME);
+    let output = fixture.run_cargo("xz", &["-k", "-0", &file_path]).await;
+    assert!(output.status.success(), "{}", output.stderr);
+    let compressed = fs::read(fixture.compressed_path(FILE_NAME)).unwrap();
+    let corrupt_path = fixture.path(CORRUPT_NAME);
+
+    for position in [1, 2, 3] {
+        let mut corrupt = compressed.clone();
+        let index = corrupt.len() * position / 4;
+        corrupt[index] ^= 0x5A;
+        fs::write(&corrupt_path, &corrupt).unwrap();
+
+        let output = fixture
+            .run_cargo_like_upstream("xz", &["-dc", &corrupt_path], b"")
+            .await;
+        assert_eq!(output.status.code(), Some(1), "byte {index}");
+        assert_eq!(
+            output.stderr,
+            format!("xz: {corrupt_path}: Compressed data is corrupt\n"),
+            "byte {index}"
+        );
+        // The data hardly compresses, so the data before the corrupt byte is about as
+        // long as the compressed data before it.
+        let intact = index * 9 / 10;
+        assert!(output.stdout_raw.len() >= intact, "byte {index}");
+        assert!(
+            output.stdout_raw[..intact] == data[..intact],
+            "byte {index}"
+        );
     }
 });
 

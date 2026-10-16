@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use lzma_safe::decoder::options::{Flags as DecoderFlags, Options as DecoderMtOptions};
-use lzma_safe::decoder::{Progress, Status};
+use lzma_safe::decoder::{Failure, Progress};
 use lzma_safe::encoder::options::{raw_decoder_memusage, Options as EncoderMtOptions};
 use lzma_safe::{AloneEncoder, Decoder, Encoder, RawDecoder, RawEncoder, Stream};
 
@@ -128,27 +128,20 @@ pub(crate) enum BuiltDecoder {
 impl BuiltDecoder {
     /// Advances the decoder by one step, reporting its status like
     /// [`Decoder::process_with_status`].
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of the decoder together with the input consumed and the output
+    /// produced by the step before the error was detected.
     pub(crate) fn process(
         &mut self,
         input: &[u8],
         output: &mut [u8],
         action: lzma_safe::Action,
-    ) -> std::result::Result<Progress, lzma_safe::Error> {
+    ) -> std::result::Result<Progress, Failure> {
         match self {
             BuiltDecoder::Standard(dec) => dec.process_with_status(input, output, action),
-            BuiltDecoder::Raw(dec) => {
-                let (bytes_read, bytes_written) = dec.process(input, output, action)?;
-                let status = if dec.is_finished() {
-                    Status::StreamEnd
-                } else {
-                    Status::Ok
-                };
-                Ok(Progress {
-                    bytes_read,
-                    bytes_written,
-                    status,
-                })
-            }
+            BuiltDecoder::Raw(dec) => dec.process_with_status(input, output, action),
         }
     }
 

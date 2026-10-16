@@ -5,7 +5,7 @@
 use crate::encoder::options::{FilterType, Lzma1Options, RawFilters};
 use crate::{Action, Error, Result, Stream};
 
-use super::options;
+use super::{options, Failure, Progress, Status};
 
 /// Streaming decoder for raw LZMA1 filter input.
 pub struct RawDecoder {
@@ -92,15 +92,51 @@ impl RawDecoder {
     /// Returns a tuple `(bytes_read, bytes_written)` on success, indicating how much input
     /// was consumed and output produced in this call. End-of-stream is reported as `Ok`, not
     /// as an error. Unconsumed input (`input[bytes_read..]`) is not retained and must be passed
-    /// again on the next call.
+    /// again on the next call. The progress made by a failing call is not reported; use
+    /// [`Self::process_with_status`] to get it.
     pub fn process(
         &mut self,
         input: &[u8],
         output: &mut [u8],
         action: Action,
     ) -> Result<(usize, usize)> {
+        self.process_with_status(input, output, action)
+            .map(|progress| (progress.bytes_read, progress.bytes_written))
+            .map_err(Error::from)
+    }
+
+    /// Decompresses raw LZMA1 filter input like [`Self::process`], also returning the status
+    /// of the decoder: [`Status::StreamEnd`] once the stream has ended and [`Status::Ok`]
+    /// otherwise.
+    ///
+    /// # Parameters
+    ///
+    /// * `input` - Buffer containing compressed data to decode.
+    /// * `output` - Buffer to write decompressed data into.
+    /// * `action` - Decoding action (e.g. [`Action::Run`], [`Action::Finish`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`Failure`] with the same errors as [`Self::process`], together with the
+    /// input consumed and the output produced by the call before the error was detected,
+    /// e.g. the data that precedes corrupt input.
+    ///
+    /// # Returns
+    ///
+    /// Returns the [`Progress`] made by the call: how much input was consumed and output
+    /// produced, and the status of the decoder.
+    pub fn process_with_status(
+        &mut self,
+        input: &[u8],
+        output: &mut [u8],
+        action: Action,
+    ) -> std::result::Result<Progress, Failure> {
         let Some(mut stream) = self.stream.take() else {
-            return Err(Error::ProgError);
+            return Err(Failure {
+                error: Error::ProgError,
+                bytes_read: 0,
+                bytes_written: 0,
+            });
         };
 
         // Always replace the input window: `input` is only borrowed for this call, so a pointer
@@ -145,20 +181,29 @@ impl RawDecoder {
         self.total_in = stream.total_in();
         self.total_out = stream.total_out();
 
-        match result {
+        let status = match result {
             Ok(()) => {
                 self.stream = Some(stream);
-                Ok((bytes_read, bytes_written))
+                Status::Ok
             }
             Err(Error::StreamEnd) => {
                 stream.finish();
-                Ok((bytes_read, bytes_written))
+                Status::StreamEnd
             }
-            Err(err) => {
+            Err(error) => {
                 self.stream = Some(stream);
-                Err(err)
+                return Err(Failure {
+                    error,
+                    bytes_read,
+                    bytes_written,
+                });
             }
-        }
+        };
+        Ok(Progress {
+            bytes_read,
+            bytes_written,
+            status,
+        })
     }
 
     /// Whether the underlying stream has been closed.

@@ -851,3 +851,72 @@ fn decoder_without_tell_flags_reports_no_check() {
     assert!(statuses.is_empty(), "{statuses:?}");
     assert_eq!(decoder.check_id(), None);
 }
+
+/// Test that a failing call reports the output it has decoded before the error, here a
+/// complete Stream followed by data that isn't a Stream.
+#[test]
+fn decoder_failure_reports_output_before_error() {
+    let mut input = compress_xz(TEST_DATA_PRIMARY);
+    let stream_len = input.len();
+    input.extend_from_slice(&[0xA5; 32]);
+
+    let decoders = [
+        Stream::default()
+            .decoder(u64::MAX, Flags::CONCATENATED)
+            .unwrap(),
+        Stream::default()
+            .auto_decoder(u64::MAX, Flags::CONCATENATED)
+            .unwrap(),
+    ];
+    for mut decoder in decoders {
+        let mut output = vec![0u8; TEST_DATA_PRIMARY.len() * 2];
+
+        let failure = decoder
+            .process_with_status(&input, &mut output, Action::Finish)
+            .unwrap_err();
+
+        assert_eq!(failure.error, Error::DataError);
+        assert_eq!(failure.bytes_written, TEST_DATA_PRIMARY.len());
+        assert_eq!(&output[..failure.bytes_written], TEST_DATA_PRIMARY);
+        assert!(failure.bytes_read >= stream_len, "{failure:?}");
+        assert_eq!(decoder.total_in(), failure.bytes_read as u64);
+        assert_eq!(decoder.total_out(), failure.bytes_written as u64);
+        assert!(!decoder.is_finished());
+    }
+}
+
+/// Test that a failing call of the raw decoder reports the output it has decoded before
+/// detecting corrupt input.
+#[test]
+fn raw_decoder_failure_reports_output_before_error() {
+    use crate::encoder::options::Lzma1Options;
+    use crate::RawEncoder;
+
+    let data: Vec<u8> = (0..20_000)
+        .flat_map(|i: u32| format!("line {}\n", i.wrapping_mul(2_654_435_761)).into_bytes())
+        .collect();
+    let lzma1 = Lzma1Options::from_preset(Compression::Level1).unwrap();
+    let mut encoder = RawEncoder::new_lzma1(lzma1.clone(), Stream::default()).unwrap();
+    let mut compressed = vec![0u8; data.len() + 4096];
+    let (read, written) = encoder
+        .process(&data, &mut compressed, Action::Finish)
+        .unwrap();
+    assert_eq!(read, data.len());
+    compressed.truncate(written);
+    let corrupt_at = compressed.len() * 3 / 4;
+    compressed[corrupt_at] ^= 0x5A;
+
+    let mut decoder =
+        RawDecoder::new_lzma1(u64::MAX, Flags::empty(), lzma1, Stream::default()).unwrap();
+    let mut output = vec![0u8; data.len() * 2];
+
+    let failure = decoder
+        .process_with_status(&compressed, &mut output, Action::Finish)
+        .unwrap_err();
+
+    assert_eq!(failure.error, Error::DataError);
+    assert!(failure.bytes_written >= data.len() / 2, "{failure:?}");
+    assert_eq!(output[..data.len() / 2], data[..data.len() / 2]);
+    assert_eq!(decoder.total_in(), failure.bytes_read as u64);
+    assert_eq!(decoder.total_out(), failure.bytes_written as u64);
+}

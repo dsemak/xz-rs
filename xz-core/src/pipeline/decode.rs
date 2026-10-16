@@ -2,7 +2,7 @@
 
 use std::io::{self, Read};
 
-use lzma_safe::decoder::{Progress, Status};
+use lzma_safe::decoder::{Failure, Progress, Status};
 use lzma_safe::Action;
 
 use crate::buffer::Buffer;
@@ -313,6 +313,9 @@ pub struct DecoderSession {
     stream_ended: bool,
     /// Check IDs of the Streams whose integrity check the decoder reported as unsupported.
     unsupported_check_ids: Vec<u32>,
+    /// Error of a step that has produced output before failing, returned by the next call
+    /// of [`Self::run`] once that output has been handed to the caller.
+    pending_error: Option<Error>,
 }
 
 impl DecoderSession {
@@ -332,6 +335,7 @@ impl DecoderSession {
             finishing: false,
             stream_ended: false,
             unsupported_check_ids: Vec::new(),
+            pending_error: None,
         })
     }
 
@@ -351,7 +355,15 @@ impl DecoderSession {
     /// Reads are also requested before decoding the first bytes while they could still be
     /// the start of the lzip magic bytes, and after the end of a stream or member while the
     /// pending input is too short to tell what follows (see [`Self::stream_end_action`]).
+    ///
+    /// Like upstream `xz`, a step that fails after producing output (e.g. the data before
+    /// corrupt input, or a complete stream followed by invalid data) returns that output
+    /// first, and the error is returned by the next call.
     pub fn run(&mut self, options: &DecompressionOptions) -> Result<RunOutcome> {
+        if let Some(err) = self.pending_error.take() {
+            return Err(err);
+        }
+
         if self.finishing {
             return self.finish(options);
         }
@@ -395,11 +407,15 @@ impl DecoderSession {
             let input = &self.input[consumed..pending_len];
             let progress = match decoder.process(input, &mut self.output, Action::Run) {
                 Ok(progress) => progress,
-                Err(BackendError::BufError) => {
+                // liblzma reports `LZMA_BUF_ERROR` only for a call without progress.
+                Err(Failure {
+                    error: BackendError::BufError,
+                    ..
+                }) => {
                     self.prepare_append_window();
                     return Ok(RunOutcome::new(0, RunAction::Read(ReadMode::Append)));
                 }
-                Err(err) => return Err(decoder.error(err)),
+                Err(failure) => return self.fail_step(failure),
             };
             let (used, written) = self.record_progress(progress);
 
@@ -507,9 +523,10 @@ impl DecoderSession {
                 unreachable!("decoder session always retains a decoder")
             };
             let input = &self.input[self.consumed..self.pending_len];
-            let progress = decoder
-                .process(input, &mut self.output, Action::Finish)
-                .map_err(|err| decoder.error(err))?;
+            let progress = match decoder.process(input, &mut self.output, Action::Finish) {
+                Ok(progress) => progress,
+                Err(failure) => return self.fail_step(failure),
+            };
             let (used, step_written) = self.record_progress(progress);
             self.consumed += used;
             self.total_in += used as u64;
@@ -526,10 +543,34 @@ impl DecoderSession {
                 self.rebuild_for_next_member(options)?;
                 Ok(RunOutcome::new(written, RunAction::Continue))
             }
-            StreamEndAction::TrailingData => Err(trailing_data_error()),
+            StreamEndAction::TrailingData => self.fail_after_output(written, trailing_data_error()),
             // More input is never needed once the input has ended.
             StreamEndAction::Stop | StreamEndAction::NeedInput => Ok(self.stop(written)),
         }
+    }
+
+    /// Fails with the error of a decoder step, after returning the output that the step has
+    /// produced before the error was detected (see [`Self::fail_after_output`]).
+    fn fail_step(&mut self, failure: Failure) -> Result<RunOutcome> {
+        let Some(decoder) = self.decoder.as_ref() else {
+            unreachable!("decoder session always retains a decoder")
+        };
+        let err = decoder.error(failure.error);
+        self.consumed += failure.bytes_read;
+        self.total_in += failure.bytes_read as u64;
+        self.fail_after_output(failure.bytes_written, err)
+    }
+
+    /// Fails with `err` after a step that has produced `written` bytes of output.
+    ///
+    /// If there is such output, it is returned first, and `err` is returned by the next
+    /// call of [`Self::run`].
+    fn fail_after_output(&mut self, written: usize, err: Error) -> Result<RunOutcome> {
+        if written == 0 {
+            return Err(err);
+        }
+        self.pending_error = Some(err);
+        Ok(RunOutcome::new(written, RunAction::Continue))
     }
 
     /// Decides how to go on after the decoder has reached the end of a stream or member.

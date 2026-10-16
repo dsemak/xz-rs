@@ -168,7 +168,7 @@ enum Request {
 }
 
 /// Runs `coder` on a new thread, serving its reads from `reader` and its writes to
-/// `writer`, and flushes `writer` once `coder` has succeeded.
+/// `writer`, and flushes `writer` once `coder` has returned.
 ///
 /// The requests of `coder` are served in order, so the output that it has produced is
 /// written before it gets more input, like in the synchronous pipeline. Serving stops at
@@ -233,12 +233,14 @@ where
     let result = result_rx
         .await
         .map_err(|_| io::Error::other("the coder thread ended without a result"))?;
-    let value = match result {
-        Ok(result) => result?,
+    let result = match result {
+        Ok(result) => result,
         Err(payload) => panic::resume_unwind(payload),
     };
+    // Like upstream `xz`, the output produced before an error of `coder` is written out
+    // before the error is returned, and an error writing it out takes precedence.
     writer.flush().await?;
-    Ok(value)
+    result
 }
 
 /// Input of a coder running on its own thread, read by the task that owns the reader.
@@ -280,7 +282,7 @@ impl io::Write for ChannelWriter {
         Ok(buf.len())
     }
 
-    /// Does nothing: the task that owns the writer flushes it once the coder has succeeded.
+    /// Does nothing: the task that owns the writer flushes it once the coder has returned.
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
     }
@@ -1637,6 +1639,57 @@ mod tests {
             matches!(&result, Err(Error::Io(err)) if err.kind() == std::io::ErrorKind::WriteZero),
             "{result:?}"
         );
+    });
+
+    // Test that the output that the decoder produces in the step that detects an error is
+    // written before the error is returned: here a Stream followed by a Stream with a
+    // corrupt Stream Header, which the decoder sees in a single step.
+    async_test!(output_of_failing_decoder_step_is_written, {
+        let mut stream = Vec::new();
+        compress_async(SAMPLE, &mut stream, &CompressionOptions::default())
+            .await
+            .unwrap();
+        let mut corrupt_stream = stream.clone();
+        // Corrupt the CRC32 of the Stream Header, which follows the magic bytes and the
+        // Stream Flags.
+        corrupt_stream[8] ^= 0x01;
+        let input = [stream, corrupt_stream].concat();
+
+        let mut decompressed = Vec::new();
+        let options = DecompressionOptions::default();
+        let result = decompress_async(input.as_slice(), &mut decompressed, &options).await;
+
+        assert!(
+            matches!(result, Err(Error::Backend(BackendError::DataError))),
+            "{result:?}"
+        );
+        assert_eq!(decompressed, SAMPLE);
+    });
+
+    // Test that the output decoded before an error is flushed out of a buffering writer
+    // before the error is returned.
+    async_test!(output_before_error_is_flushed, {
+        let mut stream = Vec::new();
+        compress_async(SAMPLE, &mut stream, &CompressionOptions::default())
+            .await
+            .unwrap();
+        let mut corrupt_stream = stream.clone();
+        // Corrupt the CRC32 of the Stream Header, which follows the magic bytes and the
+        // Stream Flags.
+        corrupt_stream[8] ^= 0x01;
+        let input = [stream, corrupt_stream].concat();
+
+        let mut decompressed = Vec::new();
+        // Large enough to hold all the output, which is then written out only by a flush.
+        let writer = tokio::io::BufWriter::with_capacity(2 * SAMPLE.len(), &mut decompressed);
+        let options = DecompressionOptions::default();
+        let result = decompress_async(input.as_slice(), writer, &options).await;
+
+        assert!(
+            matches!(result, Err(Error::Backend(BackendError::DataError))),
+            "{result:?}"
+        );
+        assert_eq!(decompressed, SAMPLE);
     });
 
     // Test that a decoder error is returned once the output decoded before it is written.

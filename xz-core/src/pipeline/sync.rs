@@ -1030,6 +1030,63 @@ mod tests {
         }
     }
 
+    /// Test that, like upstream `xz`, the output decoded before an error is written also
+    /// when the decoder detects the error in the same step, whatever the size of the reads:
+    /// a Stream followed by a Stream with a corrupt Stream Header, and a `.lzma` or raw
+    /// stream followed by more input.
+    #[test]
+    fn sync_output_before_error_is_written() {
+        let xz = compress_sample(EncodeFormat::Xz);
+        let mut corrupt_xz = xz.clone();
+        // Corrupt the CRC32 of the Stream Header, which follows the magic bytes and the
+        // Stream Flags.
+        corrupt_xz[8] ^= 0x01;
+        let lzma = compress_sample(EncodeFormat::Lzma);
+        let raw = compress_sample(EncodeFormat::Raw);
+        let xz_options = sample_decompression_options(DecodeMode::Xz);
+        let cases = [
+            (
+                sample_decompression_options(DecodeMode::Auto),
+                [xz.as_slice(), corrupt_xz.as_slice()],
+            ),
+            (xz_options.clone(), [xz.as_slice(), corrupt_xz.as_slice()]),
+            (
+                xz_options.with_threads(Threading::Exact(2)),
+                [xz.as_slice(), corrupt_xz.as_slice()],
+            ),
+            (
+                sample_decompression_options(DecodeMode::Auto),
+                [lzma.as_slice(), lzma.as_slice()],
+            ),
+            (
+                sample_decompression_options(DecodeMode::Lzma),
+                [lzma.as_slice(), lzma.as_slice()],
+            ),
+            (
+                sample_decompression_options(DecodeMode::Raw),
+                [raw.as_slice(), raw.as_slice()],
+            ),
+        ];
+
+        for (options, parts) in cases {
+            let input = parts.concat();
+            for chunk_size in [1, 7, input.len()] {
+                let mut decompressed = Vec::new();
+                let result = decompress(
+                    SlowReader::new(&input, chunk_size),
+                    &mut decompressed,
+                    &options,
+                );
+
+                assert!(
+                    matches!(result, Err(Error::Backend(BackendError::DataError))),
+                    "{options:?}, chunk size {chunk_size}: {result:?}"
+                );
+                assert_eq!(decompressed, SAMPLE, "{options:?}, chunk size {chunk_size}");
+            }
+        }
+    }
+
     /// Test that the unsupported integrity check of every concatenated Stream is reported
     /// with [`Flags::UNSUPPORTED_CHECK`] and doesn't stop decoding, whatever the size of the
     /// reads and also with the multithreaded decoder.
