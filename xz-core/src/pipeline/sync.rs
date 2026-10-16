@@ -590,9 +590,12 @@ mod tests {
         let checks_after_eof = AtomicUsize::new(0);
         let check_eof = Arc::clone(&eof);
         // All of the input fits in one block. Stop once the encoder has been advanced once
-        // after the end of the input, which waits for the worker thread.
+        // after the end of the input, which waits for the worker thread. The multi-threaded
+        // encoder is forced with one thread because hosts with few CPUs may cut more threads
+        // down to one, which would select the single-threaded encoder.
         let options = CompressionOptions::default()
-            .with_threads(Threading::Exact(2))
+            .with_threads(Threading::Exact(1))
+            .with_force_mt(true)
             .with_block_size(NonZeroU64::new(2 * TIMEOUT_SAMPLE_SIZE as u64))
             .with_timeout(Some(Duration::from_millis(10)))
             .with_abort_check(move || {

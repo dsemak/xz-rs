@@ -1353,9 +1353,9 @@ mod tests {
     fn flushing_selects_single_threaded_encoder() {
         let options = CompressionOptions::default()
             .with_level(Compression::Level1)
-            .with_threads(Threading::Exact(2))
+            .with_threads(Threading::Exact(1))
             .with_force_mt(true);
-        assert_eq!(options.xz_setup().unwrap().threads, Some(2));
+        assert_eq!(options.xz_setup().unwrap().threads, Some(1));
         assert_eq!(
             options
                 .with_flush_on_timeout(true)

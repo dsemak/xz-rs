@@ -406,10 +406,10 @@ mod tests {
     }
 
     /// Returns options for multi-threaded compression at preset level 9 with the given
-    /// memory usage limit. The block size makes the encoder multi-threaded even if the host
-    /// allows only one thread.
+    /// memory usage limit. The multi-threaded encoder is forced because the host may cap the
+    /// requested two threads to one, which would select the single-threaded encoder.
     fn level9_mt(limit: u64) -> CompressionOptions {
-        level9(Threading::Exact(2), limit).with_block_size(NonZeroU64::new(64 << 20))
+        level9(Threading::Exact(2), limit).with_force_mt(true)
     }
 
     /// Without a limit, nothing is adjusted and the preset is used as is.
