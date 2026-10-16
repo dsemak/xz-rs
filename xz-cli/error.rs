@@ -166,10 +166,10 @@ impl std::fmt::Display for Diagnostic {
                 None => write!(f, "{}: (stdin): {}", self.program, self.cause)?,
             }
         }
-        match error.and_then(Error::detail) {
-            Some(detail) => write!(f, "\n{}: {detail}", self.program),
-            None => Ok(()),
+        for line in error.map(Error::detail).unwrap_or_default() {
+            write!(f, "\n{}: {line}", self.program)?;
         }
+        Ok(())
     }
 }
 
@@ -189,8 +189,8 @@ impl std::error::Error for Diagnostic {
 /// # Returns
 ///
 /// Returns `None` when the message should be suppressed by `quiet`,
-/// otherwise returns a formatted message suitable for stderr, which has a second line if
-/// upstream prints one (see [`Error::detail`]).
+/// otherwise returns a formatted message suitable for stderr, which has more lines if
+/// upstream prints them (see [`Error::detail`]).
 pub fn format_diagnostic_for_stderr(quiet: u8, diagnostic: &Diagnostic) -> Option<String> {
     if quiet >= 2 || quiet >= 1 && diagnostic.cause.severity() == Severity::Warning {
         return None;
@@ -219,18 +219,23 @@ pub fn print_usage_error(quiet: u8, diagnostic: &Diagnostic) {
 }
 
 /// Formats an error in the command line arguments for stderr like upstream `xz` reports it:
-/// prefixed with the program name and followed by the additional line of [`Error::detail`],
-/// if any.
+/// prefixed with the program name and followed by the additional lines of [`Error::detail`],
+/// if any, each prefixed with the program name too.
 ///
 /// # Parameters
 ///
 /// - `program`: Program name to prefix the lines with.
 /// - `err`: Error found in the command line arguments.
 pub fn format_option_error(program: &str, err: &(dyn std::error::Error + 'static)) -> String {
-    match err.downcast_ref::<Error>().and_then(Error::detail) {
-        Some(detail) => format!("{program}: {err}\n{program}: {detail}"),
-        None => format!("{program}: {err}"),
-    }
+    let detail = err
+        .downcast_ref::<Error>()
+        .map(Error::detail)
+        .unwrap_or_default();
+    std::iter::once(err.to_string())
+        .chain(detail)
+        .map(|line| format!("{program}: {line}"))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// Warning conditions for XZ CLI operations.
@@ -527,13 +532,84 @@ pub enum Error {
     },
 
     /// `--flush-timeout` is used with a filter chain containing a filter that can't flush
-    #[error("Filter chain 0 is incompatible with --flush-timeout")]
-    FlushTimeoutIncompatibleFilters,
+    #[error("Filter chain {chain} is incompatible with --flush-timeout")]
+    FlushTimeoutIncompatibleFilters {
+        /// Number of the filter chain, where 0 is the default filter chain
+        chain: u32,
+    },
+
+    /// The options of a filter option such as `--lzma2=OPTS` aren't comma-separated
+    /// `name=value` pairs
+    #[error("{options}: Options must be 'name=value' pairs separated with commas")]
+    FilterOptionsNotPairs {
+        /// The options, with non-printable characters masked
+        options: String,
+    },
+
+    /// A filter option such as `--lzma2=OPTS` has an unknown option
+    #[error("{name}: Invalid option name")]
+    InvalidFilterOptionName {
+        /// Name of the option, with non-printable characters masked
+        name: String,
+    },
+
+    /// An option of a filter that accepts only certain words, such as `mode` of LZMA2, has
+    /// another value
+    #[error("{value}: Invalid option value")]
+    InvalidFilterOptionValue {
+        /// The value, with non-printable characters masked
+        value: String,
+    },
+
+    /// The `preset` option of LZMA1 or LZMA2 isn't a supported preset
+    #[error("Unsupported LZMA1/LZMA2 preset: {preset}")]
+    UnsupportedLzmaPreset {
+        /// The value, with non-printable characters masked
+        preset: String,
+    },
+
+    /// The `lc` and `lp` options of LZMA1 or LZMA2 add up to more than 4
+    #[error("The sum of lc and lp must not exceed 4")]
+    LcLpSumTooLarge,
+
+    /// A filter option would add a fifth filter to the filter chain
+    #[error("Maximum number of filters is four")]
+    TooManyFilters,
+
+    /// The filter chain string of `--filters` or `--filtersN` is invalid, which upstream
+    /// reports with the string and a caret under the error (see [`Error::detail`])
+    #[error("Error in --filters{}=FILTERS option:", filters_option_suffix(*.chain))]
+    InvalidFilterChain {
+        /// Number of the filter chain, where 0 is that of `--filters`
+        chain: u32,
+        /// The filter chain string
+        filters: String,
+        /// Position of the error in the string in bytes
+        position: usize,
+        /// liblzma's description of the error
+        message: String,
+    },
+
+    /// The filter chain used with the `.lzma` format isn't just LZMA1
+    #[error("The .lzma format supports only the LZMA1 filter")]
+    LzmaFormatRequiresLzma1,
+
+    /// The filter chain used with the `.xz` format contains LZMA1
+    #[error("LZMA1 cannot be used with the .xz format")]
+    Lzma1InXzFormat,
 
     /// The encoder doesn't support the compression settings, such as a Block size too large
     /// for the multi-threaded encoder
     #[error("Unsupported filter chain or filter options")]
     UnsupportedCompressionSettings,
+
+    /// The multi-threaded encoder can't determine its default Block size with a filter
+    /// chain, because liblzma doesn't support the chain
+    #[error("Unsupported options in filter chain {chain}")]
+    UnsupportedChainOptions {
+        /// Number of the filter chain, where 0 is the default filter chain
+        chain: u32,
+    },
 
     /// The memory usage limit is too low for the compression settings, or for the filter
     /// chain of raw decompression
@@ -693,8 +769,18 @@ impl Error {
                 | Error::BlockListSizeMissing { .. }
                 | Error::BlockListZeroNotLast
                 | Error::BlockListChainNotSpecified { .. }
-                | Error::FlushTimeoutIncompatibleFilters
+                | Error::FlushTimeoutIncompatibleFilters { .. }
+                | Error::FilterOptionsNotPairs { .. }
+                | Error::InvalidFilterOptionName { .. }
+                | Error::InvalidFilterOptionValue { .. }
+                | Error::UnsupportedLzmaPreset { .. }
+                | Error::LcLpSumTooLarge
+                | Error::TooManyFilters
+                | Error::InvalidFilterChain { .. }
+                | Error::LzmaFormatRequiresLzma1
+                | Error::Lzma1InXzFormat
                 | Error::UnsupportedCompressionSettings
+                | Error::UnsupportedChainOptions { .. }
                 | Error::MemlimitTooLow { .. }
                 | Error::CompressedOutputToTerminal
                 | Error::CompressedInputFromTerminal
@@ -703,9 +789,12 @@ impl Error {
         )
     }
 
-    /// Returns the additional line upstream `xz` prints after the message of this error, if
+    /// Returns the additional lines upstream `xz` prints after the message of this error, if
     /// any.
-    pub fn detail(&self) -> Option<String> {
+    ///
+    /// Like upstream, which prints each line with a message of its own, a line is kept as is
+    /// even if it contains a newline, such as a filter chain string.
+    pub fn detail(&self) -> Vec<String> {
         match self {
             Error::MemlimitTooLow { required, limit }
             | Error::MemlimitExceeded { required, limit } => {
@@ -716,19 +805,39 @@ impl Error {
                 } else {
                     format!("{} MiB", round_up_to_mib(*limit))
                 };
-                Some(format!(
+                vec![format!(
                     "{} MiB of memory is required. The limit is {limit}.",
                     round_up_to_mib(*required)
-                ))
+                )]
             }
             Error::ListFormatUnsupported { lzma: true } => {
-                Some("Try 'lzmainfo' with .lzma files.".to_string())
+                vec!["Try 'lzmainfo' with .lzma files.".to_string()]
             }
             Error::InvalidMultiplierSuffix { .. } => {
-                Some("Valid suffixes are 'KiB' (2^10), 'MiB' (2^20), and 'GiB' (2^30).".to_string())
+                vec!["Valid suffixes are 'KiB' (2^10), 'MiB' (2^20), and 'GiB' (2^30).".to_string()]
             }
-            _ => None,
+            Error::InvalidFilterChain {
+                filters,
+                position,
+                message,
+                ..
+            } => vec![
+                filters.clone(),
+                format!("{:position$}^", ""),
+                message.clone(),
+            ],
+            _ => Vec::new(),
         }
+    }
+}
+
+/// Returns the number that follows `--filters` in the name of the option that sets the filter
+/// chain `chain`: none for the default chain 0.
+fn filters_option_suffix(chain: u32) -> String {
+    if chain == 0 {
+        String::new()
+    } else {
+        chain.to_string()
     }
 }
 

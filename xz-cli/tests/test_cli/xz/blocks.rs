@@ -79,8 +79,8 @@ add_test!(block_size_and_list_set_block_boundaries, async {
 });
 
 // Test that invalid values of `--block-size` and `--block-list` are reported like upstream
-// does, as is a filter chain number in `--block-list`, since `--filters1` to `--filters9`
-// aren't supported, and a Block size too large for the multi-threaded encoder.
+// does, as is a filter chain number in `--block-list` that isn't set with `--filters1` to
+// `--filters9`, and a Block size too large for the multi-threaded encoder.
 add_test!(block_options_report_invalid_values, async {
     let cases: &[(&[&str], &str)] = &[
         (

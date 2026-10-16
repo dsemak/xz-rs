@@ -65,10 +65,142 @@ pub enum FilterType {
 }
 
 impl FilterType {
+    /// Every filter type, used to look up a filter ID.
+    const ALL: [Self; 12] = [
+        Self::Lzma1,
+        Self::Lzma1Ext,
+        Self::Lzma2,
+        Self::X86,
+        Self::PowerPc,
+        Self::Ia64,
+        Self::Arm,
+        Self::ArmThumb,
+        Self::Arm64,
+        Self::Sparc,
+        Self::RiscV,
+        Self::Delta,
+    ];
+
     /// Returns the numeric filter ID as expected by liblzma.
     fn to_lzma_id(self) -> u64 {
         self as u64
     }
+
+    /// Returns the filter type with the numeric filter ID `id`, if it is known.
+    fn from_lzma_id(id: u64) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|filter_type| filter_type.to_lzma_id() == id)
+    }
+}
+
+impl FilterConfig {
+    /// Converts a filter of a chain that liblzma has set up.
+    ///
+    /// # Returns
+    ///
+    /// The filter, or `None` if its filter ID isn't known.
+    ///
+    /// # Safety
+    ///
+    /// The options of `filter` must be NULL or point to the options structure of the filter
+    /// type of its filter ID.
+    pub(crate) unsafe fn from_raw(filter: &liblzma_sys::lzma_filter) -> Option<Self> {
+        let filter_type = FilterType::from_lzma_id(filter.id)?;
+        if filter.options.is_null() {
+            return Some(Self {
+                filter_type,
+                options: None,
+            });
+        }
+
+        // SAFETY: The caller guarantees that the options are of this filter type.
+        let options = unsafe {
+            match filter_type {
+                FilterType::Lzma1 | FilterType::Lzma1Ext | FilterType::Lzma2 => {
+                    let raw = &*filter.options.cast::<liblzma_sys::lzma_options_lzma>();
+                    FilterOptions::Lzma(LzmaOptions::from_raw(raw))
+                }
+                FilterType::Delta => {
+                    let raw = &*filter.options.cast::<liblzma_sys::lzma_options_delta>();
+                    FilterOptions::Delta(DeltaOptions { distance: raw.dist })
+                }
+                FilterType::X86
+                | FilterType::PowerPc
+                | FilterType::Ia64
+                | FilterType::Arm
+                | FilterType::ArmThumb
+                | FilterType::Arm64
+                | FilterType::Sparc
+                | FilterType::RiscV => {
+                    let raw = &*filter.options.cast::<liblzma_sys::lzma_options_bcj>();
+                    FilterOptions::Bcj(BcjOptions {
+                        start_offset: raw.start_offset,
+                    })
+                }
+            }
+        };
+        Some(Self {
+            filter_type,
+            options: Some(options),
+        })
+    }
+}
+
+/// Error in a filter chain given to [`parse_filter_chain`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FilterChainError {
+    /// liblzma's description of the error
+    pub message: String,
+    /// Position of the error in the filter chain string in bytes
+    pub position: usize,
+}
+
+impl std::fmt::Display for FilterChainError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for FilterChainError {}
+
+/// Parses a filter chain or a preset with `lzma_str_to_filters`, which implements the syntax
+/// of `xz --filters`.
+///
+/// A filter chain consists of filters separated by spaces or `--`, each optionally followed
+/// by a colon (or `=`) and comma-separated `name=value` options, such as
+/// `x86 lzma2:preset=9e,dict=32MiB`. A preset, such as `6e`, gives the LZMA2 filter with the
+/// options of the preset.
+///
+/// # Parameters
+///
+/// - `input`: The filter chain string. Like a C string, it ends at the first NUL character,
+///   if any.
+/// - `all_filters`: Whether to accept also the filters that can't be used in the `.xz`
+///   format, which is LZMA1.
+///
+/// # Errors
+///
+/// Returns the [`FilterChainError`] reported by liblzma if the string is invalid.
+pub fn parse_filter_chain(
+    input: &str,
+    all_filters: bool,
+) -> std::result::Result<Vec<FilterConfig>, FilterChainError> {
+    let input = input.split('\0').next().unwrap_or_default();
+    // The string has no NUL characters left.
+    let input = std::ffi::CString::new(input).unwrap_or_default();
+    crate::ffi::lzma_str_to_filters(&input, all_filters)
+        .map_err(|(message, position)| FilterChainError { message, position })
+}
+
+/// Describes the filters that the encoder supports and their options, one filter per line,
+/// as `xz --filters-help` lists them, such as `delta:dist=<1-256>`.
+///
+/// # Errors
+///
+/// Returns [`crate::Error::MemError`] if memory allocation fails.
+pub fn encoder_filters_help() -> crate::Result<String> {
+    crate::ffi::lzma_str_list_encoder_filters()
 }
 
 /// Compression mode offered by liblzma.
@@ -181,7 +313,14 @@ impl Default for LzmaOptions {
 
 impl From<&super::Lzma1Options> for LzmaOptions {
     fn from(options: &super::Lzma1Options) -> Self {
-        let raw = options.as_raw();
+        Self::from_raw(options.as_raw())
+    }
+}
+
+impl LzmaOptions {
+    /// Converts the options of liblzma, without the preset dictionary and the options of
+    /// LZMA1EXT.
+    fn from_raw(raw: &liblzma_sys::lzma_options_lzma) -> Self {
         let mode = match raw.mode {
             liblzma_sys::lzma_mode_LZMA_MODE_FAST => CompressionMode::Fast,
             _ => CompressionMode::Normal,
@@ -307,32 +446,7 @@ pub fn prepare_lzma1_filters(options: &super::Lzma1Options, filter_type: FilterT
         FilterType::Lzma1 | FilterType::Lzma1Ext
     ));
 
-    let raw = options.as_raw();
-    let mode = match raw.mode {
-        liblzma_sys::lzma_mode_LZMA_MODE_FAST => CompressionMode::Fast,
-        _ => CompressionMode::Normal,
-    };
-    let mf = match raw.mf {
-        liblzma_sys::lzma_match_finder_LZMA_MF_HC3 => MatchFinder::Hc3,
-        liblzma_sys::lzma_match_finder_LZMA_MF_BT2 => MatchFinder::Bt2,
-        liblzma_sys::lzma_match_finder_LZMA_MF_BT3 => MatchFinder::Bt3,
-        liblzma_sys::lzma_match_finder_LZMA_MF_BT4 => MatchFinder::Bt4,
-        _ => MatchFinder::Hc4,
-    };
-    let lzma_options = LzmaOptions {
-        dict_size: raw.dict_size,
-        lc: raw.lc,
-        lp: raw.lp,
-        pb: raw.pb,
-        mode,
-        nice_len: raw.nice_len,
-        mf,
-        depth: raw.depth,
-        preset_dict: None,
-        ext_flags: 0,
-        ext_size_low: 0,
-        ext_size_high: 0,
-    };
+    let lzma_options = LzmaOptions::from(options);
     let (filter, owned) = create_lzma_filter(filter_type, Some(&lzma_options));
 
     RawFilters {

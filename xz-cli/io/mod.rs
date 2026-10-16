@@ -521,6 +521,20 @@ pub fn open_output(path: Option<&Path>, config: &CliConfig) -> Result<Box<dyn io
     }
 }
 
+/// Writes `data` to standard output and flushes it, like upstream writes the text of an
+/// option such as `--filters-help`.
+///
+/// Unlike [`io::stdout`], this reports an error if standard output is closed (`EBADF`).
+///
+/// # Errors
+///
+/// Returns the error of writing to standard output.
+pub fn write_stdout(data: &[u8]) -> io::Result<()> {
+    let mut stdout = stdout();
+    io::Write::write_all(&mut stdout, data)?;
+    io::Write::flush(&mut stdout)
+}
+
 /// Returns an unbuffered writer for standard output.
 ///
 /// On Unix, this writes to the file descriptor directly like upstream. [`io::Stdout`] keeps

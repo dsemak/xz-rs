@@ -252,6 +252,27 @@ impl Encoder {
         })
     }
 
+    /// Changes the filter chain used for the following Blocks, like `xz --block-list` does
+    /// to use the filter chains of `--filters1` to `--filters9`.
+    ///
+    /// The chain should be changed only between Blocks, that is, right after a flushing
+    /// action that finishes the current Block, such as [`Action::FullBarrier`], has been
+    /// completed. The single-threaded encoder can also change the options of the filters in
+    /// the middle of a Block if the filters themselves stay the same.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::OptionsError`] if the filter chain is invalid.
+    /// Returns [`crate::Error::MemError`] if memory allocation fails.
+    /// Returns [`crate::Error::ProgError`] if the encoder has finished or can't change the
+    /// filter chain at this point.
+    pub fn update_filters(&mut self, filters: &[options::FilterConfig]) -> Result<()> {
+        let Some(stream) = self.stream.as_mut() else {
+            return Err(crate::Error::ProgError);
+        };
+        crate::ffi::lzma_filters_update(stream, &options::prepare_filters(filters))
+    }
+
     /// Whether the underlying stream has been closed.
     pub fn is_finished(&self) -> bool {
         self.stream.is_none()

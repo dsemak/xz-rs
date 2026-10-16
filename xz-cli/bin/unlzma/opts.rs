@@ -1,5 +1,6 @@
 //! Command line argument parsing for the unlzma utility.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use clap::Parser;
@@ -126,9 +127,8 @@ impl UnlzmaOpts {
             extreme: false,
             format: xz_core::config::DecodeMode::Lzma,
             check: xz_core::options::IntegrityCheck::None,
-            lzma1: None,
-            lzma2: None,
-            filters: None,
+            filters: Vec::new(),
+            block_filters: BTreeMap::new(),
             block_size: None,
             block_list: Vec::new(),
             flush_timeout: None,

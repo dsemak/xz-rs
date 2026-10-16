@@ -16,7 +16,7 @@ add_test!(trailing_garbage, async {
 
     // Produce a valid .lzma file first.
     let out = fixture
-        .run_cargo("lzma", &["--lzma1", "preset=6", "-k", &file_path])
+        .run_cargo("lzma", &["--lzma1=preset=6", "-k", &file_path])
         .await;
     assert!(out.status.success(), "lzma failed: {}", out.stderr);
 

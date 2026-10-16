@@ -284,8 +284,8 @@ mod tests {
     use crate::error::{BackendError, Error};
     use crate::io::tests::InterruptingReader;
     use crate::options::{
-        lzma1::Lzma1Options, Compression, CompressionOptions, DecompressionOptions, Flags,
-        IntegrityCheck,
+        lzma1::Lzma1Options, BlockListEntry, Compression, CompressionOptions, DecompressionOptions,
+        Flags, IntegrityCheck,
     };
     use crate::pipeline::tests::{
         pseudo_random_text, recording_unsupported_checks, FailingReader, FailingWriter, SlowReader,
@@ -657,15 +657,97 @@ mod tests {
             .collect()
     }
 
+    /// Returns the Filter IDs of the Blocks of the `.xz` data `compressed`.
+    fn block_filter_ids(compressed: &[u8]) -> Vec<Vec<u64>> {
+        crate::file_info::extract_file_info(&mut Cursor::new(compressed), None)
+            .unwrap()
+            .blocks()
+            .iter()
+            .map(|block| {
+                let offset = usize::try_from(block.compressed_file_offset).unwrap();
+                lzma_safe::stream::BlockHeader::decode(
+                    &compressed[offset..],
+                    block.check_id,
+                    block.unpadded_size,
+                )
+                .unwrap()
+                .filter_ids
+            })
+            .collect()
+    }
+
+    /// Test that each Block of the Block list is compressed with its filter chain by the
+    /// single-threaded and the multi-threaded encoder, like `xz --filters1=... --block-list`.
+    #[test]
+    fn sync_block_list_changes_filter_chains() {
+        const DELTA: u64 = 0x03;
+        const X86: u64 = 0x04;
+        const LZMA2: u64 = 0x21;
+
+        let data = pseudo_random_text(10_000);
+        let chain = |filters: &str| {
+            lzma_safe::encoder::options::parse_filter_chain(filters, false).unwrap()
+        };
+        let entry = |chain, size| BlockListEntry {
+            chain,
+            size: NonZeroU64::new(size).unwrap(),
+        };
+        for threads in [1, 2] {
+            let options = CompressionOptions::default()
+                .with_threads(Threading::Exact(threads))
+                .with_force_mt(threads > 1)
+                .with_filters(chain("1"))
+                .with_block_filters(1, chain("delta:dist=2 lzma2:preset=1"))
+                .with_block_filters(2, chain("x86 lzma2:preset=0"))
+                .with_block_list(vec![
+                    entry(1, 1000),
+                    entry(1, 1000),
+                    entry(0, 1000),
+                    entry(2, 2000),
+                ]);
+            let mut compressed = Vec::new();
+            compress(data.as_slice(), &mut compressed, &options).unwrap();
+
+            assert_eq!(
+                uncompressed_block_sizes(&compressed),
+                [1000, 1000, 1000, 2000, 2000, 2000, 1000],
+                "{threads} threads"
+            );
+            let delta = vec![DELTA, LZMA2];
+            let x86 = vec![X86, LZMA2];
+            assert_eq!(
+                block_filter_ids(&compressed),
+                [
+                    delta.clone(),
+                    delta,
+                    vec![LZMA2],
+                    x86.clone(),
+                    x86.clone(),
+                    x86.clone(),
+                    x86,
+                ],
+                "{threads} threads"
+            );
+
+            let mut decompressed = Vec::new();
+            let options = DecompressionOptions::default();
+            decompress(compressed.as_slice(), &mut decompressed, &options).unwrap();
+            assert!(decompressed == data);
+        }
+    }
+
     /// Test that Blocks end where the Block size and list say, also when the input is read
     /// in small chunks that don't line up with them.
     #[test]
     fn sync_block_size_and_list_set_block_boundaries() {
         let data = pseudo_random_text(10_000);
-        let list = |sizes: &[u64]| -> Vec<NonZeroU64> {
+        let list = |sizes: &[u64]| -> Vec<BlockListEntry> {
             sizes
                 .iter()
-                .map(|&size| NonZeroU64::new(size).unwrap())
+                .map(|&size| BlockListEntry {
+                    chain: 0,
+                    size: NonZeroU64::new(size).unwrap(),
+                })
                 .collect()
         };
         for (threads, block_size, block_list, expected) in [
@@ -1705,6 +1787,52 @@ mod tests {
         let outcome = prepared.run(&mut decompressed).unwrap();
         assert_eq!(decompressed, SAMPLE);
         assert_eq!(outcome.bytes_read, compressed.len() as u64);
+    }
+
+    /// Test that raw data is compressed with the custom filter chain, or with LZMA2 with the
+    /// options of the preset, like `xz --format=raw` does, and decompressed with the same
+    /// chain, which can flush if all its filters can.
+    #[test]
+    fn sync_raw_filter_chains_round_trip() {
+        let data = pseudo_random_text(10_000);
+        let chain =
+            |filters: &str| lzma_safe::encoder::options::parse_filter_chain(filters, true).unwrap();
+        for (filters, decoder_filters) in [
+            (Vec::new(), chain("lzma2:preset=1")),
+            (
+                chain("delta:dist=4 lzma2:preset=0"),
+                chain("delta:dist=4 lzma2"),
+            ),
+            (chain("x86 lzma1:preset=1"), chain("x86 lzma1")),
+        ] {
+            let options = CompressionOptions::default()
+                .with_format(EncodeFormat::Raw)
+                .with_check(IntegrityCheck::None)
+                .with_level(Compression::Level1)
+                .with_filters(filters.clone());
+            let mut compressed = Vec::new();
+            compress(data.as_slice(), &mut compressed, &options).unwrap();
+
+            let options = DecompressionOptions::default()
+                .with_mode(DecodeMode::Raw)
+                .with_raw_filters(decoder_filters);
+            let mut decompressed = Vec::new();
+            decompress(compressed.as_slice(), &mut decompressed, &options).unwrap();
+            assert!(decompressed == data, "{filters:?}");
+        }
+
+        let flushing = |filters: &str| {
+            CompressionOptions::default()
+                .with_format(EncodeFormat::Raw)
+                .with_filters(chain(filters))
+                .with_flush_on_timeout(true)
+                .build_encoder()
+        };
+        assert!(flushing("delta lzma2").is_ok());
+        assert!(matches!(
+            flushing("x86 lzma2"),
+            Err(Error::InvalidOption(message)) if message.contains("flushing")
+        ));
     }
 
     /// Test that empty and truncated raw input fail like upstream `xz`, with

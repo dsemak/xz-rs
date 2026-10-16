@@ -53,7 +53,15 @@ add_test!(lzma1_interop_matrix, async {
         let lzma_path = fixture.lzma_path(FILE_NAME);
 
         let out = fixture
-            .run_cargo("xz", &["--format=lzma", "--lzma1", opts, "-k", &file_path])
+            .run_cargo(
+                "xz",
+                &[
+                    "--format=lzma",
+                    &format!("--lzma1={opts}"),
+                    "-k",
+                    &file_path,
+                ],
+            )
             .await;
         assert!(
             out.status.success(),

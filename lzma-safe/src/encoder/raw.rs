@@ -1,13 +1,14 @@
-//! Raw LZMA1 encoder.
+//! Raw encoder.
 //!
 //! This encoder targets raw liblzma filter streams without any container header or footer.
 
-use crate::encoder::options::{FilterType, Lzma1Options, RawFilters};
+use crate::encoder::options::{FilterConfig, FilterType, Lzma1Options, RawFilters};
 use crate::{Action, Error, Result, Stream};
 
-/// Streaming encoder for raw LZMA1 filter output.
+use super::Progress;
+
+/// Streaming encoder for raw filter output.
 pub struct RawEncoder {
-    options: Lzma1Options,
     stream: Option<Stream>,
     total_in: u64,
     total_out: u64,
@@ -15,6 +16,17 @@ pub struct RawEncoder {
 }
 
 impl RawEncoder {
+    /// Creates a new raw encoder with the given filter chain.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::OptionsError`] if the linked liblzma rejects the filter chain.
+    pub fn new(filters: &[FilterConfig], mut stream: Stream) -> Result<Self> {
+        let filters = crate::encoder::options::prepare_filters(filters);
+        crate::ffi::lzma_raw_encoder(&filters, &mut stream)?;
+        Ok(Self::with_stream(filters, stream))
+    }
+
     /// Creates a new raw LZMA1 encoder with the specified options.
     ///
     /// # Errors
@@ -23,20 +35,23 @@ impl RawEncoder {
     pub fn new_lzma1(options: Lzma1Options, mut stream: Stream) -> Result<Self> {
         let filters = crate::encoder::options::prepare_lzma1_filters(&options, FilterType::Lzma1);
         crate::ffi::lzma_raw_encoder(&filters, &mut stream)?;
+        Ok(Self::with_stream(filters, stream))
+    }
 
-        Ok(Self {
-            options,
+    /// Wraps `stream`, initialized as a raw encoder with `filters`.
+    fn with_stream(filters: RawFilters, stream: Stream) -> Self {
+        Self {
             stream: Some(stream),
             total_in: 0,
             total_out: 0,
             _filters: filters,
-        })
+        }
     }
 
     /// Processes input data through the raw encoder.
     ///
     /// Unconsumed input (`input[bytes_read..]`) is not retained and must be passed again on the
-    /// next call.
+    /// next call. Use [`Self::process_with_status`] to find out when a flush has completed.
     ///
     /// # Errors
     ///
@@ -48,7 +63,30 @@ impl RawEncoder {
         output: &mut [u8],
         action: Action,
     ) -> Result<(usize, usize)> {
-        if !matches!(action, Action::Run | Action::Finish) {
+        self.process_with_status(input, output, action)
+            .map(|progress| (progress.bytes_read, progress.bytes_written))
+    }
+
+    /// Processes input data like [`Self::process`], also returning whether `action` has been
+    /// completed.
+    ///
+    /// Besides [`Action::Run`] and [`Action::Finish`], the raw encoder supports
+    /// [`Action::SyncFlush`] if all filters of the chain support flushing, which LZMA2 and
+    /// Delta do. The encoder must then be called with the same action and the rest of the
+    /// same input until the flush has been completed, after which encoding continues. Only a
+    /// completed [`Action::Finish`] ends the stream.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Self::process`], and [`crate::Error::OptionsError`] if
+    /// a filter of the chain doesn't support flushing.
+    pub fn process_with_status(
+        &mut self,
+        input: &[u8],
+        output: &mut [u8],
+        action: Action,
+    ) -> Result<Progress> {
+        if !matches!(action, Action::Run | Action::SyncFlush | Action::Finish) {
             return Err(Error::ProgError);
         }
 
@@ -71,20 +109,28 @@ impl RawEncoder {
         self.total_in = stream.total_in();
         self.total_out = stream.total_out();
 
-        match result {
-            Ok(()) => {
-                self.stream = Some(stream);
-                Ok((bytes_read, bytes_written))
-            }
-            Err(Error::StreamEnd) => {
-                stream.finish();
-                Ok((bytes_read, bytes_written))
-            }
+        let completed = match result {
+            Ok(()) => false,
+            Err(Error::StreamEnd) => true,
             Err(err) => {
                 self.stream = Some(stream);
-                Err(err)
+                return Err(err);
             }
+        };
+
+        // liblzma reports the completion of every action with `LZMA_STREAM_END`, but only
+        // `LZMA_FINISH` ends the stream.
+        if completed && action == Action::Finish {
+            stream.finish();
+        } else {
+            self.stream = Some(stream);
         }
+
+        Ok(Progress {
+            bytes_read,
+            bytes_written,
+            completed,
+        })
     }
 
     /// Whether the underlying stream has been closed.
@@ -100,11 +146,6 @@ impl RawEncoder {
     /// Total number of output bytes emitted.
     pub fn total_out(&self) -> u64 {
         self.total_out
-    }
-
-    /// Access to the LZMA1 options used by this encoder.
-    pub fn options(&self) -> &Lzma1Options {
-        &self.options
     }
 }
 

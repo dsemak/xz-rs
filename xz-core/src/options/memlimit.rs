@@ -1,5 +1,6 @@
 //! Fitting compression settings to the memory usage limit like upstream `xz` does.
 
+use std::collections::BTreeMap;
 use std::num::NonZeroU64;
 
 use lzma_safe::encoder::options::raw_encoder_memusage;
@@ -28,6 +29,9 @@ pub enum MemlimitAdjustment {
 
     /// The dictionary size of the LZMA1 or LZMA2 filter was reduced.
     DictSize {
+        /// Number of the filter chain of the filter, where 0 is the default chain and the
+        /// others are those set with [`CompressionOptions::with_block_filters`]
+        chain: u32,
         /// The adjusted filter, [`FilterType::Lzma1`] or [`FilterType::Lzma2`]
         filter: FilterType,
         /// Original dictionary size in bytes
@@ -41,8 +45,9 @@ pub enum MemlimitAdjustment {
 pub(super) struct XzSetup {
     /// Number of threads of the multi-threaded encoder, or `None` for the single-threaded one
     pub(super) threads: Option<u32>,
-    /// Filter chain of the single-threaded encoder, or `None` to use the preset
-    pub(super) filters: Option<Vec<FilterConfig>>,
+    /// Filter chains of the Blocks by number (see [`CompressionOptions::block_chains`]),
+    /// whose dictionary sizes have been reduced for the single-threaded encoder if needed
+    pub(super) chains: BTreeMap<u32, Vec<FilterConfig>>,
     /// Changes made to the settings
     adjustments: Vec<MemlimitAdjustment>,
 }
@@ -67,7 +72,7 @@ impl CompressionOptions {
                 Ok(adjustment.into_iter().collect())
             }
             EncodeFormat::Raw => {
-                self.fit_lzma1_to_memlimit(self.raw_lzma1_options()?, false)?;
+                self.fit_raw_filters_to_memlimit(self.raw_filters()?)?;
                 Ok(Vec::new())
             }
         }
@@ -78,16 +83,21 @@ impl CompressionOptions {
     /// The multi-threaded encoder is used with more than one thread or if it is forced (see
     /// [`Self::with_force_mt`]), unless the encoder must be able to flush (see
     /// [`Self::with_flush_on_timeout`]). A Block size or timeout alone doesn't select it.
+    ///
+    /// Like upstream, the number of threads is reduced until the multi-threaded encoder
+    /// with each filter chain of the Blocks meets the limit, and the dictionary size is
+    /// reduced separately for each filter chain that doesn't meet it.
     pub(super) fn xz_setup(&self) -> Result<XzSetup> {
         let threads = self.thread_count()?;
+        let mut chains = self.block_chains()?;
         let mut adjustments = Vec::new();
 
         if (threads > 1 || self.force_mt) && !self.flush_on_timeout {
-            match self.fit_threads_to_memlimit(threads)? {
+            match self.fit_threads_to_memlimit(threads, &chains)? {
                 Some(threads) => {
                     return Ok(XzSetup {
                         threads: Some(threads),
-                        filters: None,
+                        chains,
                         adjustments,
                     });
                 }
@@ -95,36 +105,50 @@ impl CompressionOptions {
             }
         }
 
-        let mut filters = if self.filters.is_empty() {
-            preset_filters(self.level)?
-        } else {
-            self.filters.clone()
+        let limit = self.limit();
+        let too_low = |required, adjustments: &[MemlimitAdjustment]| Error::MemlimitTooLow {
+            required,
+            limit,
+            adjustments: adjustments.to_vec(),
         };
-        let adjustment = match fit_filters_to_memlimit(&mut filters, self.limit(), self.auto_adjust)
-        {
-            Err(Error::MemlimitTooLow {
-                required, limit, ..
-            }) => {
-                return Err(Error::MemlimitTooLow {
-                    required,
-                    limit,
-                    adjustments,
-                });
+        // Without adjusting, upstream reports the highest memory usage of the chains.
+        if !self.auto_adjust {
+            let required = chains
+                .values()
+                .filter_map(|filters| raw_encoder_memusage(filters));
+            if let Some(required) = required.max().filter(|&required| required > limit) {
+                return Err(too_low(required, &adjustments));
             }
-            result => result?,
-        };
-        let filters = if adjustment.is_some() || !self.filters.is_empty() {
-            Some(filters)
-        } else {
-            None
-        };
-        adjustments.extend(adjustment);
+        }
+        for (&chain, filters) in &mut chains {
+            match fit_filters_to_memlimit(chain, filters, limit, self.auto_adjust) {
+                Ok(adjustment) => adjustments.extend(adjustment),
+                Err(Error::MemlimitTooLow { required, .. }) => {
+                    return Err(too_low(required, &adjustments));
+                }
+                Err(err) => return Err(err),
+            }
+        }
 
         Ok(XzSetup {
             threads: None,
-            filters,
+            chains,
             adjustments,
         })
+    }
+
+    /// Checks the filter chain `filters` of the raw encoder against the memory usage limit.
+    /// Like upstream, the settings are never adjusted in raw format.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::MemlimitTooLow`] if the limit is exceeded.
+    pub(super) fn fit_raw_filters_to_memlimit(
+        &self,
+        mut filters: Vec<FilterConfig>,
+    ) -> Result<Vec<FilterConfig>> {
+        fit_filters_to_memlimit(0, &mut filters, self.limit(), false)?;
+        Ok(filters)
     }
 
     /// Reduces the dictionary size of LZMA1 `options` to meet the memory usage limit if
@@ -142,8 +166,12 @@ impl CompressionOptions {
             filter_type: FilterType::Lzma1,
             options: Some(FilterOptions::Lzma(LzmaOptions::from(&options))),
         }];
-        let adjustment =
-            fit_filters_to_memlimit(&mut filters, self.limit(), adjustable && self.auto_adjust)?;
+        let adjustment = fit_filters_to_memlimit(
+            0,
+            &mut filters,
+            self.limit(),
+            adjustable && self.auto_adjust,
+        )?;
         let options = match adjustment {
             Some(MemlimitAdjustment::DictSize { to, .. }) => options.with_dict_size(to),
             _ => options,
@@ -151,8 +179,8 @@ impl CompressionOptions {
         Ok((options, adjustment))
     }
 
-    /// Reduces the number of threads of the multi-threaded encoder to meet the memory usage
-    /// limit.
+    /// Reduces the number of threads of the multi-threaded encoder with the filter chains of
+    /// the Blocks `chains` to meet the memory usage limit.
     ///
     /// # Returns
     ///
@@ -163,7 +191,11 @@ impl CompressionOptions {
     /// Returns [`Error::MemlimitTooLow`] if the limit cannot be met even with one thread and
     /// auto-adjusting is disabled, and [`BackendError::OptionsError`] if the memory usage of
     /// the encoder can't be calculated because its options are unsupported.
-    fn fit_threads_to_memlimit(&self, mut threads: u32) -> Result<Option<u32>> {
+    fn fit_threads_to_memlimit(
+        &self,
+        mut threads: u32,
+        chains: &BTreeMap<u32, Vec<FilterConfig>>,
+    ) -> Result<Option<u32>> {
         // Without an explicit limit, the number of threads chosen automatically is limited
         // by a soft limit that never makes the encoder fail or change its output.
         let soft_limit = self.memlimit.is_none()
@@ -174,17 +206,10 @@ impl CompressionOptions {
             self.limit()
         };
 
-        // Like upstream, options whose memory usage can't be calculated, such as a Block size
-        // too large for the encoder, are unsupported.
-        let mt_memusage = |threads| {
-            self.mt_options(threads)
-                .memusage()
-                .ok_or(Error::Backend(BackendError::OptionsError))
-        };
-        let mut memusage = mt_memusage(threads)?;
+        let mut memusage = self.mt_memusage(threads, chains)?;
         while memusage > limit && threads > 1 {
             threads -= 1;
-            memusage = mt_memusage(threads)?;
+            memusage = self.mt_memusage(threads, chains)?;
         }
 
         if memusage <= limit || soft_limit {
@@ -198,6 +223,27 @@ impl CompressionOptions {
                 adjustments: Vec::new(),
             })
         }
+    }
+
+    /// Returns the highest memory usage of the multi-threaded encoder using `threads` threads
+    /// with one of the filter chains of the Blocks `chains`.
+    ///
+    /// # Errors
+    ///
+    /// Like upstream, options whose memory usage can't be calculated, such as a Block size
+    /// too large for the encoder, are unsupported: [`BackendError::OptionsError`].
+    pub(super) fn mt_memusage(
+        &self,
+        threads: u32,
+        chains: &BTreeMap<u32, Vec<FilterConfig>>,
+    ) -> Result<u64> {
+        chains.values().try_fold(0, |highest, filters| {
+            let memusage = self
+                .mt_options(threads, filters, chains)
+                .memusage()
+                .ok_or(Error::Backend(BackendError::OptionsError))?;
+            Ok(highest.max(memusage))
+        })
     }
 
     /// Returns the explicit memory usage limit, or `u64::MAX` if there is none.
@@ -246,26 +292,31 @@ pub fn default_mt_memlimit() -> u64 {
     }
 }
 
-/// Reduces the dictionary size of the LZMA1 or LZMA2 filter in `filters` in steps of one
-/// mebibyte until the memory usage of the encoder doesn't exceed `limit`, like upstream `xz`.
+/// Reduces the dictionary size of the LZMA1 or LZMA2 filter in the filter chain `chain`,
+/// `filters`, in steps of one mebibyte until the memory usage of the encoder doesn't exceed
+/// `limit`, like upstream `xz`.
 ///
 /// # Returns
 ///
-/// The adjustment, or `None` if the limit is met without one or the memory usage of the
-/// filter chain cannot be calculated (in which case initializing the encoder fails).
+/// The adjustment, or `None` if the limit is met without one.
 ///
 /// # Errors
+///
+/// Returns [`BackendError::OptionsError`] if the memory usage of the filter chain cannot be
+/// calculated because liblzma doesn't support it, which upstream reports before
+/// compressing anything.
 ///
 /// Returns [`Error::MemlimitTooLow`] if the limit is exceeded and `auto_adjust` is `false`,
 /// the chain has no LZMA1 or LZMA2 filter or even a dictionary of one mebibyte needs too
 /// much memory.
 fn fit_filters_to_memlimit(
+    chain: u32,
     filters: &mut [FilterConfig],
     limit: u64,
     auto_adjust: bool,
 ) -> Result<Option<MemlimitAdjustment>> {
     let Some(mut memusage) = raw_encoder_memusage(filters) else {
-        return Ok(None);
+        return Err(Error::Backend(BackendError::OptionsError));
     };
     if memusage <= limit {
         return Ok(None);
@@ -316,6 +367,7 @@ fn fit_filters_to_memlimit(
     }
 
     Ok(Some(MemlimitAdjustment::DictSize {
+        chain,
         filter: filters[index].filter_type,
         from,
         to: dict_size,
@@ -345,6 +397,14 @@ mod tests {
             .with_memlimit(NonZeroU64::new(limit))
     }
 
+    /// Returns the memory usage of the multi-threaded encoder with `options` and `threads`
+    /// threads.
+    fn mt_memusage(options: &CompressionOptions, threads: u32) -> u64 {
+        options
+            .mt_memusage(threads, &options.block_chains().unwrap())
+            .unwrap()
+    }
+
     /// Returns options for multi-threaded compression at preset level 9 with the given
     /// memory usage limit. The block size makes the encoder multi-threaded even if the host
     /// allows only one thread.
@@ -362,7 +422,8 @@ mod tests {
             .unwrap();
 
         assert_eq!(setup.threads, None);
-        assert!(setup.filters.is_none());
+        assert_eq!(setup.chains.len(), 1);
+        assert_eq!(dict_size(&setup.chains[&0]), 64 << 20);
         assert!(setup.adjustments.is_empty());
     }
 
@@ -375,12 +436,13 @@ mod tests {
             .unwrap();
 
         assert_eq!(setup.threads, None);
-        let filters = setup.filters.unwrap();
-        assert_eq!(dict_size(&filters), 4 << 20);
-        assert!(raw_encoder_memusage(&filters).unwrap() <= LIMIT_50_MIB);
+        let filters = &setup.chains[&0];
+        assert_eq!(dict_size(filters), 4 << 20);
+        assert!(raw_encoder_memusage(filters).unwrap() <= LIMIT_50_MIB);
         assert_eq!(
             setup.adjustments,
             [MemlimitAdjustment::DictSize {
+                chain: 0,
                 filter: FilterType::Lzma2,
                 from: 64 << 20,
                 to: 4 << 20,
@@ -399,6 +461,7 @@ mod tests {
             [
                 MemlimitAdjustment::SingleThreaded,
                 MemlimitAdjustment::DictSize {
+                    chain: 0,
                     filter: FilterType::Lzma2,
                     from: 64 << 20,
                     to: 4 << 20,
@@ -413,16 +476,20 @@ mod tests {
     #[test]
     fn number_of_threads_is_reduced() {
         let options = CompressionOptions::default().with_level(Compression::Level1);
-        let one_thread = options.mt_options(1).memusage().unwrap();
-        let two_threads = options.mt_options(2).memusage().unwrap();
-        let three_threads = options.mt_options(3).memusage().unwrap();
+        let one_thread = mt_memusage(&options, 1);
+        let two_threads = mt_memusage(&options, 2);
+        let three_threads = mt_memusage(&options, 3);
         assert!(one_thread < two_threads && two_threads < three_threads);
 
         let options = options
             .with_threads(Threading::Exact(3))
             .with_memlimit(NonZeroU64::new(two_threads));
 
-        assert_eq!(options.fit_threads_to_memlimit(3).unwrap(), Some(2));
+        let chains = options.block_chains().unwrap();
+        assert_eq!(
+            options.fit_threads_to_memlimit(3, &chains).unwrap(),
+            Some(2)
+        );
     }
 
     /// With `--no-adjust`, upstream fails instead of changing the compressed output and
@@ -430,7 +497,7 @@ mod tests {
     #[test]
     fn no_adjust_fails_when_threads_are_not_enough() {
         let options = level9_mt(10 << 20).with_auto_adjust(false);
-        let required = options.mt_options(1).memusage().unwrap();
+        let required = mt_memusage(&options, 1);
 
         match options.memlimit_adjustments() {
             Err(Error::MemlimitTooLow {
@@ -470,7 +537,7 @@ mod tests {
         let required = raw_encoder_memusage(&smallest).unwrap();
 
         assert!(matches!(
-            fit_filters_to_memlimit(&mut filters, MIB.into(), true),
+            fit_filters_to_memlimit(0, &mut filters, MIB.into(), true),
             Err(Error::MemlimitTooLow { required: actual, .. }) if actual == required
         ));
     }
@@ -502,6 +569,7 @@ mod tests {
         assert_eq!(
             adjustments,
             [MemlimitAdjustment::DictSize {
+                chain: 0,
                 filter: FilterType::Lzma1,
                 from: 64 << 20,
                 to: 4 << 20,
@@ -528,14 +596,107 @@ mod tests {
 
         assert!(options.memlimit_adjustments().unwrap().is_empty());
         let threads = options.thread_count().unwrap();
+        let chains = options.block_chains().unwrap();
         let fitted = options
-            .fit_threads_to_memlimit(threads)
+            .fit_threads_to_memlimit(threads, &chains)
             .unwrap()
             .expect("the soft limit must not switch to single-threaded mode");
         assert!(fitted <= threads);
         if fitted > 1 {
-            let memusage = options.mt_options(fitted).memusage().unwrap();
+            let memusage = mt_memusage(&options, fitted);
             assert!(memusage <= default_mt_memlimit());
         }
+    }
+
+    /// Returns the LZMA2 filter with the options of `level` and the dictionary size `dict`.
+    fn lzma2(level: Compression, dict: u32) -> Vec<FilterConfig> {
+        let mut filters = preset_filters(level).unwrap();
+        if let Some(FilterOptions::Lzma(options)) = &mut filters[0].options {
+            options.dict_size = dict;
+        }
+        filters
+    }
+
+    /// Like upstream, only the filter chains of the Block list are used, the multi-threaded
+    /// encoder needs to meet the limit with each of them, and the dictionary size of each
+    /// chain that exceeds the limit is reduced separately.
+    #[test]
+    fn block_filter_chains_are_fitted_separately() {
+        let block = |chain| crate::options::BlockListEntry {
+            chain,
+            size: NonZeroU64::new(1 << 20).unwrap(),
+        };
+        let options = CompressionOptions::default()
+            .with_level(Compression::Level9)
+            .with_block_filters(1, lzma2(Compression::Level1, 32 << 20))
+            .with_block_filters(2, lzma2(Compression::Level1, 2 << 20))
+            .with_block_filters(3, lzma2(Compression::Level1, 48 << 20))
+            .with_block_list(vec![block(2), block(1), block(3), block(2)]);
+
+        let chains = options.block_chains().unwrap();
+        assert_eq!(chains.keys().copied().collect::<Vec<_>>(), [1, 2, 3]);
+        let largest = (1..=3)
+            .map(|chain| {
+                let single = options.clone().with_block_list(vec![block(chain)]);
+                mt_memusage(&single, 2)
+            })
+            .max()
+            .unwrap();
+        assert_eq!(mt_memusage(&options, 2), largest);
+
+        let adjustments = options
+            .with_threads(Threading::Exact(1))
+            .with_memlimit(NonZeroU64::new(LIMIT_50_MIB))
+            .memlimit_adjustments()
+            .unwrap();
+        assert_eq!(
+            adjustments,
+            [
+                MemlimitAdjustment::DictSize {
+                    chain: 1,
+                    filter: FilterType::Lzma2,
+                    from: 32 << 20,
+                    to: 5 << 20,
+                },
+                MemlimitAdjustment::DictSize {
+                    chain: 3,
+                    filter: FilterType::Lzma2,
+                    from: 48 << 20,
+                    to: 5 << 20,
+                },
+            ]
+        );
+    }
+
+    /// Like upstream, without auto-adjusting the highest memory usage of the filter chains
+    /// is reported, and a chain of the Block list that isn't set is an error.
+    #[test]
+    fn block_filter_chain_errors() {
+        let block = |chain| crate::options::BlockListEntry {
+            chain,
+            size: NonZeroU64::MIN,
+        };
+        let options = CompressionOptions::default()
+            .with_threads(Threading::Exact(1))
+            .with_block_filters(1, lzma2(Compression::Level1, 32 << 20))
+            .with_block_filters(2, lzma2(Compression::Level1, 48 << 20));
+        let required = raw_encoder_memusage(&lzma2(Compression::Level1, 48 << 20));
+
+        let limited = options
+            .clone()
+            .with_block_list(vec![block(1), block(2)])
+            .with_memlimit(NonZeroU64::new(LIMIT_50_MIB))
+            .with_auto_adjust(false);
+        assert!(matches!(
+            limited.memlimit_adjustments(),
+            Err(Error::MemlimitTooLow { required: actual, .. }) if Some(actual) == required
+        ));
+
+        let missing = options.with_block_list(vec![block(1), block(4)]);
+        assert!(matches!(
+            missing.memlimit_adjustments(),
+            Err(Error::InvalidOption(message))
+                if message == "filter chain 4 is used by the Block list but not set"
+        ));
     }
 }

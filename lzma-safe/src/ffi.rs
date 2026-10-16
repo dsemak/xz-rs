@@ -620,17 +620,9 @@ pub(crate) fn lzma_block_header_decode(
         )
     };
     result_from_lzma_ret(ret, ())?;
-    // SAFETY: On success, liblzma has set `chain` to a NUL-terminated string allocated with
-    // the default allocator, which is `malloc`, so it is freed with `free` once copied, as
-    // upstream `xz` does. Like the allocator of this crate, this relies on liblzma using the
-    // same C runtime as the `libc` crate.
-    let filter_chain = unsafe {
-        let filter_chain = std::ffi::CStr::from_ptr(chain)
-            .to_string_lossy()
-            .into_owned();
-        libc::free(chain.cast());
-        filter_chain
-    };
+    // SAFETY: On success, liblzma has set `chain` to a string allocated with the default
+    // allocator.
+    let filter_chain = unsafe { take_allocated_string(chain) };
 
     Ok(BlockHeader {
         header_size,
@@ -641,6 +633,118 @@ pub(crate) fn lzma_block_header_decode(
         decoder_memusage,
         filter_chain,
     })
+}
+
+/// Copies a NUL-terminated string that liblzma has allocated with the default allocator and
+/// frees it.
+///
+/// The default allocator is `malloc`, so the string is freed with `free`, as upstream `xz`
+/// does. Like the allocator of this crate, this relies on liblzma using the same C runtime as
+/// the `libc` crate.
+///
+/// # Safety
+///
+/// `string` must be a non-NULL pointer to a NUL-terminated string allocated by liblzma with
+/// the default allocator, which must not be used afterwards.
+unsafe fn take_allocated_string(string: *mut std::os::raw::c_char) -> String {
+    // SAFETY: The caller guarantees that `string` is a valid NUL-terminated string allocated
+    // with `malloc` that nothing else frees.
+    unsafe {
+        let copy = std::ffi::CStr::from_ptr(string)
+            .to_string_lossy()
+            .into_owned();
+        libc::free(string.cast());
+        copy
+    }
+}
+
+/// `LZMA_STR_ALL_FILTERS` flag of `lzma_str_to_filters`: accept also the filters that can't
+/// be used in the `.xz` format, which is LZMA1.
+const LZMA_STR_ALL_FILTERS: u32 = 0x01;
+
+/// `LZMA_STR_ENCODER` flag of `lzma_str_list_filters`: list the options of the encoders.
+const LZMA_STR_ENCODER: u32 = 0x10;
+
+/// Parse a filter chain or a preset in the syntax of `xz --filters` with
+/// `lzma_str_to_filters`.
+///
+/// Only the filters that can be used in the `.xz` format are accepted unless `all_filters`.
+///
+/// # Errors
+///
+/// Returns liblzma's message about the error and its position in `input` in bytes.
+pub(crate) fn lzma_str_to_filters(
+    input: &std::ffi::CStr,
+    all_filters: bool,
+) -> std::result::Result<Vec<encoder::options::FilterConfig>, (String, usize)> {
+    let flags = if all_filters { LZMA_STR_ALL_FILTERS } else { 0 };
+    let mut filters = DecodedFilters::new();
+    let mut error_pos: std::os::raw::c_int = 0;
+    // SAFETY: `input` is NUL-terminated, `error_pos` is a valid out-pointer and `filters` has
+    // room for `LZMA_FILTERS_MAX + 1` filters. On success, liblzma allocates the filter
+    // options with the default allocator, which `DecodedFilters` frees on drop.
+    let message = unsafe {
+        liblzma_sys::lzma_str_to_filters(
+            input.as_ptr(),
+            ptr::from_mut(&mut error_pos),
+            filters.0.as_mut_ptr(),
+            flags,
+            ptr::null(),
+        )
+    };
+    let position = usize::try_from(error_pos).unwrap_or(0);
+    if !message.is_null() {
+        // SAFETY: liblzma returns a statically allocated NUL-terminated message on error.
+        let message = unsafe { std::ffi::CStr::from_ptr(message) };
+        return Err((message.to_string_lossy().into_owned(), position));
+    }
+
+    // Every filter that liblzma 5.8 parses is known to `FilterConfig`, so the error below is
+    // reported only with a newer liblzma that knows more filters, in liblzma's wording for an
+    // unknown filter.
+    filters
+        .0
+        .iter()
+        .take_while(|filter| filter.id != LZMA_VLI_UNKNOWN)
+        // SAFETY: The filters were set by `lzma_str_to_filters`, so their options are NULL or
+        // point to the options structure of the filter.
+        .map(|filter| unsafe { encoder::options::FilterConfig::from_raw(filter) })
+        .collect::<Option<Vec<_>>>()
+        .ok_or_else(|| ("Unknown filter name".to_string(), position))
+}
+
+/// Describe the filters that the encoder supports, and their options, with
+/// `lzma_str_list_filters`, one filter per line, like `xz --filters-help`.
+pub(crate) fn lzma_str_list_encoder_filters() -> Result<String> {
+    let mut list: *mut std::os::raw::c_char = ptr::null_mut();
+    // SAFETY: `list` is a valid out-pointer. `LZMA_VLI_UNKNOWN` asks for all filters.
+    let ret = unsafe {
+        liblzma_sys::lzma_str_list_filters(
+            ptr::from_mut(&mut list),
+            LZMA_VLI_UNKNOWN,
+            LZMA_STR_ENCODER,
+            ptr::null(),
+        )
+    };
+    result_from_lzma_ret(ret, ())?;
+    // SAFETY: On success, liblzma has set `list` to a string allocated with the default
+    // allocator.
+    Ok(unsafe { take_allocated_string(list) })
+}
+
+/// Change the filter chain of an encoder with `lzma_filters_update`.
+///
+/// liblzma copies the filter chain, so `filters` needs to stay valid only during this call.
+pub(crate) fn lzma_filters_update(
+    stream: &mut Stream,
+    filters: &encoder::options::RawFilters,
+) -> Result<()> {
+    // SAFETY: The stream is valid and initialized by liblzma, which returns
+    // `LZMA_PROG_ERROR` if its coder doesn't support changing the filter chain. `filters` is
+    // a terminated filter chain whose option buffers stay valid for the duration of this
+    // call.
+    let ret = unsafe { liblzma_sys::lzma_filters_update(stream.lzma_stream(), filters.as_ptr()) };
+    result_from_lzma_ret(ret, ())
 }
 
 /// Returns `true` if the linked liblzma supports the given check ID.

@@ -43,8 +43,7 @@ add_test!(memlimit_too_small_is_reported, async {
             "xz",
             &[
                 "--format=lzma",
-                "--lzma1",
-                "dict=16MiB,lc=3,lp=0,pb=2,mode=normal,mf=bt4,nice=128,depth=0",
+                "--lzma1=dict=16MiB,lc=3,lp=0,pb=2,mode=normal,mf=bt4,nice=128,depth=0",
                 "-k",
                 &file_path,
             ],

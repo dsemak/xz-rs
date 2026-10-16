@@ -1,6 +1,6 @@
 use crate::decoder::options::Flags;
 use crate::encoder::options::{Compression, IntegrityCheck, Lzma1Options, Options};
-use crate::{Action, Error, Stream};
+use crate::{Action, Error, RawDecoder, Stream};
 
 use super::*;
 
@@ -638,4 +638,258 @@ fn flushing_actions_keep_the_stream_open() {
             "{flush:?}"
         );
     }
+}
+
+/// Runs `encoder` with `action` and the same `input` until the action has been completed,
+/// appending the output to `compressed`.
+fn complete_action(encoder: &mut Encoder, input: &[u8], action: Action, compressed: &mut Vec<u8>) {
+    let mut output = vec![0u8; 4096];
+    let mut input = input;
+    loop {
+        let progress = encoder
+            .process_with_status(input, &mut output, action)
+            .unwrap();
+        input = &input[progress.bytes_read..];
+        compressed.extend_from_slice(&output[..progress.bytes_written]);
+        if progress.completed {
+            break;
+        }
+    }
+}
+
+/// Returns the LZMA2 filter with the options of `preset`.
+fn lzma2(preset: Compression) -> options::FilterConfig {
+    let lzma1 = Lzma1Options::from_preset(preset).unwrap();
+    options::FilterConfig {
+        filter_type: options::FilterType::Lzma2,
+        options: Some(options::FilterOptions::Lzma(options::LzmaOptions::from(
+            &lzma1,
+        ))),
+    }
+}
+
+/// Returns the Delta filter with the distance `distance`.
+fn delta(distance: u32) -> options::FilterConfig {
+    options::FilterConfig {
+        filter_type: options::FilterType::Delta,
+        options: Some(options::FilterOptions::Delta(options::DeltaOptions {
+            distance,
+        })),
+    }
+}
+
+/// Test that the filter chain can be changed between Blocks of the single-threaded and the
+/// multi-threaded encoder, which is reflected in the Block Header of the next Block, and that
+/// an invalid chain or a finished encoder is rejected.
+#[test]
+fn update_filters_between_blocks() {
+    let mt_options = Options::default()
+        .with_threads(2)
+        .with_filters(vec![lzma2(Compression::Level1)]);
+    let encoders = [
+        Encoder::new_with_filters(
+            vec![lzma2(Compression::Level1)],
+            IntegrityCheck::Crc64,
+            Stream::default(),
+        )
+        .unwrap(),
+        Encoder::new_mt(mt_options, Stream::default()).unwrap(),
+    ];
+    for mut encoder in encoders {
+        let threads = encoder.threads();
+        let mut compressed = Vec::new();
+        complete_action(
+            &mut encoder,
+            TEST_DATA,
+            Action::FullBarrier,
+            &mut compressed,
+        );
+
+        // LZMA2 must be the last filter.
+        assert_eq!(
+            encoder.update_filters(&[lzma2(Compression::Level1), delta(4)]),
+            Err(Error::OptionsError),
+            "{threads}"
+        );
+        encoder
+            .update_filters(&[delta(4), lzma2(Compression::Level1)])
+            .unwrap();
+        compressed.extend(encode_all(&mut encoder, TEST_DATA));
+        assert_eq!(
+            encoder.update_filters(&[lzma2(Compression::Level1)]),
+            Err(Error::ProgError),
+            "{threads}"
+        );
+
+        // The Filter Flags of Delta with a distance of 4 followed by LZMA2 are in the Block
+        // Header of the second Block only.
+        let delta_flags = [0x03, 0x01, 0x03, 0x21];
+        let headers = compressed
+            .windows(delta_flags.len())
+            .filter(|window| *window == delta_flags)
+            .count();
+        assert_eq!(headers, 1, "{threads}");
+
+        let mut decoder = Stream::default().decoder(u64::MAX, Flags::empty()).unwrap();
+        let mut decoded = vec![0u8; 4 * TEST_DATA.len()];
+        let (_, written) = decoder
+            .process(&compressed, &mut decoded, Action::Finish)
+            .unwrap();
+        assert!(decoder.is_finished(), "{threads}");
+        assert_eq!(
+            &decoded[..written],
+            [TEST_DATA, TEST_DATA].concat(),
+            "{threads}"
+        );
+    }
+}
+
+/// Test that the raw encoder encodes with a filter chain, flushes with
+/// [`Action::SyncFlush`] without ending the stream, and that the raw decoder decodes the
+/// output with the same chain.
+#[test]
+fn raw_filter_chain_round_trip_with_flush() {
+    let filters = [delta(2), lzma2(Compression::Level0)];
+    let mut encoder = RawEncoder::new(&filters, Stream::default()).unwrap();
+    let mut output = vec![0u8; 4096];
+    let mut compressed = Vec::new();
+
+    let mut input = TEST_DATA;
+    loop {
+        let progress = encoder
+            .process_with_status(input, &mut output, Action::SyncFlush)
+            .unwrap();
+        input = &input[progress.bytes_read..];
+        compressed.extend_from_slice(&output[..progress.bytes_written]);
+        if progress.completed {
+            break;
+        }
+    }
+    assert!(!encoder.is_finished());
+
+    // Everything read so far can be decoded from the flushed output.
+    let mut decoder =
+        RawDecoder::new(u64::MAX, Flags::empty(), &filters, Stream::default()).unwrap();
+    let mut decoded = vec![0u8; 4 * TEST_DATA.len()];
+    let (_, written) = decoder
+        .process(&compressed, &mut decoded, Action::Run)
+        .unwrap();
+    assert_eq!(&decoded[..written], TEST_DATA);
+
+    while !encoder.is_finished() {
+        let (read, written) = encoder
+            .process(TEST_DATA, &mut output, Action::Finish)
+            .unwrap();
+        assert!(read == TEST_DATA.len() || read == 0);
+        compressed.extend_from_slice(&output[..written]);
+    }
+
+    let mut decoder =
+        RawDecoder::new(u64::MAX, Flags::empty(), &filters, Stream::default()).unwrap();
+    let (_, written) = decoder
+        .process(&compressed, &mut decoded, Action::Finish)
+        .unwrap();
+    assert!(decoder.is_finished());
+    assert_eq!(&decoded[..written], [TEST_DATA, TEST_DATA].concat());
+}
+
+/// Test that the raw encoder rejects flushing with a filter that can't flush.
+#[test]
+fn raw_encoder_rejects_flush_with_bcj() {
+    let x86 = options::FilterConfig {
+        filter_type: options::FilterType::X86,
+        options: None,
+    };
+    let mut encoder =
+        RawEncoder::new(&[x86, lzma2(Compression::Level0)], Stream::default()).unwrap();
+    let mut output = vec![0u8; 4096];
+    assert_eq!(
+        encoder
+            .process(TEST_DATA, &mut output, Action::SyncFlush)
+            .unwrap_err(),
+        Error::OptionsError
+    );
+    assert_eq!(
+        encoder
+            .process(TEST_DATA, &mut output, Action::FullBarrier)
+            .unwrap_err(),
+        Error::ProgError
+    );
+}
+
+/// Test that filter chain strings are parsed like `xz --filters` does, including presets,
+/// `--` separators and the options of each filter.
+#[test]
+fn parse_filter_chain_strings() {
+    let chain =
+        options::parse_filter_chain("x86:start=16--delta=dist=3 lzma2:preset=1", false).unwrap();
+    let types: Vec<_> = chain.iter().map(|filter| filter.filter_type).collect();
+    assert_eq!(
+        types,
+        [
+            options::FilterType::X86,
+            options::FilterType::Delta,
+            options::FilterType::Lzma2
+        ]
+    );
+    assert!(matches!(
+        &chain[0].options,
+        Some(options::FilterOptions::Bcj(bcj)) if bcj.start_offset == 16
+    ));
+    assert!(matches!(
+        &chain[1].options,
+        Some(options::FilterOptions::Delta(delta)) if delta.distance == 3
+    ));
+    let preset =
+        options::LzmaOptions::from(&Lzma1Options::from_preset(Compression::Level1).unwrap());
+    assert!(matches!(
+        &chain[2].options,
+        Some(options::FilterOptions::Lzma(lzma))
+            if lzma.dict_size == preset.dict_size && lzma.nice_len == preset.nice_len
+    ));
+
+    let chain = options::parse_filter_chain("9e", false).unwrap();
+    let preset =
+        options::LzmaOptions::from(&Lzma1Options::from_preset(Compression::Extreme(9)).unwrap());
+    assert!(matches!(
+        &chain[..],
+        [options::FilterConfig {
+            filter_type: options::FilterType::Lzma2,
+            options: Some(options::FilterOptions::Lzma(lzma)),
+        }] if lzma.dict_size == preset.dict_size && lzma.depth == preset.depth
+    ));
+}
+
+/// Test that errors in filter chain strings are reported with liblzma's message and the
+/// position of the error, and that LZMA1 is accepted only with all filters allowed.
+#[test]
+fn parse_filter_chain_errors() {
+    let err = options::parse_filter_chain("lzma2:foo=1", false).unwrap_err();
+    assert_eq!(err.message, "Unknown option name");
+    assert_eq!(err.position, 6);
+    assert_eq!(err.to_string(), "Unknown option name");
+
+    let err = options::parse_filter_chain("lzma1", false).unwrap_err();
+    assert_eq!(err.message, "This filter cannot be used in the .xz format");
+    assert_eq!(err.position, 0);
+
+    let chain = options::parse_filter_chain("lzma1:lc=1", true).unwrap();
+    assert!(matches!(
+        &chain[..],
+        [options::FilterConfig {
+            filter_type: options::FilterType::Lzma1,
+            options: Some(options::FilterOptions::Lzma(lzma)),
+        }] if lzma.lc == 1
+    ));
+}
+
+/// Test that the filters of the encoder are listed with their options like
+/// `xz --filters-help` lists them.
+#[test]
+fn encoder_filters_help_lists_filters() {
+    let help = options::encoder_filters_help().unwrap();
+    let lines: Vec<_> = help.lines().collect();
+    assert!(lines[0].starts_with("lzma2:preset=<0-9[e]>,dict=<4KiB-1536MiB>,"));
+    assert!(lines.contains(&"x86:start=<0-4294967295>"));
+    assert_eq!(lines.last(), Some(&"delta:dist=<1-256>"));
 }

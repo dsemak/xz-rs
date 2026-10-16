@@ -244,6 +244,15 @@ const CASES: &[Case] = &[
     },
     Case {
         program: "xz",
+        args: &["--filters-help"],
+        setup: no_files,
+        stdin: Input::Empty,
+        stdout: Output::ReadOnly,
+        stderr: "xz: Writing to standard output failed: Bad file descriptor\n",
+        status: 1,
+    },
+    Case {
+        program: "xz",
         args: &["-c"],
         setup: no_files,
         stdin: Input::Directory,

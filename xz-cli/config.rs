@@ -1,10 +1,11 @@
 //! Configuration types and constants for XZ CLI operations.
 
+use std::collections::BTreeMap;
 use std::num::NonZeroU64;
 use std::time::Duration;
 
 use xz_core::config::DecodeMode;
-use xz_core::options::IntegrityCheck;
+use xz_core::options::{BlockListEntry, FilterConfig, IntegrityCheck};
 
 /// Default buffer size for file I/O operations
 pub const DEFAULT_BUFFER_SIZE: usize = 512 * 1024;
@@ -51,7 +52,7 @@ pub struct CliConfig {
     pub quiet: u8,
     /// Don't let warnings affect the exit status. They are still reported.
     pub no_warn: bool,
-    /// Compression level (0-9)
+    /// Compression level (0-9) of the preset, which is used unless `filters` is set
     pub level: Option<u32>,
     /// Number of threads to use (`--threads`), where zero means as many as there are
     /// processors
@@ -65,23 +66,24 @@ pub struct CliConfig {
     /// Memory limit for multi-threaded decompression, which only limits the number of
     /// threads (`--memlimit-mt-decompress`). `None` or zero means the default.
     pub mt_memory_limit: Option<u64>,
-    /// Use extreme compression
+    /// Use the extreme variant of the preset
     pub extreme: bool,
     /// File format to use
     pub format: DecodeMode,
     /// Integrity check type
     pub check: IntegrityCheck,
-    /// Optional LZMA1 encoder options string (from `--lzma1[=OPTS]`)
-    pub lzma1: Option<String>,
-    /// Optional LZMA2 encoder options string (from `--lzma2[=OPTS]`)
-    pub lzma2: Option<String>,
-    /// Optional filter chain string (from `--filters=CHAIN`)
-    pub filters: Option<String>,
+    /// Default filter chain (from the filter options such as `--lzma2[=OPTS]` or from
+    /// `--filters=FILTERS`), or empty to use the preset: LZMA1 with `.lzma` and LZMA2
+    /// otherwise. It is used for compression and for decompressing raw data.
+    pub filters: Vec<FilterConfig>,
+    /// Filter chains that `--block-list` can use, by number (from `--filters1=FILTERS` to
+    /// `--filters9=FILTERS`)
+    pub block_filters: BTreeMap<u32, Vec<FilterConfig>>,
     /// Size of the Blocks of `.xz` output (`--block-size`), or `None` for the default
     pub block_size: Option<NonZeroU64>,
-    /// Sizes of the Blocks of `.xz` output (`--block-list`), where [`NonZeroU64::MAX`]
-    /// means the rest of the input. Empty if not given or ignored.
-    pub block_list: Vec<NonZeroU64>,
+    /// Sizes and filter chains of the Blocks of `.xz` output (`--block-list`), where a size
+    /// of [`NonZeroU64::MAX`] means the rest of the input. Empty if not given or ignored.
+    pub block_list: Vec<BlockListEntry>,
     /// Time after which the compressed data read so far is flushed to the output if no more
     /// input arrives (`--flush-timeout`), or `None` if it isn't flushed
     pub flush_timeout: Option<Duration>,
@@ -128,9 +130,8 @@ impl Default for CliConfig {
             extreme: false,
             format: DecodeMode::Auto,
             check: IntegrityCheck::Crc64,
-            lzma1: None,
-            lzma2: None,
-            filters: None,
+            filters: Vec::new(),
+            block_filters: BTreeMap::new(),
             block_size: None,
             block_list: Vec::new(),
             flush_timeout: None,

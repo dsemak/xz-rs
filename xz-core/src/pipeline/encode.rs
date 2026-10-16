@@ -8,7 +8,7 @@ use lzma_safe::Action;
 use crate::buffer::Buffer;
 use crate::config::StreamSummary;
 use crate::error::{Error, Result};
-use crate::options::{AbortCheck, BuiltEncoder, CompressionOptions};
+use crate::options::{AbortCheck, BlockListEntry, BuiltEncoder, CompressionOptions};
 
 /// Error of a read of the input that timed out so that the encoder flushes, see
 /// [`CompressionOptions::with_flush_on_timeout`].
@@ -42,12 +42,13 @@ impl std::fmt::Display for FlushTimeout {
 
 impl std::error::Error for FlushTimeout {}
 
-/// Tracks where the Blocks of `.xz` output end, like upstream `xz` does with
-/// `--block-size` and `--block-list`.
+/// Tracks where the Blocks of `.xz` output end and which filter chain they use, like
+/// upstream `xz` does with `--block-size` and `--block-list`.
 ///
 /// The multi-threaded encoder splits its input into Blocks of the Block size by itself, so
 /// only the Block list is followed with it. The single-threaded encoder starts a new Block
-/// after every Block size bytes, also splitting larger Blocks of the list.
+/// after every Block size bytes, also splitting larger Blocks of the list, whose parts use the
+/// filter chain of the Block.
 #[derive(Debug)]
 struct BlockSplitter {
     /// Block size of the single-threaded encoder, or `None` if Blocks aren't split by size
@@ -55,6 +56,8 @@ struct BlockSplitter {
     /// Sizes of the Blocks given with the Block list, where `u64::MAX` means the rest of the
     /// input
     list: Vec<u64>,
+    /// Numbers of the filter chains of the Blocks given with the Block list
+    chains: Vec<u32>,
     /// Position of the current Block in `list`
     list_pos: usize,
     /// Input left to read into the current Block, or `u64::MAX` if it doesn't end
@@ -73,11 +76,12 @@ impl Default for BlockSplitter {
 impl BlockSplitter {
     /// Creates the splitter for the given Block size and list of the `.xz` encoder, which is
     /// the multi-threaded one if `multithreaded`.
-    fn new(block_size: Option<NonZeroU64>, list: &[NonZeroU64], multithreaded: bool) -> Self {
+    fn new(block_size: Option<NonZeroU64>, list: &[BlockListEntry], multithreaded: bool) -> Self {
         let block_size = block_size.filter(|_| !multithreaded).map(NonZeroU64::get);
         let mut splitter = Self {
             block_size,
-            list: list.iter().map(|size| size.get()).collect(),
+            list: list.iter().map(|entry| entry.size.get()).collect(),
+            chains: list.iter().map(|entry| entry.chain).collect(),
             list_pos: 0,
             remaining: block_size.unwrap_or(u64::MAX),
             next_remaining: 0,
@@ -113,22 +117,29 @@ impl BlockSplitter {
     }
 
     /// Starts the next Block once the current one has been finished.
-    fn start_next_block(&mut self) {
+    ///
+    /// # Returns
+    ///
+    /// The number of the filter chain of the new Block if it differs from that of the
+    /// finished one.
+    fn start_next_block(&mut self) -> Option<u32> {
         if self.next_remaining > 0 {
             // Continue splitting the current Block of the list, which is done only with a
             // Block size.
             let block_size = self.block_size.unwrap_or(u64::MAX);
             self.remaining = self.next_remaining.min(block_size);
             self.next_remaining -= self.remaining;
-            return;
+            return None;
         }
 
         if self.list.is_empty() {
             self.remaining = self.block_size.unwrap_or(u64::MAX);
-            return;
+            return None;
         }
 
-        // Once the list has been used up, its last size is used for the rest of the Blocks.
+        // Once the list has been used up, its last size and chain are used for the rest of
+        // the Blocks.
+        let previous_chain = self.chains[self.list_pos];
         if self.list_pos + 1 < self.list.len() {
             self.list_pos += 1;
         }
@@ -139,6 +150,8 @@ impl BlockSplitter {
                 self.remaining = block_size;
             }
         }
+        let chain = self.chains[self.list_pos];
+        (chain != previous_chain).then_some(chain)
     }
 }
 
@@ -273,7 +286,9 @@ impl EncoderSession {
             }
             Action::FullBarrier if progress.completed => {
                 self.flushing = None;
-                self.blocks.start_next_block();
+                if let Some(chain) = self.blocks.start_next_block() {
+                    self.encoder.change_chain(chain)?;
+                }
                 EncodeAction::Continue
             }
             _ => EncodeAction::Continue,
@@ -341,38 +356,58 @@ impl EncoderSession {
 mod tests {
     use std::num::NonZeroU64;
 
-    use super::BlockSplitter;
+    use super::{BlockListEntry, BlockSplitter};
 
     /// Returns the sizes of the Blocks that `splitter` makes of `total` bytes of input read
-    /// in reads as large as it allows.
-    fn split(mut splitter: BlockSplitter, total: u64) -> Vec<u64> {
+    /// in reads as large as it allows, each with the number of the filter chain that the
+    /// encoder changes to for the Block, if any.
+    fn split_with_chains(mut splitter: BlockSplitter, total: u64) -> Vec<(u64, Option<u32>)> {
         const CAPACITY: usize = 4096;
 
         let mut blocks = Vec::new();
         let mut current = 0;
+        let mut chain = None;
         let mut left = total;
         while left > 0 {
             let read = splitter.read_limit(CAPACITY).min(left as usize);
             current += read as u64;
             left -= read as u64;
             if splitter.consume(read) {
-                blocks.push(current);
+                blocks.push((current, chain));
                 current = 0;
-                splitter.start_next_block();
+                chain = splitter.start_next_block();
             }
         }
         if current > 0 {
-            blocks.push(current);
+            blocks.push((current, chain));
         }
         blocks
     }
 
-    /// Converts `sizes` into a Block list.
-    fn list(sizes: &[u64]) -> Vec<NonZeroU64> {
-        sizes
-            .iter()
-            .map(|&size| NonZeroU64::new(size).unwrap())
+    /// Returns the sizes of the Blocks that `splitter` makes of `total` bytes of input like
+    /// [`split_with_chains`].
+    fn split(splitter: BlockSplitter, total: u64) -> Vec<u64> {
+        split_with_chains(splitter, total)
+            .into_iter()
+            .map(|(size, _)| size)
             .collect()
+    }
+
+    /// Converts `blocks` of sizes and filter chain numbers into a Block list.
+    fn chain_list(blocks: &[(u64, u32)]) -> Vec<BlockListEntry> {
+        blocks
+            .iter()
+            .map(|&(size, chain)| BlockListEntry {
+                chain,
+                size: NonZeroU64::new(size).unwrap(),
+            })
+            .collect()
+    }
+
+    /// Converts `sizes` into a Block list using the default filter chain.
+    fn list(sizes: &[u64]) -> Vec<BlockListEntry> {
+        let blocks: Vec<_> = sizes.iter().map(|&size| (size, 0)).collect();
+        chain_list(&blocks)
     }
 
     /// Test that all input goes into one Block without a Block size or list.
@@ -426,5 +461,28 @@ mod tests {
 
         let splitter = BlockSplitter::new(block_size, &sizes, true);
         assert_eq!(split(splitter, 10_000), [1000, 4500, 4500]);
+    }
+
+    /// Test that the filter chain is changed when a Block of the list uses a different chain
+    /// than the previous one, but not between the parts of a split Block or once the list
+    /// has been used up, like upstream `split_block()` does.
+    #[test]
+    fn block_list_changes_filter_chains() {
+        let blocks = chain_list(&[(1000, 1), (1000, 1), (4500, 2), (1000, 0)]);
+        let splitter = BlockSplitter::new(NonZeroU64::new(2000), &blocks, false);
+        assert_eq!(
+            split_with_chains(splitter, 10_000),
+            [
+                (1000, None),
+                (1000, None),
+                (2000, Some(2)),
+                (2000, None),
+                (500, None),
+                (1000, Some(0)),
+                (1000, None),
+                (1000, None),
+                (500, None),
+            ]
+        );
     }
 }

@@ -12,9 +12,8 @@ use xz_core::{
     file_info,
     options::lzma1::Lzma1Options,
     options::{
-        default_mt_memlimit, BcjOptions, Compression, CompressionOptions, DecompressionOptions,
-        DeltaOptions, FilterConfig, FilterOptions, FilterType, Flags, LzmaOptions,
-        MemlimitAdjustment,
+        default_mt_memlimit, mt_block_size, Compression, CompressionOptions, DecompressionOptions,
+        FilterConfig, FilterOptions, FilterType, Flags, LzmaOptions, MemlimitAdjustment,
     },
     pipeline::{prepare_compress, prepare_decompress, PreparedCompression, PreparedDecompression},
     ratio, BackendError, Error as CoreError, UnknownInputPolicy, XZ_STREAM_HEADER_SIZE,
@@ -23,7 +22,6 @@ use xz_core::{
 use crate::config::CliConfig;
 use crate::error::{DiagnosticCause, Error, IoErrorNoCode, Result, Warning};
 use crate::format::list::{list_output, Lister};
-use crate::lzma1::parse_lzma1_options;
 use crate::signals;
 use crate::utils::bytes::round_up_to_mib;
 
@@ -102,273 +100,115 @@ fn resolve_compression_level(config: &CliConfig) -> Result<Compression> {
     }
 }
 
-fn build_lzma1_options(raw_lzma1: &str, compression_level: Compression) -> Result<Lzma1Options> {
-    let parsed = parse_lzma1_options(raw_lzma1).map_err(DiagnosticCause::from)?;
-    let base_preset = parsed.preset.unwrap_or(compression_level);
-    let mut lzma1 = Lzma1Options::from_preset(base_preset).map_err(|e| {
+/// Returns the filter chain of the preset `level` for raw data: LZMA2 with the options of the
+/// preset, like upstream `xz` uses with `--format=raw`.
+fn raw_preset_filters(level: Compression) -> Result<Vec<FilterConfig>> {
+    let lzma = Lzma1Options::from_preset(level).map_err(|err| {
         DiagnosticCause::from(Error::InvalidOption {
-            message: format!("unable to apply --lzma1 preset: {e}"),
+            message: err.to_string(),
         })
     })?;
-
-    if let Some(dict) = parsed.dict_size {
-        lzma1 = lzma1.with_dict_size(dict);
-    }
-    if let Some(lc) = parsed.lc {
-        lzma1 = lzma1.with_lc(lc);
-    }
-    if let Some(lp) = parsed.lp {
-        lzma1 = lzma1.with_lp(lp);
-    }
-    if let Some(pb) = parsed.pb {
-        lzma1 = lzma1.with_pb(pb);
-    }
-    if let Some(mode) = parsed.mode {
-        lzma1 = lzma1.with_mode(mode);
-    }
-    if let Some(nice) = parsed.nice_len {
-        lzma1 = lzma1.with_nice_len(nice);
-    }
-    if let Some(mf) = parsed.mf {
-        lzma1 = lzma1.with_match_finder(mf);
-    }
-    if let Some(depth) = parsed.depth {
-        lzma1 = lzma1.with_depth(depth);
-    }
-
-    Ok(lzma1)
-}
-
-fn parse_bcj_options(
-    filter_name: &str,
-    raw_options: Option<&str>,
-) -> Result<Option<FilterOptions>> {
-    let Some(raw_options) = raw_options else {
-        return Ok(None);
-    };
-    if raw_options.is_empty() {
-        return Ok(Some(FilterOptions::Bcj(BcjOptions::default())));
-    }
-
-    let mut start_offset = None;
-    for part in raw_options.split(',') {
-        let (key, value) = part.split_once('=').ok_or_else(|| {
-            DiagnosticCause::from(Error::InvalidOption {
-                message: format!("invalid {filter_name} filter option: {part}"),
-            })
-        })?;
-
-        match key {
-            "start" => {
-                let parsed = value.parse::<u32>().map_err(|_| {
-                    DiagnosticCause::from(Error::InvalidOption {
-                        message: format!("invalid {filter_name} start offset: {value}"),
-                    })
-                })?;
-                start_offset = Some(parsed);
-            }
-            _ => {
-                return Err(DiagnosticCause::from(Error::InvalidOption {
-                    message: format!("unsupported {filter_name} filter option: {key}"),
-                }));
-            }
-        }
-    }
-
-    Ok(Some(FilterOptions::Bcj(BcjOptions {
-        start_offset: start_offset.unwrap_or(0),
-    })))
-}
-
-fn parse_delta_options(raw_options: Option<&str>) -> Result<Option<FilterOptions>> {
-    let Some(raw_options) = raw_options else {
-        return Ok(Some(FilterOptions::Delta(DeltaOptions::default())));
-    };
-    if raw_options.is_empty() {
-        return Ok(Some(FilterOptions::Delta(DeltaOptions::default())));
-    }
-
-    let mut distance = None;
-    for part in raw_options.split(',') {
-        let (key, value) = part.split_once('=').ok_or_else(|| {
-            DiagnosticCause::from(Error::InvalidOption {
-                message: format!("invalid delta filter option: {part}"),
-            })
-        })?;
-
-        match key {
-            "dist" => {
-                let parsed = value.parse::<u32>().map_err(|_| {
-                    DiagnosticCause::from(Error::InvalidOption {
-                        message: format!("invalid delta distance: {value}"),
-                    })
-                })?;
-                if !(1..=256).contains(&parsed) {
-                    return Err(DiagnosticCause::from(Error::InvalidOption {
-                        message: format!("delta distance out of range: {parsed}"),
-                    }));
-                }
-                distance = Some(parsed);
-            }
-            _ => {
-                return Err(DiagnosticCause::from(Error::InvalidOption {
-                    message: format!("unsupported delta filter option: {key}"),
-                }));
-            }
-        }
-    }
-
-    Ok(Some(FilterOptions::Delta(DeltaOptions {
-        distance: distance.unwrap_or(1),
-    })))
-}
-
-fn parse_filters_chain(
-    raw_filters: &str,
-    compression_level: Compression,
-) -> Result<Vec<FilterConfig>> {
-    let mut filters = Vec::new();
-
-    for raw_filter in raw_filters.split_whitespace() {
-        let (name, raw_options) = match raw_filter.split_once(':') {
-            Some((name, raw_options)) => (name, Some(raw_options)),
-            None => (raw_filter, None),
-        };
-
-        let filter = match name {
-            "lzma2" => {
-                let lzma1 =
-                    build_lzma1_options(raw_options.unwrap_or_default(), compression_level)?;
-                FilterConfig {
-                    filter_type: FilterType::Lzma2,
-                    options: Some(FilterOptions::Lzma(LzmaOptions::from(&lzma1))),
-                }
-            }
-            "x86" => FilterConfig {
-                filter_type: FilterType::X86,
-                options: parse_bcj_options("x86", raw_options)?,
-            },
-            "powerpc" => FilterConfig {
-                filter_type: FilterType::PowerPc,
-                options: parse_bcj_options("powerpc", raw_options)?,
-            },
-            "ia64" => FilterConfig {
-                filter_type: FilterType::Ia64,
-                options: parse_bcj_options("ia64", raw_options)?,
-            },
-            "arm" => FilterConfig {
-                filter_type: FilterType::Arm,
-                options: parse_bcj_options("arm", raw_options)?,
-            },
-            "armthumb" => FilterConfig {
-                filter_type: FilterType::ArmThumb,
-                options: parse_bcj_options("armthumb", raw_options)?,
-            },
-            "arm64" => FilterConfig {
-                filter_type: FilterType::Arm64,
-                options: parse_bcj_options("arm64", raw_options)?,
-            },
-            "sparc" => FilterConfig {
-                filter_type: FilterType::Sparc,
-                options: parse_bcj_options("sparc", raw_options)?,
-            },
-            "riscv" => FilterConfig {
-                filter_type: FilterType::RiscV,
-                options: parse_bcj_options("riscv", raw_options)?,
-            },
-            "delta" => FilterConfig {
-                filter_type: FilterType::Delta,
-                options: parse_delta_options(raw_options)?,
-            },
-            _ => {
-                return Err(DiagnosticCause::from(Error::InvalidOption {
-                    message: format!("unsupported filter in --filters: {name}"),
-                }));
-            }
-        };
-
-        filters.push(filter);
-    }
-
-    if filters.is_empty() {
-        return Err(DiagnosticCause::from(Error::InvalidOption {
-            message: "--filters requires at least one filter".into(),
-        }));
-    }
-
-    Ok(filters)
-}
-
-/// Apply `--lzma1` overrides to compression options when encoding `.lzma` or raw streams.
-fn apply_lzma1_overrides(
-    mut options: CompressionOptions,
-    config: &CliConfig,
-    encode_format: EncodeFormat,
-    compression_level: Compression,
-) -> Result<CompressionOptions> {
-    let Some(raw_lzma1) = config.lzma1.as_deref() else {
-        return Ok(options);
-    };
-
-    if !matches!(encode_format, EncodeFormat::Lzma | EncodeFormat::Raw) {
-        return Err(DiagnosticCause::from(Error::InvalidOption {
-            message: "--lzma1 is only supported with --format=lzma or --format=raw".into(),
-        }));
-    }
-
-    let lzma1 = build_lzma1_options(raw_lzma1, compression_level)?;
-    options = options.with_lzma1_options(Some(lzma1));
-    Ok(options)
-}
-
-/// Apply `--lzma2` overrides to `.xz` compression options.
-fn apply_lzma2_overrides(
-    mut options: CompressionOptions,
-    config: &CliConfig,
-    encode_format: EncodeFormat,
-    compression_level: Compression,
-) -> Result<CompressionOptions> {
-    let Some(raw_lzma2) = config.lzma2.as_deref() else {
-        return Ok(options);
-    };
-
-    if encode_format != EncodeFormat::Xz {
-        return Err(DiagnosticCause::from(Error::InvalidOption {
-            message: "--lzma2 is only supported with .xz output".into(),
-        }));
-    }
-
-    let lzma1 = build_lzma1_options(raw_lzma2, compression_level)?;
-    let lzma2 = LzmaOptions::from(&lzma1);
-    let filters = vec![FilterConfig {
+    Ok(vec![FilterConfig {
         filter_type: FilterType::Lzma2,
-        options: Some(FilterOptions::Lzma(lzma2)),
-    }];
-
-    options = options.with_filters(filters);
-    Ok(options)
+        options: Some(FilterOptions::Lzma(LzmaOptions::from(&lzma))),
+    }])
 }
 
-/// Apply `--filters` explicit filter-chain overrides to `.xz` compression options.
-fn apply_filters_override(
-    mut options: CompressionOptions,
+/// Returns `true` if the default filter chain is used for compression: always unless
+/// `--block-list` is used, and then only if a Block uses it.
+fn uses_default_chain(config: &CliConfig) -> bool {
+    config.block_list.is_empty() || config.block_list.iter().any(|entry| entry.chain == 0)
+}
+
+/// Returns the filter chains that the Blocks use for compression by number in ascending
+/// order, like upstream: the default chain unless `--block-list` is used, and otherwise
+/// those of the list. The default chain is `None` if it is the preset, and chains that
+/// aren't set are left out.
+fn used_chains(config: &CliConfig) -> Vec<(u32, Option<&[FilterConfig]>)> {
+    let mut chains: Vec<u32> = config.block_list.iter().map(|entry| entry.chain).collect();
+    if chains.is_empty() {
+        chains.push(0);
+    }
+    chains.sort_unstable();
+    chains.dedup();
+    chains
+        .into_iter()
+        .filter_map(|chain| match chain {
+            0 if config.filters.is_empty() => Some((0, None)),
+            0 => Some((0, Some(config.filters.as_slice()))),
+            _ => config
+                .block_filters
+                .get(&chain)
+                .map(|filters| (chain, Some(filters.as_slice()))),
+        })
+        .collect()
+}
+
+/// Returns `true` if the number of threads selects the multi-threaded `.xz` encoder, which
+/// an automatic number does even with one processor like in upstream.
+fn uses_multiple_threads(config: &CliConfig) -> bool {
+    match config.threads {
+        Some(1) => config.force_mt,
+        _ => true,
+    }
+}
+
+/// Checks that the default filter chain can be used with the output format like upstream
+/// `xz` does: `.lzma` supports only LZMA1, and `.xz` doesn't support LZMA1. The presets use
+/// the filter that the format supports.
+///
+/// # Errors
+///
+/// Returns [`Error::LzmaFormatRequiresLzma1`] or [`Error::Lzma1InXzFormat`] if the format
+/// doesn't support the chain.
+fn check_filters_for_format(config: &CliConfig) -> Result<()> {
+    let filters = &config.filters;
+    if filters.is_empty() {
+        return Ok(());
+    }
+    match resolve_encode_format(config) {
+        EncodeFormat::Lzma => match filters.as_slice() {
+            [filter] if filter.filter_type == FilterType::Lzma1 => Ok(()),
+            _ => Err(DiagnosticCause::from(Error::LzmaFormatRequiresLzma1)),
+        },
+        EncodeFormat::Xz
+            if uses_default_chain(config)
+                && filters
+                    .iter()
+                    .any(|filter| filter.filter_type == FilterType::Lzma1) =>
+        {
+            Err(DiagnosticCause::from(Error::Lzma1InXzFormat))
+        }
+        EncodeFormat::Xz | EncodeFormat::Raw => Ok(()),
+    }
+}
+
+/// Applies the filter chains of `config` to the compression options of `encode_format`,
+/// whose support of the default chain must have been checked (see
+/// [`check_filters_for_format`]).
+fn apply_filters(
+    options: CompressionOptions,
     config: &CliConfig,
     encode_format: EncodeFormat,
-    compression_level: Compression,
-) -> Result<CompressionOptions> {
-    let Some(raw_filters) = config.filters.as_deref() else {
-        return Ok(options);
-    };
-
-    if encode_format != EncodeFormat::Xz {
-        return Err(DiagnosticCause::from(Error::InvalidOption {
-            message: "--filters is only supported with .xz output".into(),
-        }));
+) -> CompressionOptions {
+    match encode_format {
+        EncodeFormat::Xz => config
+            .block_filters
+            .iter()
+            .fold(options, |options, (&chain, filters)| {
+                options.with_block_filters(chain, filters.clone())
+            })
+            .with_filters(config.filters.clone()),
+        // The `.lzma` encoder takes the options of its only filter, LZMA1.
+        EncodeFormat::Lzma => match config.filters.as_slice() {
+            [FilterConfig {
+                options: Some(FilterOptions::Lzma(lzma)),
+                ..
+            }] => options.with_lzma1_options(Some(Lzma1Options::from(lzma))),
+            _ => options,
+        },
+        EncodeFormat::Raw => options.with_filters(config.filters.clone()),
     }
-
-    let filters = parse_filters_chain(raw_filters, compression_level)?;
-    options = options.with_filters(filters);
-    Ok(options)
 }
 
 /// Apply `--threads` to compression options when supported by the container format.
@@ -430,9 +270,8 @@ fn build_compression_options(config: &CliConfig) -> Result<CompressionOptions> {
         .with_block_list(config.block_list.clone())
         .with_flush_on_timeout(config.flush_timeout.is_some())
         .with_abort_check(signals::compression_aborted);
-    let options = apply_lzma1_overrides(options, config, encode_format, compression_level)?;
-    let options = apply_lzma2_overrides(options, config, encode_format, compression_level)?;
-    let options = apply_filters_override(options, config, encode_format, compression_level)?;
+    check_filters_for_format(config)?;
+    let options = apply_filters(options, config, encode_format);
     Ok(apply_threads_for_compression(
         options,
         config,
@@ -442,9 +281,10 @@ fn build_compression_options(config: &CliConfig) -> Result<CompressionOptions> {
 
 /// Checks the compression settings like upstream `xz` does before processing any file.
 ///
-/// With `--flush-timeout`, the filter chain must support flushing, and like upstream, a
-/// warning is printed to stderr unless `--quiet` is used if the multi-threaded encoder would
-/// otherwise be used, as the single-threaded one is used instead (see
+/// The default filter chain must be supported by the output format. With `--flush-timeout`,
+/// the filter chains must support flushing, and like upstream, a warning is printed to
+/// stderr unless `--quiet` is used if the multi-threaded encoder would otherwise be used, as
+/// the single-threaded one is used instead (see
 /// [`CompressionOptions::with_flush_on_timeout`]).
 ///
 /// The compression settings are then checked against the memory usage limit.
@@ -453,10 +293,12 @@ fn build_compression_options(config: &CliConfig) -> Result<CompressionOptions> {
 /// [`CompressionOptions::with_memlimit`]), a warning about each change is printed to stderr
 /// unless `--quiet` is used. Like upstream, the warnings don't affect the exit status.
 ///
-/// When decompressing or testing `--format=raw` data, the memory usage of the raw decoder is
-/// checked against the limit for decompression instead, as upstream does too. Nothing is
-/// checked in other modes. Invalid options are not reported here but when processing each
-/// file.
+/// With `--format=raw`, the filter chain is also used to decompress or test raw data, so
+/// like upstream, a warning is printed unless `--quiet` is used if it is a preset, whose
+/// options may change between versions. When decompressing or testing, the memory usage of
+/// the raw decoder is checked against the limit for decompression instead, as upstream does
+/// too. Nothing is checked in other modes. Invalid options are not reported here but when
+/// processing each file.
 ///
 /// # Parameters
 ///
@@ -465,22 +307,37 @@ fn build_compression_options(config: &CliConfig) -> Result<CompressionOptions> {
 ///
 /// # Errors
 ///
-/// Returns [`Error::FlushTimeoutIncompatibleFilters`] if the filter chain can't be used
-/// with `--flush-timeout`, [`Error::UnsupportedCompressionSettings`] if the multi-threaded
-/// encoder doesn't support the settings, such as a too large `--block-size`, and
-/// [`Error::MemlimitTooLow`] if the settings cannot be adjusted to meet the limit.
+/// Returns [`Error::LzmaFormatRequiresLzma1`] or [`Error::Lzma1InXzFormat`] if the output
+/// format doesn't support the filter chain, [`Error::FlushTimeoutIncompatibleFilters`] if a
+/// filter chain can't be used with `--flush-timeout`, [`Error::UnsupportedChainOptions`] if
+/// the multi-threaded encoder doesn't support a filter chain,
+/// [`Error::UnsupportedCompressionSettings`] if the encoder or decoder doesn't support the
+/// settings, such as a filter chain without LZMA1 or LZMA2 at its end or a too large
+/// `--block-size`, and [`Error::MemlimitTooLow`] if the settings cannot be adjusted to meet
+/// the limit.
 pub fn check_compression_settings(config: &CliConfig, program: &str) -> Result<()> {
+    let raw = config.format == xz_core::config::DecodeMode::Raw;
     match config.mode {
         crate::config::OperationMode::Compress => {}
         crate::config::OperationMode::List => return Ok(()),
-        _ if config.format == xz_core::config::DecodeMode::Raw => {
-            return check_raw_decompression_settings(config);
-        }
+        _ if raw => {}
         _ => return Ok(()),
     }
+    if raw && config.filters.is_empty() && config.quiet == 0 {
+        eprintln!("{program}: Using a preset in raw mode is discouraged.");
+        eprintln!(
+            "{program}: The exact options of the presets may vary between software versions."
+        );
+    }
+    if config.mode != crate::config::OperationMode::Compress {
+        return check_raw_decompression_settings(config);
+    }
+
+    check_filters_for_format(config)?;
     if config.flush_timeout.is_some() {
         check_flush_timeout(config, program)?;
     }
+    check_mt_block_size(config)?;
     let Ok(options) = build_compression_options(config) else {
         return Ok(());
     };
@@ -495,8 +352,9 @@ pub fn check_compression_settings(config: &CliConfig, program: &str) -> Result<(
             let err = DiagnosticCause::from(Error::MemlimitTooLow { required, limit });
             (adjustments, Err(err))
         }
-        // Like upstream, settings whose memory usage can't be calculated, such as a Block
-        // size too large for the multi-threaded encoder, are reported before any file.
+        // Like upstream, settings whose memory usage can't be calculated, such as an invalid
+        // filter chain or a Block size too large for the multi-threaded encoder, are
+        // reported before any file.
         Err(CoreError::Backend(BackendError::OptionsError)) => {
             return Err(DiagnosticCause::from(Error::UnsupportedCompressionSettings));
         }
@@ -518,56 +376,53 @@ pub fn check_compression_settings(config: &CliConfig, program: &str) -> Result<(
 /// Checks the settings of compression with `--flush-timeout`, see
 /// [`check_compression_settings`].
 fn check_flush_timeout(config: &CliConfig, program: &str) -> Result<()> {
-    // Like upstream, the filter chain is the one given with `--filters`, `--lzma1` or
-    // `--lzma2`, or else the preset, which uses LZMA1 with `.lzma` and LZMA2 otherwise.
-    let encode_format = resolve_encode_format(config);
-    let filters: Vec<FilterType> = if let Some(raw_filters) = config.filters.as_deref() {
-        let Ok(filters) = resolve_compression_level(config)
-            .and_then(|level| parse_filters_chain(raw_filters, level))
-        else {
-            return Ok(());
-        };
-        filters.iter().map(|filter| filter.filter_type).collect()
-    } else if config.lzma1.is_some() || config.lzma2.is_some() {
-        let lzma1 = config.lzma1.as_ref().map(|_| FilterType::Lzma1);
-        let lzma2 = config.lzma2.as_ref().map(|_| FilterType::Lzma2);
-        lzma1.into_iter().chain(lzma2).collect()
-    } else if encode_format == EncodeFormat::Lzma {
-        vec![FilterType::Lzma1]
-    } else {
-        vec![FilterType::Lzma2]
+    // Like upstream, the default filter chain is LZMA1 with `.lzma` and LZMA2 otherwise if it
+    // is the preset.
+    let preset = match resolve_encode_format(config) {
+        EncodeFormat::Lzma => FilterType::Lzma1,
+        EncodeFormat::Xz | EncodeFormat::Raw => FilterType::Lzma2,
     };
+    for (chain, filters) in used_chains(config) {
+        let filter_types: Vec<FilterType> = filters.map_or_else(
+            || vec![preset],
+            |filters| filters.iter().map(|filter| filter.filter_type).collect(),
+        );
+        // Only LZMA2 and Delta support flushing.
+        let compatible = filter_types
+            .iter()
+            .all(|filter| matches!(filter, FilterType::Lzma2 | FilterType::Delta));
+        if !compatible {
+            return Err(DiagnosticCause::from(
+                Error::FlushTimeoutIncompatibleFilters { chain },
+            ));
+        }
+    }
 
-    // A filter chain that is invalid or can't be used with the format is reported when
-    // processing each file, without the warning below, as upstream reports it before
-    // checking for flushing.
-    let usable = match encode_format {
-        EncodeFormat::Xz => !filters.contains(&FilterType::Lzma1),
-        EncodeFormat::Lzma => filters == [FilterType::Lzma1],
-        EncodeFormat::Raw => true,
-    };
-    if !usable {
+    if uses_multiple_threads(config) && config.quiet == 0 {
+        eprintln!("{program}: Switching to single-threaded mode due to --flush-timeout");
+    }
+    Ok(())
+}
+
+/// Checks like upstream that the multi-threaded `.xz` encoder, if it is used without
+/// `--block-size`, can determine its default Block size with each filter chain that the
+/// Blocks use, see [`check_compression_settings`].
+fn check_mt_block_size(config: &CliConfig) -> Result<()> {
+    // `--flush-timeout` selects the single-threaded encoder.
+    let multithreaded = uses_multiple_threads(config) && config.flush_timeout.is_none();
+    if resolve_encode_format(config) != EncodeFormat::Xz
+        || !multithreaded
+        || config.block_size.is_some()
+    {
         return Ok(());
     }
-
-    // Only LZMA2 and Delta support flushing.
-    let compatible = filters
-        .iter()
-        .all(|filter| matches!(filter, FilterType::Lzma2 | FilterType::Delta));
-    if !compatible {
-        return Err(DiagnosticCause::from(
-            Error::FlushTimeoutIncompatibleFilters,
-        ));
-    }
-
-    // Like upstream, an automatic number of threads selects the multi-threaded encoder even
-    // with one processor.
-    let multithreaded = match config.threads {
-        Some(1) => config.force_mt,
-        _ => true,
-    };
-    if multithreaded && config.quiet == 0 {
-        eprintln!("{program}: Switching to single-threaded mode due to --flush-timeout");
+    // The presets are always supported.
+    for (chain, filters) in used_chains(config) {
+        if filters.is_some_and(|filters| mt_block_size(filters).is_none()) {
+            return Err(DiagnosticCause::from(Error::UnsupportedChainOptions {
+                chain,
+            }));
+        }
     }
     Ok(())
 }
@@ -585,6 +440,9 @@ fn check_raw_decompression_settings(config: &CliConfig) -> Result<()> {
             required,
             limit,
         })),
+        Err(CoreError::Backend(BackendError::OptionsError)) => {
+            Err(DiagnosticCause::from(Error::UnsupportedCompressionSettings))
+        }
         _ => Ok(()),
     }
 }
@@ -597,11 +455,22 @@ fn memlimit_adjustment_message(adjustment: MemlimitAdjustment, limit: u64) -> St
             "Switching to single-threaded mode to not exceed the memory usage limit of \
              {limit} MiB"
         ),
-        MemlimitAdjustment::DictSize { filter, from, to } => {
+        MemlimitAdjustment::DictSize {
+            chain,
+            filter,
+            from,
+            to,
+        } => {
             let lzma = if filter == FilterType::Lzma1 { 1 } else { 2 };
+            // Like upstream, the chains of `--filters1` to `--filters9` are named.
+            let chain = if chain == 0 {
+                String::new()
+            } else {
+                format!(" for --filters{chain}")
+            };
             format!(
-                "Adjusted LZMA{lzma} dictionary size from {} MiB to {} MiB to not exceed the \
-                 memory usage limit of {limit} MiB",
+                "Adjusted LZMA{lzma} dictionary size{chain} from {} MiB to {} MiB to not exceed \
+                 the memory usage limit of {limit} MiB",
                 from >> 20,
                 to >> 20
             )
@@ -776,22 +645,21 @@ fn build_decoder_flags(config: &CliConfig) -> Flags {
     flags
 }
 
-/// Build the decompression options of a raw LZMA stream (no container framing).
+/// Build the decompression options of a raw stream (no container framing), which is decoded
+/// with the default filter chain, or LZMA2 with the options of the preset like upstream.
 fn build_raw_decompression_options(config: &CliConfig) -> Result<DecompressionOptions> {
-    let Some(raw_lzma1) = config.lzma1.as_deref() else {
-        return Err(DiagnosticCause::from(Error::InvalidOption {
-            message: "--format=raw requires --lzma1 filter options".into(),
-        }));
+    let filters = if config.filters.is_empty() {
+        raw_preset_filters(resolve_compression_level(config)?)?
+    } else {
+        config.filters.clone()
     };
-
-    let lzma1 = build_lzma1_options(raw_lzma1, Compression::default())?;
 
     // Like upstream, input after the raw stream is corrupt data unless `--single-stream` is
     // used, in which case it is ignored.
     let options = DecompressionOptions::default()
         .with_mode(config.format)
         .with_flags(build_decoder_flags(config))
-        .with_raw_lzma1_options(Some(lzma1));
+        .with_raw_filters(filters);
 
     Ok(apply_memlimit(options, config))
 }

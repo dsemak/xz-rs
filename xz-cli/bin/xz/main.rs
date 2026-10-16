@@ -14,7 +14,7 @@ use xz_cli::argfiles::{Delimiter, FileList};
 use xz_cli::{
     check_compressed_output, check_compression_settings, exit_if_signaled,
     format_diagnostic_for_stderr, format_option_error, install_signal_handlers, print_usage_error,
-    restore_default_sigpipe, run_cli_with_listed_files, ListedFiles, OperationMode,
+    restore_default_sigpipe, run_cli_with_listed_files, write_stdout, ListedFiles, OperationMode,
 };
 use xz_cli::{CliConfig, Diagnostic, DiagnosticCause, Error, IoErrorNoCode};
 
@@ -22,6 +22,10 @@ const PROGRAM_NAME: &str = "xz";
 
 fn main() {
     let opts = XzOpts::parse();
+
+    if let Some(help) = opts.filters_help() {
+        show_filters_help(&opts, help);
+    }
 
     let config = opts.config();
 
@@ -97,6 +101,32 @@ fn main() {
     let code = report.status.code();
     if code != 0 {
         process::exit(code);
+    }
+}
+
+/// Prints the text of `--filters-help` to stdout and exits successfully, or reports the error
+/// of the options given before it, or of writing the text, and exits with status 1.
+///
+/// Like upstream, which hasn't established its signal handlers yet, a closed pipe on stdout
+/// terminates xz.
+fn show_filters_help(opts: &XzOpts, help: Result<String, Box<dyn std::error::Error>>) -> ! {
+    let result = help.and_then(|text| {
+        restore_default_sigpipe();
+        write_stdout(text.as_bytes()).map_err(|source| {
+            Error::WriteOutput {
+                source: IoErrorNoCode::new(source),
+            }
+            .into()
+        })
+    });
+    match result {
+        Ok(()) => process::exit(0),
+        Err(err) => {
+            if opts.quiet < 2 {
+                eprintln!("{}", format_option_error(PROGRAM_NAME, &*err));
+            }
+            process::exit(1);
+        }
     }
 }
 

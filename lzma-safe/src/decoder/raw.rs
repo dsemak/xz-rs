@@ -1,16 +1,15 @@
-//! Raw LZMA1 decoder.
+//! Raw decoder.
 //!
 //! This decoder processes raw liblzma filter streams without any container metadata.
 
-use crate::encoder::options::{FilterType, Lzma1Options, RawFilters};
+use crate::encoder::options::{FilterConfig, FilterType, Lzma1Options, RawFilters};
 use crate::{Action, Error, Result, Stream};
 
 use super::{options, Failure, Progress, Status};
 
-/// Streaming decoder for raw LZMA1 filter input.
+/// Streaming decoder for raw filter input.
 pub struct RawDecoder {
     options: options::Options,
-    lzma1: Lzma1Options,
     stream: Option<Stream>,
     total_in: u64,
     total_out: u64,
@@ -18,7 +17,7 @@ pub struct RawDecoder {
 }
 
 impl RawDecoder {
-    /// Creates a new raw LZMA1 decoder.
+    /// Creates a new raw decoder with the given filter chain.
     ///
     /// # Parameters
     ///
@@ -26,7 +25,7 @@ impl RawDecoder {
     ///   has no memory usage limit, so the memory usage of the filter chain is checked against
     ///   it here, like upstream `xz` does before decoding raw data.
     /// * `flags` - Decoder behavior flags (see [`options::Flags`]).
-    /// * `lzma1` - LZMA1 filter options.
+    /// * `filters` - Filter chain the data was encoded with.
     /// * `stream` - An initialized [`Stream`] for LZMA operations.
     ///
     /// # Returns
@@ -38,10 +37,47 @@ impl RawDecoder {
     /// Returns [`crate::Error::OptionsError`] if the linked liblzma rejects the filter chain.
     /// Returns [`crate::Error::MemLimitError`] if the filter chain needs more memory than
     /// `memlimit`.
+    pub fn new(
+        memlimit: u64,
+        flags: options::Flags,
+        filters: &[FilterConfig],
+        stream: Stream,
+    ) -> Result<Self> {
+        let filters = crate::encoder::options::prepare_filters(filters);
+        Self::with_filters(memlimit, flags, filters, stream)
+    }
+
+    /// Creates a new raw LZMA1 decoder.
+    ///
+    /// # Parameters
+    ///
+    /// * `memlimit` - Maximum memory usage for decoding (in bytes), see [`Self::new`].
+    /// * `flags` - Decoder behavior flags (see [`options::Flags`]).
+    /// * `lzma1` - LZMA1 filter options.
+    /// * `stream` - An initialized [`Stream`] for LZMA operations.
+    ///
+    /// # Returns
+    ///
+    /// Returns a new [`RawDecoder`] if successful.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Self::new`].
     pub fn new_lzma1(
         memlimit: u64,
         flags: options::Flags,
         lzma1: Lzma1Options,
+        stream: Stream,
+    ) -> Result<Self> {
+        let filters = crate::encoder::options::prepare_lzma1_filters(&lzma1, FilterType::Lzma1);
+        Self::with_filters(memlimit, flags, filters, stream)
+    }
+
+    /// Initializes `stream` as a raw decoder with the prepared `filters`, see [`Self::new`].
+    fn with_filters(
+        memlimit: u64,
+        flags: options::Flags,
+        filters: RawFilters,
         mut stream: Stream,
     ) -> Result<Self> {
         let options = options::Options {
@@ -49,7 +85,6 @@ impl RawDecoder {
             flags,
             ..Default::default()
         };
-        let filters = crate::encoder::options::prepare_lzma1_filters(&lzma1, FilterType::Lzma1);
         if crate::ffi::lzma_raw_decoder_memusage(&filters).is_some_and(|usage| usage > memlimit) {
             return Err(Error::MemLimitError);
         }
@@ -57,7 +92,6 @@ impl RawDecoder {
 
         Ok(Self {
             options,
-            lzma1,
             stream: Some(stream),
             total_in: 0,
             total_out: 0,
@@ -65,7 +99,7 @@ impl RawDecoder {
         })
     }
 
-    /// Decompresses raw LZMA1 filter input.
+    /// Decompresses raw filter input.
     ///
     /// Feeds compressed bytes into the underlying liblzma stream and writes decompressed
     /// output into `output`. Call repeatedly until [`Action::Finish`] completes the stream
@@ -229,11 +263,6 @@ impl RawDecoder {
     /// Flags configured for decoding.
     pub fn flags(&self) -> options::Flags {
         self.options.flags
-    }
-
-    /// Access to the LZMA1 filter options used by this decoder.
-    pub fn lzma1_options(&self) -> &Lzma1Options {
-        &self.lzma1
     }
 }
 

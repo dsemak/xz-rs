@@ -4,6 +4,7 @@ use std::num::NonZeroU64;
 use std::time::Duration;
 
 use xz_core::options::total_ram;
+pub use xz_core::options::BlockListEntry;
 
 use crate::error::Error;
 
@@ -208,17 +209,6 @@ pub fn parse_block_size(value: &str) -> Result<Option<NonZeroU64>, Error> {
     str_to_uint64("block-size", value, 0, MAX_BLOCK_SIZE).map(NonZeroU64::new)
 }
 
-/// An element of the value of `--block-list`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct BlockListEntry {
-    /// Number of the filter chain of the Block in the range 0-9, where 0 is the default
-    /// filter chain
-    pub chain: u32,
-    /// Uncompressed size of the Block in bytes, where [`NonZeroU64::MAX`] means all the rest
-    /// of the input
-    pub size: NonZeroU64,
-}
-
 /// Parses the value of `--block-list` like upstream `parse_block_list()`.
 ///
 /// The value is a comma-separated list of Block sizes as accepted by [`str_to_uint64`],
@@ -306,7 +296,12 @@ pub fn parse_flush_timeout(value: &str) -> Result<Option<Duration>, Error> {
 ///
 /// Returns an error if the value doesn't start with a digit, has an invalid suffix, or is
 /// out of range (including too large for [`u64`]).
-fn str_to_uint64(name: &'static str, value: &str, min: u64, max: u64) -> Result<u64, Error> {
+pub(crate) fn str_to_uint64(
+    name: &'static str,
+    value: &str,
+    min: u64,
+    max: u64,
+) -> Result<u64, Error> {
     let value = value.trim_start_matches([' ', '\t']);
     if value == "max" {
         return Ok(max);
@@ -489,8 +484,8 @@ mod tests {
                 format!("{suffix}: Invalid multiplier suffix")
             );
             assert_eq!(
-                err.detail().as_deref(),
-                Some("Valid suffixes are 'KiB' (2^10), 'MiB' (2^20), and 'GiB' (2^30).")
+                err.detail(),
+                ["Valid suffixes are 'KiB' (2^10), 'MiB' (2^20), and 'GiB' (2^30)."]
             );
         }
     }

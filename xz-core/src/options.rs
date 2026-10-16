@@ -1,5 +1,6 @@
 //! High-level configuration builders for XZ compression and decompression operations.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::sync::Arc;
@@ -13,8 +14,8 @@ use lzma_safe::{AloneEncoder, Decoder, Encoder, RawDecoder, RawEncoder, Stream};
 
 pub use lzma_safe::decoder::options::Flags;
 pub use lzma_safe::encoder::options::{
-    BcjOptions, Compression, DeltaOptions, FilterConfig, FilterOptions, FilterType, IntegrityCheck,
-    LzmaOptions,
+    encoder_filters_help, mt_block_size, parse_filter_chain, BcjOptions, Compression, DeltaOptions,
+    FilterChainError, FilterConfig, FilterOptions, FilterType, IntegrityCheck, LzmaOptions,
 };
 
 /// LZMA1 encoder tuning options exposed for `.lzma` (`LZMA_Alone`) usage.
@@ -44,8 +45,10 @@ pub struct CompressionOptions {
     /// Whether the `.xz` encoder is multi-threaded even with one thread.
     force_mt: bool,
     block_size: Option<NonZeroU64>,
-    /// Sizes of the Blocks to start, see [`Self::with_block_list`].
-    block_list: Vec<NonZeroU64>,
+    /// Blocks to start, see [`Self::with_block_list`].
+    block_list: Vec<BlockListEntry>,
+    /// Filter chains of the Blocks by number, see [`Self::with_block_filters`].
+    block_filters: BTreeMap<u32, Vec<FilterConfig>>,
     /// Whether a read that times out flushes the encoder, see [`Self::with_flush_on_timeout`].
     flush_on_timeout: bool,
     timeout: Option<Duration>,
@@ -68,6 +71,7 @@ impl Default for CompressionOptions {
             force_mt: false,
             block_size: None,
             block_list: Vec::new(),
+            block_filters: BTreeMap::new(),
             flush_on_timeout: false,
             timeout: None,
             abort_check: None,
@@ -80,6 +84,17 @@ impl Default for CompressionOptions {
             output_buffer_size: NonZeroUsize::new(DEFAULT_OUTPUT_BUFFER).unwrap(),
         }
     }
+}
+
+/// A Block of `.xz` output in the list set with [`CompressionOptions::with_block_list`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BlockListEntry {
+    /// Number of the filter chain of the Block, where 0 is the default filter chain and the
+    /// others are set with [`CompressionOptions::with_block_filters`]
+    pub chain: u32,
+    /// Uncompressed size of the Block in bytes, where [`NonZeroU64::MAX`] means all the rest
+    /// of the input
+    pub size: NonZeroU64,
 }
 
 /// Callback set with [`CompressionOptions::with_abort_check`] that tells whether to stop.
@@ -123,6 +138,8 @@ pub(crate) enum BuiltEncoder {
         encoder: Encoder,
         /// Whether this is the multi-threaded encoder
         multithreaded: bool,
+        /// Filter chains of the Blocks by number, fitted to the memory usage limit
+        chains: BTreeMap<u32, Vec<FilterConfig>>,
     },
     Lzma(AloneEncoder),
     Raw(RawEncoder),
@@ -131,7 +148,8 @@ pub(crate) enum BuiltEncoder {
 impl BuiltEncoder {
     /// Advances the encoder by one step like [`Encoder::process_with_status`].
     ///
-    /// Only the `.xz` encoder supports the flushing actions.
+    /// Only the `.xz` encoder supports all flushing actions. The raw encoder supports
+    /// [`lzma_safe::Action::SyncFlush`] if its filter chain does.
     pub(crate) fn process(
         &mut self,
         input: &[u8],
@@ -142,14 +160,34 @@ impl BuiltEncoder {
             BuiltEncoder::Xz { encoder, .. } => {
                 return encoder.process_with_status(input, output, action);
             }
+            BuiltEncoder::Raw(enc) => return enc.process_with_status(input, output, action),
             BuiltEncoder::Lzma(enc) => enc.process(input, output, action)?,
-            BuiltEncoder::Raw(enc) => enc.process(input, output, action)?,
         };
         Ok(EncoderProgress {
             bytes_read,
             bytes_written,
             completed: self.is_finished(),
         })
+    }
+
+    /// Changes the filter chain of the `.xz` encoder to `chain`, which must be one of the
+    /// chains of the Blocks, for the following Blocks.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of liblzma if the chain can't be changed.
+    pub(crate) fn change_chain(&mut self, chain: u32) -> Result<()> {
+        match self {
+            BuiltEncoder::Xz {
+                encoder, chains, ..
+            } => match chains.get(&chain) {
+                Some(filters) => encoder.update_filters(filters).map_err(Error::from),
+                None => Err(Error::InvalidOption(missing_chain_message(chain))),
+            },
+            BuiltEncoder::Lzma(_) | BuiltEncoder::Raw(_) => {
+                Err(Error::Backend(BackendError::ProgError))
+            }
+        }
     }
 
     pub(crate) fn is_finished(&self) -> bool {
@@ -282,19 +320,41 @@ impl CompressionOptions {
         self
     }
 
-    /// Sets the sizes of the Blocks of `.xz` output in bytes of uncompressed data, like
-    /// `xz --block-list` (default none).
+    /// Sets the sizes and filter chains of the Blocks of `.xz` output, like `xz --block-list`
+    /// (default none).
     ///
-    /// A new Block is started after each of the given sizes in turn, and once the list has
-    /// been used up, after every last size. A size of [`NonZeroU64::MAX`] puts all the rest
-    /// of the input into one Block. Blocks of the single-threaded encoder larger than the
-    /// size set with [`Self::with_block_size`] are split further.
+    /// A new Block is started after each of the given sizes of uncompressed data in turn,
+    /// and once the list has been used up, after every last size. A size of
+    /// [`NonZeroU64::MAX`] puts all the rest of the input into one Block. Blocks of the
+    /// single-threaded encoder larger than the size set with [`Self::with_block_size`] are
+    /// split further.
     ///
-    /// Unless a Block size is set, the Block size of the multi-threaded encoder is reduced to
-    /// the largest size in the list, which saves memory, like upstream `xz` does.
+    /// Each Block is compressed with its filter chain: 0 is the default filter chain (see
+    /// [`Self::with_filters`]), and the others are those set with
+    /// [`Self::with_block_filters`]. Like upstream, only the chains of the list are used,
+    /// and building the encoder fails if one of them is not set.
+    ///
+    /// Unless a Block size is set, the Block size of the multi-threaded encoder is the largest
+    /// default Block size of the filter chains (see
+    /// [`lzma_safe::encoder::options::mt_block_size`]), reduced to the largest size in the
+    /// list, which saves memory, like upstream `xz` does.
     #[must_use]
-    pub fn with_block_list(mut self, block_list: Vec<NonZeroU64>) -> Self {
+    pub fn with_block_list(mut self, block_list: Vec<BlockListEntry>) -> Self {
         self.block_list = block_list;
+        self
+    }
+
+    /// Sets the filter chain `chain`, which the Blocks of the list set with
+    /// [`Self::with_block_list`] can use, like `xz --filters1` to `--filters9` set the chains
+    /// 1 to 9. Setting chain 0 has no effect, as it is the default filter chain.
+    ///
+    /// The encoder changes the filter chain between Blocks, so the chains can be used only
+    /// with `.xz` output.
+    #[must_use]
+    pub fn with_block_filters(mut self, chain: u32, filters: Vec<FilterConfig>) -> Self {
+        if chain != 0 {
+            self.block_filters.insert(chain, filters);
+        }
         self
     }
 
@@ -318,7 +378,7 @@ impl CompressionOptions {
 
     /// Returns the Block size set with [`Self::with_block_size`] and the list set with
     /// [`Self::with_block_list`].
-    pub(crate) fn block_sizes(&self) -> (Option<NonZeroU64>, &[NonZeroU64]) {
+    pub(crate) fn block_sizes(&self) -> (Option<NonZeroU64>, &[BlockListEntry]) {
         (self.block_size, &self.block_list)
     }
 
@@ -357,7 +417,12 @@ impl CompressionOptions {
     /// Sets a custom filter chain (advanced usage).
     ///
     /// Filters define the compression algorithm and its parameters. By default,
-    /// filters are chosen based on the compression level preset.
+    /// filters are chosen based on the compression level preset: LZMA2 with the options of
+    /// the preset, and with [`EncodeFormat::Raw`], LZMA1 if LZMA1 options are set (see
+    /// [`Self::with_lzma1_options`]).
+    ///
+    /// The `.xz` and raw formats use the chain. The [`EncodeFormat::Lzma`] format supports
+    /// only LZMA1, whose options are set with [`Self::with_lzma1_options`] instead.
     ///
     /// # Warning
     ///
@@ -377,9 +442,11 @@ impl CompressionOptions {
         self
     }
 
-    /// Sets explicit LZMA1 parameters (only used when format is [`EncodeFormat::Lzma`]).
+    /// Sets explicit LZMA1 parameters, used by [`EncodeFormat::Lzma`] and, without a custom
+    /// filter chain (see [`Self::with_filters`]), by [`EncodeFormat::Raw`].
     ///
-    /// If not specified, the LZMA1 options are derived from the selected compression preset.
+    /// If not specified, the `.lzma` format derives the LZMA1 options from the selected
+    /// compression preset.
     #[must_use]
     pub fn with_lzma1_options(mut self, options: Option<lzma1::Lzma1Options>) -> Self {
         self.lzma1 = options;
@@ -448,17 +515,58 @@ impl CompressionOptions {
         let setup = self.xz_setup()?;
         let stream = Stream::default();
 
+        let initial = self.initial_chain();
+        let filters = setup
+            .chains
+            .get(&initial)
+            .ok_or_else(|| Error::InvalidOption(missing_chain_message(initial)))?;
         let multithreaded = setup.threads.is_some();
-        let result = match (setup.threads, setup.filters) {
-            (Some(threads), _) => Encoder::new_mt(self.mt_options(threads), stream),
-            (None, Some(filters)) => Encoder::new_with_filters(filters, self.xz_check(), stream),
-            (None, None) => Encoder::new(self.level, self.xz_check(), stream),
+        let result = match setup.threads {
+            Some(threads) => {
+                Encoder::new_mt(self.mt_options(threads, filters, &setup.chains), stream)
+            }
+            None => Encoder::new_with_filters(filters.clone(), self.xz_check(), stream),
         };
         let encoder = result.map_err(Error::from)?;
         Ok(BuiltEncoder::Xz {
             encoder,
             multithreaded,
+            chains: setup.chains,
         })
+    }
+
+    /// Returns the number of the filter chain of the first Block.
+    fn initial_chain(&self) -> u32 {
+        self.block_list.first().map_or(0, |entry| entry.chain)
+    }
+
+    /// Returns the filter chains of the Blocks by number: those of the Block list (see
+    /// [`Self::with_block_list`]), or only the default one without a list.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidOption`] if a chain of the list isn't set, and the error of
+    /// the preset if the default chain is the preset and it isn't supported.
+    pub(super) fn block_chains(&self) -> Result<BTreeMap<u32, Vec<FilterConfig>>> {
+        let mut numbers: Vec<u32> = self.block_list.iter().map(|entry| entry.chain).collect();
+        if numbers.is_empty() {
+            numbers.push(0);
+        }
+        numbers
+            .into_iter()
+            .map(|chain| {
+                let filters = match chain {
+                    0 if self.filters.is_empty() => memlimit::preset_filters(self.level)?,
+                    0 => self.filters.clone(),
+                    _ => self
+                        .block_filters
+                        .get(&chain)
+                        .cloned()
+                        .ok_or_else(|| Error::InvalidOption(missing_chain_message(chain)))?,
+                };
+                Ok((chain, filters))
+            })
+            .collect()
     }
 
     /// Returns the integrity check of the `.xz` encoder.
@@ -482,14 +590,22 @@ impl CompressionOptions {
         }
     }
 
-    /// Returns the options of the multi-threaded `.xz` encoder using `threads` threads.
-    fn mt_options(&self, threads: u32) -> EncoderMtOptions {
+    /// Returns the options of the multi-threaded `.xz` encoder using `threads` threads and
+    /// the filter chain `filters`, where `chains` are the filter chains of the Blocks (see
+    /// [`Self::block_chains`]).
+    fn mt_options(
+        &self,
+        threads: u32,
+        filters: &[FilterConfig],
+        chains: &BTreeMap<u32, Vec<FilterConfig>>,
+    ) -> EncoderMtOptions {
         let mut options = EncoderMtOptions::default()
             .with_level(self.level)
             .with_check(self.xz_check())
-            .with_threads(threads);
+            .with_threads(threads)
+            .with_filters(filters.to_vec());
 
-        if let Some(block_size) = self.mt_block_size() {
+        if let Some(block_size) = self.mt_block_size(chains) {
             options = options.with_block_size(block_size);
         }
 
@@ -497,31 +613,27 @@ impl CompressionOptions {
             options = options.with_timeout(duration_to_timeout(timeout));
         }
 
-        if !self.filters.is_empty() {
-            options = options.with_filters(self.filters.clone());
-        }
-
         options
     }
 
-    /// Returns the Block size of the multi-threaded encoder, or `None` for the default.
+    /// Returns the Block size of the multi-threaded encoder with the filter chains of the
+    /// Blocks `chains`, or `None` for the default of the chain.
     ///
-    /// Without an explicit Block size, the default one is reduced to the largest size in
-    /// the Block list like upstream `xz` does, since larger Blocks would only waste memory.
-    fn mt_block_size(&self) -> Option<u64> {
+    /// Without an explicit Block size, upstream `xz` uses the largest default Block size of
+    /// the chains of the Block list, reduced to the largest size in the list, since larger
+    /// Blocks would only waste memory.
+    fn mt_block_size(&self, chains: &BTreeMap<u32, Vec<FilterConfig>>) -> Option<u64> {
         if let Some(block_size) = self.block_size {
             return Some(block_size.get());
         }
 
-        let largest = self.block_list.iter().max()?.get();
-        let filters = if self.filters.is_empty() {
-            memlimit::preset_filters(self.level).ok()?
-        } else {
-            self.filters.clone()
-        };
+        let largest = self.block_list.iter().map(|entry| entry.size.get()).max()?;
         // Invalid filter chains are reported when the encoder is initialized.
-        let default = lzma_safe::encoder::options::mt_block_size(&filters)?;
-        (default > largest).then_some(largest)
+        let default = chains
+            .values()
+            .filter_map(|filters| lzma_safe::encoder::options::mt_block_size(filters))
+            .max()?;
+        Some(default.min(largest))
     }
 
     fn build_lzma_encoder(&self) -> Result<AloneEncoder> {
@@ -594,28 +706,35 @@ impl CompressionOptions {
                 "timeout is not supported in raw format".into(),
             ));
         }
-        if !self.filters.is_empty() {
+        let filters = self.raw_filters()?;
+        // Only LZMA2 and Delta support flushing.
+        let flushable = filters
+            .iter()
+            .all(|filter| matches!(filter.filter_type, FilterType::Lzma2 | FilterType::Delta));
+        if self.flush_on_timeout && !flushable {
             return Err(Error::InvalidOption(
-                "custom filter chains are not supported in raw format".into(),
-            ));
-        }
-        let lzma1 = self.raw_lzma1_options()?;
-        // The raw encoder supports only the LZMA1 filter, which can't flush.
-        if self.flush_on_timeout {
-            return Err(Error::InvalidOption(
-                "flushing is not supported by the LZMA1 filter".into(),
+                "flushing is not supported by the filter chain".into(),
             ));
         }
 
-        let (options, _) = self.fit_lzma1_to_memlimit(lzma1, false)?;
-        RawEncoder::new_lzma1(options, Stream::default()).map_err(Error::from)
+        let filters = self.fit_raw_filters_to_memlimit(filters)?;
+        RawEncoder::new(&filters, Stream::default()).map_err(Error::from)
     }
 
-    /// Returns the LZMA1 options of the raw encoder.
-    fn raw_lzma1_options(&self) -> Result<lzma1::Lzma1Options> {
-        self.lzma1.clone().ok_or_else(|| {
-            Error::InvalidOption("raw format requires explicit LZMA1 filter options".into())
-        })
+    /// Returns the filter chain of the raw encoder: the custom one (see
+    /// [`Self::with_filters`]), LZMA1 with the options set with
+    /// [`Self::with_lzma1_options`], or LZMA2 with the options of the preset.
+    pub(super) fn raw_filters(&self) -> Result<Vec<FilterConfig>> {
+        if !self.filters.is_empty() {
+            return Ok(self.filters.clone());
+        }
+        match &self.lzma1 {
+            Some(lzma1) => Ok(vec![FilterConfig {
+                filter_type: FilterType::Lzma1,
+                options: Some(FilterOptions::Lzma(LzmaOptions::from(lzma1))),
+            }]),
+            None => memlimit::preset_filters(self.level),
+        }
     }
 
     pub(crate) fn input_capacity(&self) -> usize {
@@ -641,7 +760,7 @@ pub struct DecompressionOptions {
     flags: DecoderFlags,
     mode: DecodeMode,
     unknown_input_policy: UnknownInputPolicy,
-    raw_lzma1: Option<lzma1::Lzma1Options>,
+    raw_filters: Vec<FilterConfig>,
     timeout: Option<Duration>,
     unsupported_check_handler: Option<UnsupportedCheckHandler>,
     input_buffer_size: NonZeroUsize,
@@ -657,7 +776,7 @@ impl Default for DecompressionOptions {
             flags: DecoderFlags::CONCATENATED,
             mode: DecodeMode::Auto,
             unknown_input_policy: UnknownInputPolicy::Error,
-            raw_lzma1: None,
+            raw_filters: Vec::new(),
             timeout: None,
             unsupported_check_handler: None,
             input_buffer_size: NonZeroUsize::new(DEFAULT_INPUT_BUFFER).unwrap(),
@@ -755,10 +874,26 @@ impl DecompressionOptions {
         self
     }
 
-    /// Sets explicit LZMA1 filter parameters for raw decoding.
+    /// Sets explicit LZMA1 filter parameters for raw decoding, which sets the filter chain
+    /// (see [`Self::with_raw_filters`]) to LZMA1 with these options, or clears it if `None`.
     #[must_use]
     pub fn with_raw_lzma1_options(mut self, options: Option<lzma1::Lzma1Options>) -> Self {
-        self.raw_lzma1 = options;
+        self.raw_filters = options
+            .map(|options| {
+                vec![FilterConfig {
+                    filter_type: FilterType::Lzma1,
+                    options: Some(FilterOptions::Lzma(LzmaOptions::from(&options))),
+                }]
+            })
+            .unwrap_or_default();
+        self
+    }
+
+    /// Sets the filter chain that raw data was compressed with, which raw decoding requires
+    /// (see [`DecodeMode::Raw`]).
+    #[must_use]
+    pub fn with_raw_filters(mut self, filters: Vec<FilterConfig>) -> Self {
+        self.raw_filters = filters;
         self
     }
 
@@ -897,22 +1032,19 @@ impl DecompressionOptions {
                     }
                 }
 
-                let lzma1 = self.raw_lzma1.clone().ok_or_else(|| {
-                    Error::InvalidOption(
-                        "raw decode mode requires explicit LZMA1 filter options".into(),
-                    )
-                })?;
-                let filters = [FilterConfig {
-                    filter_type: FilterType::Lzma1,
-                    options: Some(FilterOptions::Lzma(LzmaOptions::from(&lzma1))),
-                }];
-                RawDecoder::new_lzma1(memlimit_stop, self.flags, lzma1, stream)
+                if self.raw_filters.is_empty() {
+                    return Err(Error::InvalidOption(
+                        "raw decode mode requires an explicit filter chain".into(),
+                    ));
+                }
+                let filters = &self.raw_filters;
+                RawDecoder::new(memlimit_stop, self.flags, filters, stream)
                     .map(BuiltDecoder::Raw)
                     .map_err(|err| match err {
                         // Like upstream `xz`, the memory usage of the raw decoder is checked
                         // before decoding anything, with the requirement in the error.
                         BackendError::MemLimitError => Error::MemlimitTooLow {
-                            required: raw_decoder_memusage(&filters).unwrap_or(u64::MAX),
+                            required: raw_decoder_memusage(filters).unwrap_or(u64::MAX),
                             limit: memlimit_stop,
                             adjustments: Vec::new(),
                         },
@@ -946,6 +1078,12 @@ impl DecompressionOptions {
     pub(crate) fn unsupported_check_handler(&self) -> Option<UnsupportedCheckHandler> {
         self.unsupported_check_handler.clone()
     }
+}
+
+/// Returns the message of the error that the filter chain `chain` isn't set although a Block
+/// of the Block list uses it.
+fn missing_chain_message(chain: u32) -> String {
+    format!("filter chain {chain} is used by the Block list but not set")
 }
 
 /// Converts a `Duration` to a timeout value in milliseconds for the LZMA library.
@@ -1143,19 +1281,44 @@ mod tests {
     /// in the Block list unless a Block size is set.
     #[test]
     fn mt_block_size_is_reduced_to_largest_block_list_size() {
-        let mib = NonZeroU64::new(1 << 20).unwrap();
-        let options = CompressionOptions::default().with_level(Compression::Level1);
-        assert_eq!(options.mt_options(2).block_size, 0);
+        /// Returns the Block size of the multi-threaded encoder with `options`.
+        fn block_size(options: &CompressionOptions) -> u64 {
+            let chains = options.block_chains().unwrap();
+            options.mt_options(2, &chains[&0], &chains).block_size
+        }
+        let entry = |chain, size| BlockListEntry {
+            chain,
+            size: NonZeroU64::new(size).unwrap(),
+        };
 
-        let options = options.with_block_list(vec![NonZeroU64::MIN, mib, NonZeroU64::MIN]);
-        assert_eq!(options.mt_options(2).block_size, 1 << 20);
+        let options = CompressionOptions::default().with_level(Compression::Level1);
+        assert_eq!(block_size(&options), 0);
+
+        let options = options.with_block_list(vec![entry(0, 1), entry(0, 1 << 20), entry(0, 1)]);
+        assert_eq!(block_size(&options), 1 << 20);
 
         // Larger sizes than the default, including the rest of the input, keep the default.
-        let unlimited = options.clone().with_block_list(vec![mib, NonZeroU64::MAX]);
-        assert_eq!(unlimited.mt_options(2).block_size, 0);
+        let default = lzma_safe::encoder::options::mt_block_size(
+            &memlimit::preset_filters(Compression::Level1).unwrap(),
+        )
+        .unwrap();
+        let unlimited = options
+            .clone()
+            .with_block_list(vec![entry(0, 1 << 20), entry(0, u64::MAX)]);
+        assert_eq!(block_size(&unlimited), default);
+
+        // The default is the largest one of the filter chains of the list.
+        let level9 = memlimit::preset_filters(Compression::Level9).unwrap();
+        let level9_default = lzma_safe::encoder::options::mt_block_size(&level9).unwrap();
+        assert!(level9_default > default);
+        let chains = unlimited
+            .clone()
+            .with_block_filters(1, level9)
+            .with_block_list(vec![entry(0, u64::MAX), entry(1, u64::MAX)]);
+        assert_eq!(block_size(&chains), level9_default);
 
         let options = options.with_block_size(NonZeroU64::new(5 << 20));
-        assert_eq!(options.mt_options(2).block_size, 5 << 20);
+        assert_eq!(block_size(&options), 5 << 20);
     }
 
     /// Test that the `.lzma` and raw formats reject the options that only `.xz` supports.
@@ -1168,7 +1331,10 @@ mod tests {
                 .with_lzma1_options(Some(lzma1.clone()));
             assert!(options.build_encoder().is_ok(), "{format:?}");
 
-            let list = options.clone().with_block_list(vec![NonZeroU64::MIN]);
+            let list = options.clone().with_block_list(vec![BlockListEntry {
+                chain: 0,
+                size: NonZeroU64::MIN,
+            }]);
             assert!(
                 matches!(list.build_encoder(), Err(Error::InvalidOption(_))),
                 "{format:?}"

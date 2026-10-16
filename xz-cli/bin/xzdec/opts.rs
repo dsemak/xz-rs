@@ -1,5 +1,6 @@
 //! Command line argument parsing for the xzdec utility.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use clap::Parser;
@@ -95,9 +96,8 @@ impl XzDecOpts {
             extreme: false,
             format: xz_core::config::DecodeMode::Auto,
             check: xz_core::options::IntegrityCheck::Crc64,
-            lzma1: None,
-            lzma2: None,
-            filters: None,
+            filters: Vec::new(),
+            block_filters: BTreeMap::new(),
             block_size: None,
             block_list: Vec::new(),
             flush_timeout: None,

@@ -7,10 +7,11 @@
 mod args;
 mod config;
 mod error;
+mod filters;
 mod format;
 mod io;
-mod lzma1;
 mod operations;
+mod ordered_options;
 mod process;
 mod signals;
 mod terminal;
@@ -27,11 +28,13 @@ pub use error::{
     format_diagnostic_for_stderr, format_option_error, print_usage_error, Diagnostic,
     DiagnosticCause, Error, ExitStatus, IoErrorNoCode, Report, Result, Severity, Warning,
 };
+pub use filters::{filters_help, FilterChains};
 pub use io::{
     generate_output_filename, has_compression_extension, open_input, open_input_file, open_output,
-    validate_suffix,
+    validate_suffix, write_stdout,
 };
 pub use operations::{check_compression_settings, compress_file, decompress_file};
+pub use ordered_options::{parse_check, parse_format, OrderedOptions, PRESET_IDS};
 pub use process::{process_file, run_cli, run_cli_with_listed_files, ListedFiles};
 pub use signals::{
     caught_signal, exit_if_signaled, exit_if_terminated_by_signal, inherit_ignored_sigpipe,

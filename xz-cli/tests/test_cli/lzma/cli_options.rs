@@ -13,7 +13,7 @@ add_test!(lzma1_option, async {
 
     let opts = "dict=1MiB,lc=4,lp=0,pb=2,mode=fast,mf=hc4,nice=64,depth=128";
     let output = fixture
-        .run_cargo("lzma", &["--lzma1", opts, "-k", &file_path])
+        .run_cargo("lzma", &[&format!("--lzma1={opts}"), "-k", &file_path])
         .await;
     assert!(output.status.success(), "lzma failed: {}", output.stderr);
     assert!(fixture.file_exists("test.txt.lzma"));
@@ -222,5 +222,65 @@ add_test!(limits_are_parsed_like_upstream, async {
         assert_eq!(output.status.code(), Some(1), "{args:?}");
         assert!(output.stdout_raw.is_empty(), "{args:?}");
         assert_eq!(output.stderr, expected, "{args:?}");
+    }
+});
+
+// Test that the presets, `-e` and `--lzma1` apply in command line order like upstream, so
+// that a later preset or `-e` forgets the options of `--lzma1`, with byte-identical output.
+add_test!(lzma1_and_presets_follow_command_line_order, async {
+    let data = generated_text();
+    let mut fixture = Fixture::with_file("input", b"");
+
+    for args in [
+        &["--lzma1=lc=4", "-9"][..],
+        &["-9", "--lzma1=lc=4"],
+        &["--lzma1=preset=1", "-e"],
+        &["-e", "--lzma1=preset=1"],
+        &["-1", "-9"],
+        &["-9", "--lzma1", "-e"],
+    ] {
+        let args = [args, &["-c"]].concat();
+        let output = fixture.run_cargo_like_upstream("lzma", &args, &data).await;
+        assert!(output.status.success(), "{args:?}: {}", output.stderr);
+    }
+});
+
+// Test that `--lzma1` takes its options only after `=` like upstream, so that the next
+// argument is a file.
+add_test!(lzma1_options_require_equals, async {
+    const FILE_NAME: &str = "lc=4";
+
+    let mut fixture = Fixture::with_file(FILE_NAME, SAMPLE_TEXT.as_bytes());
+    let output = fixture
+        .run_cargo_like_upstream("lzma", &["-c", "--lzma1", &fixture.path(FILE_NAME)], b"")
+        .await;
+    assert!(output.status.success(), "{}", output.stderr);
+});
+
+// Test that the error of the first invalid option on the command line is reported like
+// upstream.
+add_test!(first_invalid_option_is_reported, async {
+    let mut fixture = Fixture::with_file("input", b"");
+
+    for (args, message) in [
+        (
+            &["--lzma1=foo", "-T", "x"][..],
+            "lzma: foo: Options must be 'name=value' pairs separated with commas\n",
+        ),
+        (
+            &["-T", "x", "--lzma1=foo"],
+            "lzma: x: Value is not a non-negative decimal integer\n",
+        ),
+        (
+            &["-S", "a/b", "-M", "x"],
+            "lzma: a/b: Invalid filename suffix\n",
+        ),
+    ] {
+        let args = [args, &["-c"]].concat();
+        let output = fixture
+            .run_cargo_like_upstream("lzma", &args, b"data")
+            .await;
+        assert_eq!(output.status.code(), Some(1), "{args:?}");
+        assert_eq!(output.stderr, message, "{args:?}");
     }
 });

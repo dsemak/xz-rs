@@ -161,6 +161,24 @@ impl Lzma1Options {
     }
 }
 
+impl From<&super::LzmaOptions> for Lzma1Options {
+    /// Converts the options of an LZMA1 or LZMA2 filter, without the preset dictionary and
+    /// the options of LZMA1EXT.
+    fn from(options: &super::LzmaOptions) -> Self {
+        // SAFETY: lzma_options_lzma is a POD type; zeroed init is valid as a baseline.
+        let mut raw: liblzma_sys::lzma_options_lzma = unsafe { std::mem::zeroed() };
+        raw.dict_size = options.dict_size;
+        raw.lc = options.lc;
+        raw.lp = options.lp;
+        raw.pb = options.pb;
+        raw.mode = options.mode.into();
+        raw.nice_len = options.nice_len;
+        raw.mf = options.mf.into();
+        raw.depth = options.depth;
+        Self { raw }
+    }
+}
+
 impl Default for Lzma1Options {
     fn default() -> Self {
         // Prefer a deterministic default and mirror the default preset used elsewhere.
@@ -194,6 +212,29 @@ mod tests {
         assert!(opts.as_raw().lc <= 8);
         assert!(opts.as_raw().lp <= 4);
         assert!(opts.as_raw().pb <= 4);
+    }
+
+    /// Test that converting to the options of a filter and back keeps the options.
+    #[test]
+    fn filter_options_round_trip() {
+        let opts = Lzma1Options::from_preset(Compression::Extreme(9))
+            .unwrap()
+            .with_lc(1)
+            .with_lp(2)
+            .with_mode(Mode::Fast)
+            .with_match_finder(MatchFinder::Bt2)
+            .with_depth(7);
+
+        let converted = Lzma1Options::from(&super::super::LzmaOptions::from(&opts));
+        let (raw, converted) = (opts.as_raw(), converted.as_raw());
+        assert_eq!(converted.dict_size, raw.dict_size);
+        assert_eq!(converted.lc, 1);
+        assert_eq!(converted.lp, 2);
+        assert_eq!(converted.pb, raw.pb);
+        assert_eq!(converted.mode, liblzma_sys::lzma_mode_LZMA_MODE_FAST);
+        assert_eq!(converted.nice_len, raw.nice_len);
+        assert_eq!(converted.mf, liblzma_sys::lzma_match_finder_LZMA_MF_BT2);
+        assert_eq!(converted.depth, 7);
     }
 
     /// Test builder helpers mutate the underlying structure.

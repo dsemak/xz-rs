@@ -114,7 +114,15 @@ add_test!(lzma1_options_roundtrip, async {
 
     let opts = "dict=1MiB,lc=4,lp=0,pb=2,mode=fast,mf=hc4,nice=64,depth=128";
     let output = fixture
-        .run_cargo("xz", &["--format=lzma", "--lzma1", opts, "-k", &file_path])
+        .run_cargo(
+            "xz",
+            &[
+                "--format=lzma",
+                &format!("--lzma1={opts}"),
+                "-k",
+                &file_path,
+            ],
+        )
         .await;
     assert!(output.status.success(), "xz failed: {}", output.stderr);
     assert!(fixture.file_exists("lzma1.txt.lzma"));

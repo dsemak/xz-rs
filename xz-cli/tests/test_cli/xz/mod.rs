@@ -3,6 +3,7 @@ mod basic;
 mod blocks;
 mod cli_options;
 mod edge_cases;
+mod filters;
 mod formats;
 mod interop;
 mod list;

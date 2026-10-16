@@ -2,9 +2,9 @@
 
 use std::path::PathBuf;
 
-use clap::Parser;
+use clap::{CommandFactory, FromArgMatches, Parser};
 
-use xz_cli::{validate_suffix, CliConfig, Error, LimitArgs, OperationMode};
+use xz_cli::{validate_suffix, CliConfig, LimitArgs, OperationMode, OrderedOptions, PRESET_IDS};
 
 /// LZMA compression utility.
 ///
@@ -60,35 +60,60 @@ pub struct LzmaOpts {
     #[arg(short = 'q', long = "quiet", conflicts_with = "verbose", action = clap::ArgAction::Count)]
     pub quiet: u8,
 
-    /// Compression preset level 0..9
-    #[arg(short = '0', group = "level")]
+    /// Compression preset level 0 (no compression, fastest)
+    #[arg(short = '0', overrides_with_all = PRESET_IDS)]
     pub level_0: bool,
-    #[arg(short = '1', group = "level")]
+
+    /// Compression preset level 1 (fastest)
+    #[arg(short = '1', overrides_with_all = PRESET_IDS)]
     pub level_1: bool,
-    #[arg(short = '2', group = "level")]
+
+    /// Compression preset level 2
+    #[arg(short = '2', overrides_with_all = PRESET_IDS)]
     pub level_2: bool,
-    #[arg(short = '3', group = "level")]
+
+    /// Compression preset level 3
+    #[arg(short = '3', overrides_with_all = PRESET_IDS)]
     pub level_3: bool,
-    #[arg(short = '4', group = "level")]
+
+    /// Compression preset level 4
+    #[arg(short = '4', overrides_with_all = PRESET_IDS)]
     pub level_4: bool,
-    #[arg(short = '5', group = "level")]
+
+    /// Compression preset level 5
+    #[arg(short = '5', overrides_with_all = PRESET_IDS)]
     pub level_5: bool,
-    #[arg(short = '6', group = "level")]
+
+    /// Compression preset level 6 (default)
+    #[arg(short = '6', overrides_with_all = PRESET_IDS)]
     pub level_6: bool,
-    #[arg(short = '7', group = "level")]
+
+    /// Compression preset level 7
+    #[arg(short = '7', overrides_with_all = PRESET_IDS)]
     pub level_7: bool,
-    #[arg(short = '8', group = "level")]
+
+    /// Compression preset level 8
+    #[arg(short = '8', overrides_with_all = PRESET_IDS)]
     pub level_8: bool,
-    #[arg(short = '9', group = "level")]
+
+    /// Compression preset level 9 (best)
+    #[arg(short = '9', overrides_with_all = PRESET_IDS)]
     pub level_9: bool,
 
     /// Use extreme compression (slower but better compression)
-    #[arg(short = 'e', long = "extreme")]
+    #[arg(short = 'e', long = "extreme", overrides_with = "extreme")]
     pub extreme: bool,
 
     /// LZMA1 encoder options.
-    #[arg(long = "lzma1", value_name = "OPTS", num_args = 0..=1, default_missing_value = "")]
-    pub lzma1: Option<String>,
+    // Like upstream, the options are given only after `=`, as in `--lzma1=preset=9e`.
+    #[arg(
+        long = "lzma1",
+        value_name = "OPTS",
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = ""
+    )]
+    pub lzma1: Vec<String>,
 
     /// Use custom suffix on compressed files
     #[arg(short = 'S', long = "suffix", value_name = "SUFFIX")]
@@ -156,12 +181,19 @@ pub struct LzmaOpts {
     /// Don't synchronize the output file to the storage device before removing the input file
     #[arg(long = "no-sync")]
     pub no_sync: bool,
+
+    /// The options that upstream parses as soon as it reads them, in command line order
+    #[arg(skip)]
+    ordered_options: OrderedOptions,
 }
 
 impl LzmaOpts {
-    /// Parse command line arguments.
+    /// Parses the command line arguments, exiting with a usage error if they are invalid.
     pub fn parse() -> Self {
-        Parser::parse()
+        let matches = Self::command().get_matches();
+        let mut opts = Self::from_arg_matches(&matches).unwrap_or_else(|err| err.exit());
+        opts.ordered_options = OrderedOptions::from_matches(&matches);
+        opts
     }
 
     fn operation_mode(&self) -> OperationMode {
@@ -174,30 +206,17 @@ impl LzmaOpts {
         }
     }
 
-    fn compression_level(&self) -> Option<u32> {
-        [
-            (self.level_0, 0),
-            (self.level_1, 1),
-            (self.level_2, 2),
-            (self.level_3, 3),
-            (self.level_4, 4),
-            (self.level_5, 5),
-            (self.level_6, 6),
-            (self.level_7, 7),
-            (self.level_8, 8),
-            (self.level_9, 9),
-        ]
-        .iter()
-        .find_map(|&(flag, level)| flag.then_some(level))
-    }
-
     /// Build CLI configuration from the parsed options.
     ///
     /// # Errors
     ///
-    /// Returns an error if a memory usage limit, the number of threads or `--suffix` is
-    /// invalid.
-    pub fn config(&self) -> Result<CliConfig, Error> {
+    /// Returns an error if a memory usage limit, the number of threads, `--suffix` or the
+    /// options of `--lzma1` are invalid. Like upstream, the error of the first invalid one
+    /// on the command line is reported.
+    pub fn config(&self) -> Result<CliConfig, Box<dyn std::error::Error>> {
+        // Like upstream, the options apply in command line order, so that `--lzma1` resets
+        // the preset to the default and a later preset or `-e` forgets the filter chain.
+        let chains = self.ordered_options.parse()?;
         let limits = LimitArgs {
             memlimit: self.memory.as_deref(),
             memlimit_compress: self.memlimit_compress.as_deref(),
@@ -209,6 +228,8 @@ impl LzmaOpts {
         if let Some(suffix) = self.suffix.as_deref() {
             validate_suffix(suffix)?;
         }
+        let (level, extreme) = (chains.level(), chains.extreme());
+        let (filters, block_filters) = chains.into_filters();
 
         Ok(CliConfig {
             mode: self.operation_mode(),
@@ -219,18 +240,17 @@ impl LzmaOpts {
             very_verbose: false,
             quiet: self.quiet,
             no_warn: false,
-            level: self.compression_level(),
+            level,
             threads: limits.threads,
             force_mt: limits.force_mt,
             compression_memory_limit: limits.compress,
             memory_limit: limits.decompress,
             mt_memory_limit: limits.mt_decompress,
-            extreme: self.extreme,
+            extreme,
             format: xz_core::config::DecodeMode::Lzma,
             check: xz_core::options::IntegrityCheck::None,
-            lzma1: self.lzma1.clone(),
-            lzma2: None,
-            filters: None,
+            filters,
+            block_filters,
             block_size: None,
             block_list: Vec::new(),
             flush_timeout: None,
