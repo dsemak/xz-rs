@@ -13,7 +13,7 @@ use opts::XzOpts;
 use xz_cli::argfiles::{Delimiter, FileList};
 use xz_cli::{
     check_compressed_output, check_compression_settings, exit_if_signaled,
-    format_diagnostic_for_stderr, install_signal_handlers, print_usage_error,
+    format_diagnostic_for_stderr, format_option_error, install_signal_handlers, print_usage_error,
     restore_default_sigpipe, run_cli_with_listed_files, ListedFiles, OperationMode,
 };
 use xz_cli::{CliConfig, Diagnostic, DiagnosticCause, Error, IoErrorNoCode};
@@ -29,7 +29,7 @@ fn main() {
             // Match upstream `xz`: `-qq` suppresses runtime error messages but does
             // not suppress clap's own argument parsing errors.
             if opts.quiet < 2 {
-                eprintln!("{PROGRAM_NAME}: {err}");
+                eprintln!("{}", format_option_error(PROGRAM_NAME, &*err));
             }
 
             process::exit(1);

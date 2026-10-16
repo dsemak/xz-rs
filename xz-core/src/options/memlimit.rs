@@ -73,13 +73,14 @@ impl CompressionOptions {
 
     /// Returns the settings of the `.xz` encoder fitted to the memory usage limit.
     ///
-    /// The multi-threaded encoder is used with more than one thread or if a block size is
-    /// set. A timeout alone doesn't select it, as it only applies to it.
+    /// The multi-threaded encoder is used with more than one thread, if it is forced (see
+    /// [`Self::with_force_mt`]) or if a block size is set. A timeout alone doesn't select it,
+    /// as it only applies to it.
     pub(super) fn xz_setup(&self) -> Result<XzSetup> {
         let threads = self.thread_count()?;
         let mut adjustments = Vec::new();
 
-        if threads > 1 || self.block_size.is_some() {
+        if threads > 1 || self.force_mt || self.block_size.is_some() {
             match self.fit_threads_to_memlimit(threads)? {
                 Some(threads) => {
                     return Ok(XzSetup {
@@ -210,8 +211,20 @@ fn preset_filters(level: Compression) -> Result<Vec<FilterConfig>> {
     }])
 }
 
+/// Returns the amount of physical memory, or the amount upstream `xz` assumes by default if it
+/// cannot be determined.
+///
+/// Upstream bases the default memory usage limit of multi-threaded coding on it, as well as
+/// memory usage limits given as a percentage, such as `--memlimit=50%`.
+pub fn total_ram() -> u64 {
+    match lzma_safe::lzma_physmem() {
+        0 => ASSUME_RAM,
+        physmem => physmem,
+    }
+}
+
 /// Returns the default memory usage limit of multi-threaded coding, a quarter of the
-/// physical memory like in upstream `xz`.
+/// physical memory (see [`total_ram`]) like in upstream `xz`.
 ///
 /// Upstream uses it as the limit of the multi-threaded encoder with an automatic number of
 /// threads and as the default of `--memlimit-mt-decompress`, the soft limit of the
@@ -219,11 +232,7 @@ fn preset_filters(level: Compression) -> Result<Vec<FilterConfig>> {
 ///
 /// [`DecompressionOptions::with_memlimit`]: super::DecompressionOptions::with_memlimit
 pub fn default_mt_memlimit() -> u64 {
-    let physmem = match lzma_safe::lzma_physmem() {
-        0 => ASSUME_RAM,
-        physmem => physmem,
-    };
-    let limit = physmem / 4;
+    let limit = total_ram() / 4;
 
     // A too high value may make a 32-bit process run out of address space.
     if cfg!(target_pointer_width = "32") {

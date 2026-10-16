@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use clap::Parser;
 
-use xz_cli::{parse_memory_limit, CliConfig, OperationMode};
+use xz_cli::{CliConfig, Error, LimitArgs, OperationMode};
 
 /// XZ decompression utility
 ///
@@ -49,8 +49,13 @@ pub struct UnxzOpts {
     test: bool,
 
     /// Use at most this many threads
-    #[arg(short = 'T', long = "threads", value_name = "NUM")]
-    threads: Option<usize>,
+    #[arg(
+        short = 'T',
+        long = "threads",
+        value_name = "NUM",
+        allow_hyphen_values = true
+    )]
+    threads: Option<String>,
 
     /// Memory usage limit for decompression
     #[arg(
@@ -58,9 +63,9 @@ pub struct UnxzOpts {
         long = "memory",
         alias = "memlimit",
         value_name = "LIMIT",
-        value_parser = parse_memory_limit
+        allow_hyphen_values = true
     )]
-    memory: Option<u64>,
+    memory: Option<String>,
 
     /// Don't create sparse files when decompressing.
     ///
@@ -82,14 +87,25 @@ impl UnxzOpts {
     }
 
     /// Build CLI configuration from the parsed options
-    pub fn config(&self) -> CliConfig {
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a memory usage limit or the number of threads is invalid.
+    pub fn config(&self) -> Result<CliConfig, Error> {
+        let limits = LimitArgs {
+            memlimit: self.memory.as_deref(),
+            threads: self.threads.as_deref(),
+            ..LimitArgs::default()
+        }
+        .parse()?;
+
         let mode = if self.test {
             OperationMode::Test
         } else {
             OperationMode::Decompress
         };
 
-        CliConfig {
+        Ok(CliConfig {
             mode,
             force: self.force,
             keep: self.keep,
@@ -98,10 +114,11 @@ impl UnxzOpts {
             quiet: self.quiet,
             no_warn: false,
             level: None,
-            threads: self.threads,
+            threads: limits.threads,
+            force_mt: false,
             compression_memory_limit: None,
-            memory_limit: self.memory,
-            mt_memory_limit: self.memory,
+            memory_limit: limits.decompress,
+            mt_memory_limit: limits.mt_decompress,
             extreme: false,
             format: xz_core::config::DecodeMode::Auto,
             check: xz_core::options::IntegrityCheck::Crc64,
@@ -117,7 +134,7 @@ impl UnxzOpts {
             synchronous: !self.no_sync,
             refuse_terminal: true,
             report_short_input_truncated: false,
-        }
+        })
     }
 
     /// Files supplied on the command line
@@ -140,13 +157,13 @@ mod tests {
             verbose: true,
             quiet: 0,
             test: true,
-            threads: Some(8),
-            memory: Some(1024),
+            threads: Some("8".to_string()),
+            memory: Some("1024".to_string()),
             no_sparse: false,
             no_sync: false,
         };
 
-        let config = opts.config();
+        let config = opts.config().unwrap();
         assert_eq!(config.mode, OperationMode::Test);
         assert!(config.force);
         assert!(config.verbose);
@@ -163,8 +180,8 @@ mod tests {
         assert!(opts.stdout);
         assert!(opts.keep);
         assert!(opts.verbose);
-        assert_eq!(opts.threads, Some(4));
-        assert_eq!(opts.memory, Some(1024 * 1024));
+        assert_eq!(opts.threads.as_deref(), Some("4"));
+        assert_eq!(opts.config().unwrap().memory_limit, Some(1024 * 1024));
     }
 
     #[test]
@@ -181,7 +198,7 @@ mod tests {
         };
 
         assert!(opts.stdout);
-        assert_eq!(opts.memory, Some(512 * 1024));
+        assert_eq!(opts.config().unwrap().memory_limit, Some(512 * 1024));
         assert_eq!(opts.files(), [PathBuf::from("file.xz")]);
     }
 }

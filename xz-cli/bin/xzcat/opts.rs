@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use clap::Parser;
 
-use xz_cli::{parse_memory_limit, CliConfig, OperationMode};
+use xz_cli::{CliConfig, Error, LimitArgs, OperationMode};
 
 /// XZ decompression and concatenation utility
 ///
@@ -33,11 +33,16 @@ pub struct XzCatOpts {
 
     /// Quiet mode (suppress warnings). Use twice to suppress errors too.
     #[arg(short = 'q', long = "quiet", conflicts_with = "verbose", action = clap::ArgAction::Count)]
-    quiet: u8,
+    pub quiet: u8,
 
     /// Use at most this many threads
-    #[arg(short = 'T', long = "threads", value_name = "NUM")]
-    threads: Option<usize>,
+    #[arg(
+        short = 'T',
+        long = "threads",
+        value_name = "NUM",
+        allow_hyphen_values = true
+    )]
+    threads: Option<String>,
 
     /// Memory usage limit for decompression
     #[arg(
@@ -45,9 +50,9 @@ pub struct XzCatOpts {
         long = "memory",
         alias = "memlimit",
         value_name = "LIMIT",
-        value_parser = parse_memory_limit
+        allow_hyphen_values = true
     )]
-    memory: Option<u64>,
+    memory: Option<String>,
 
     /// Decompress only the first stream, ignore remaining input
     #[arg(long = "single-stream")]
@@ -66,8 +71,19 @@ impl XzCatOpts {
     }
 
     /// Build CLI configuration from the parsed options
-    pub fn config(&self) -> CliConfig {
-        CliConfig {
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a memory usage limit or the number of threads is invalid.
+    pub fn config(&self) -> Result<CliConfig, Error> {
+        let limits = LimitArgs {
+            memlimit: self.memory.as_deref(),
+            threads: self.threads.as_deref(),
+            ..LimitArgs::default()
+        }
+        .parse()?;
+
+        Ok(CliConfig {
             mode: OperationMode::Cat,
             force: self.force,
             keep: true,
@@ -76,10 +92,11 @@ impl XzCatOpts {
             quiet: self.quiet,
             no_warn: false,
             level: None,
-            threads: self.threads,
+            threads: limits.threads,
+            force_mt: false,
             compression_memory_limit: None,
-            memory_limit: self.memory,
-            mt_memory_limit: self.memory,
+            memory_limit: limits.decompress,
+            mt_memory_limit: limits.mt_decompress,
             extreme: false,
             format: xz_core::config::DecodeMode::Auto,
             check: xz_core::options::IntegrityCheck::Crc64,
@@ -95,7 +112,7 @@ impl XzCatOpts {
             synchronous: false,
             refuse_terminal: true,
             report_short_input_truncated: false,
-        }
+        })
     }
 
     /// Files supplied on the command line
@@ -115,13 +132,13 @@ mod tests {
             force: false,
             verbose: true,
             quiet: 0,
-            threads: Some(4),
-            memory: Some(1024),
+            threads: Some("4".to_string()),
+            memory: Some("1024".to_string()),
             single_stream: false,
             _no_sync: false,
         };
 
-        let config = opts.config();
+        let config = opts.config().unwrap();
         assert_eq!(config.mode, OperationMode::Cat);
         assert!(config.stdout);
         assert!(config.keep);
@@ -137,8 +154,8 @@ mod tests {
 
         assert_eq!(opts.files(), [PathBuf::from("input.xz")]);
         assert!(opts.verbose);
-        assert_eq!(opts.threads, Some(2));
-        assert_eq!(opts.memory, Some(512 * 1024));
+        assert_eq!(opts.threads.as_deref(), Some("2"));
+        assert_eq!(opts.config().unwrap().memory_limit, Some(512 * 1024));
     }
 
     #[test]
@@ -162,7 +179,7 @@ mod tests {
         };
 
         assert_eq!(opts.files(), [PathBuf::from("input.xz")]);
-        assert_eq!(opts.memory, Some(1024 * 1024));
+        assert_eq!(opts.config().unwrap().memory_limit, Some(1024 * 1024));
     }
 
     /// Ensure `-f`/`--force` is accepted and enables passthrough of unrecognized input
@@ -172,10 +189,10 @@ mod tests {
         for flag in ["-f", "--force"] {
             let opts = XzCatOpts::try_parse_from(["xzcat", flag, "input.xz"]).unwrap();
             assert_eq!(opts.files(), [PathBuf::from("input.xz")]);
-            assert!(opts.config().force);
+            assert!(opts.config().unwrap().force);
         }
 
         let opts = XzCatOpts::try_parse_from(["xzcat", "input.xz"]).unwrap();
-        assert!(!opts.config().force);
+        assert!(!opts.config().unwrap().force);
     }
 }

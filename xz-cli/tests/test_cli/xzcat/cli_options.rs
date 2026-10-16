@@ -1,5 +1,5 @@
 use crate::add_test;
-use crate::common::{generate_random_data, Fixture};
+use crate::common::{generate_random_data, generated_text, BinaryType, Fixture};
 use crate::KB;
 
 // Test xzcat with -v (verbose) option
@@ -205,4 +205,45 @@ add_test!(combined_options, async {
     let output = fixture.run_cargo("xzcat", &["-q", &compressed_path]).await;
     assert!(output.status.success());
     assert!(output.stdout_raw == data);
+});
+
+// Test that memory usage limits and numbers of threads are parsed like upstream, including
+// percentages and `max`, and that invalid values are reported like upstream.
+add_test!(limits_are_parsed_like_upstream, async {
+    let data = generated_text();
+    let mut fixture = Fixture::with_file("input", b"");
+    let compressed = fixture
+        .run_with_stdin_raw(BinaryType::cargo("xz"), &["-T1", "-c"], &data)
+        .await
+        .stdout_raw;
+
+    for args in [
+        &["-M", "50%"][..],
+        &["-M", "max", "-T", "max"],
+        &["--memlimit=1Gi", "-T", "+2"],
+    ] {
+        let output = fixture
+            .run_cargo_like_upstream("xzcat", &[args, &["-"]].concat(), &compressed)
+            .await;
+        assert!(output.status.success(), "{args:?}: {}", output.stderr);
+        assert!(output.stdout_raw == data, "{args:?}");
+    }
+
+    for (args, expected) in [
+        (
+            &["-M", "bogus"][..],
+            "xzcat: bogus: Value is not a non-negative decimal integer\n",
+        ),
+        (
+            &["-T", "16385"],
+            "xzcat: Value of the option 'threads' must be in the range [0, 16384]\n",
+        ),
+    ] {
+        let output = fixture
+            .run_cargo_like_upstream("xzcat", &[args, &["-"]].concat(), &compressed)
+            .await;
+        assert_eq!(output.status.code(), Some(1), "{args:?}");
+        assert!(output.stdout_raw.is_empty(), "{args:?}");
+        assert_eq!(output.stderr, expected, "{args:?}");
+    }
 });

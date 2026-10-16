@@ -182,3 +182,44 @@ add_test!(no_adjust_fails_if_limit_is_too_low, async {
          usage limit of 50 MiB\n"
     );
 });
+
+// Test that memory usage limits and numbers of threads are parsed like upstream, including
+// percentages and `max`, and that invalid values are reported like upstream.
+add_test!(limits_are_parsed_like_upstream, async {
+    let data = generated_text();
+    let mut fixture = Fixture::with_file("input", b"");
+
+    for args in [
+        &["-M", "50%"][..],
+        &["--memlimit-compress=max", "-T", "max"],
+        &["--memlimit-compress=1Gi", "--memlimit-decompress=1%"],
+    ] {
+        let output = fixture
+            .run_cargo_like_upstream("lzma", &[args, &["-c"]].concat(), &data)
+            .await;
+        assert!(output.status.success(), "{args:?}: {}", output.stderr);
+    }
+
+    for (args, expected) in [
+        (
+            &["--memlimit-compress=bogus"][..],
+            "lzma: bogus: Value is not a non-negative decimal integer\n",
+        ),
+        (
+            &["-M", "1T"],
+            "lzma: T: Invalid multiplier suffix\n\
+             lzma: Valid suffixes are 'KiB' (2^10), 'MiB' (2^20), and 'GiB' (2^30).\n",
+        ),
+        (
+            &["--memlimit-mt-decompress=101%"],
+            "lzma: Value of the option 'memlimit-mt-decompress%' must be in the range [1, 100]\n",
+        ),
+    ] {
+        let output = fixture
+            .run_cargo_like_upstream("lzma", &[args, &["-c"]].concat(), &data)
+            .await;
+        assert_eq!(output.status.code(), Some(1), "{args:?}");
+        assert!(output.stdout_raw.is_empty(), "{args:?}");
+        assert_eq!(output.stderr, expected, "{args:?}");
+    }
+});

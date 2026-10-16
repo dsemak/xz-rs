@@ -11,8 +11,8 @@ mod opts;
 use opts::XzDecOpts;
 
 use xz_cli::{
-    format_diagnostic_for_stderr, restore_default_sigpipe, run_cli, Diagnostic, DiagnosticCause,
-    Error, ExitStatus, IoErrorNoCode, Warning,
+    format_diagnostic_for_stderr, format_option_error, restore_default_sigpipe, run_cli,
+    Diagnostic, DiagnosticCause, Error, ExitStatus, IoErrorNoCode, Warning,
 };
 
 const PROGRAM_NAME: &str = "xzdec";
@@ -56,7 +56,15 @@ fn is_a_directory() -> io::Error {
 
 fn main() {
     let opts = XzDecOpts::parse();
-    let config = opts.config();
+    let config = match opts.config() {
+        Ok(config) => config,
+        Err(err) => {
+            if opts.quiet < 2 {
+                eprintln!("{}", format_option_error(PROGRAM_NAME, &err));
+            }
+            process::exit(1);
+        }
+    };
     // Like upstream, signals are not handled, so a closed pipe on stdout terminates xzdec.
     restore_default_sigpipe();
     let report = run_cli(opts.files(), &config, PROGRAM_NAME);

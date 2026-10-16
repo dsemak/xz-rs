@@ -6,67 +6,6 @@ use xz_core::pipeline::compress;
 
 use super::*;
 
-/// Test basic memory limit parsing with different units
-#[test]
-fn parse_memory_limit_basic_units() {
-    assert_eq!(parse_memory_limit("1024").unwrap(), 1024);
-    assert_eq!(parse_memory_limit("1K").unwrap(), 1024);
-    assert_eq!(parse_memory_limit("1M").unwrap(), 1024 * 1024);
-    assert_eq!(parse_memory_limit("1G").unwrap(), 1024 * 1024 * 1024);
-}
-
-/// Test binary unit aliases accepted by upstream xz memory limits.
-#[test]
-fn parse_memory_limit_binary_unit_aliases() {
-    assert_eq!(parse_memory_limit("1KiB").unwrap(), 1024);
-    assert_eq!(parse_memory_limit("1MiB").unwrap(), 1024 * 1024);
-    assert_eq!(parse_memory_limit("1GiB").unwrap(), 1024 * 1024 * 1024);
-}
-
-/// Test case insensitivity for memory limit suffixes
-#[test]
-fn parse_memory_limit_case_insensitive() {
-    assert_eq!(parse_memory_limit("512k").unwrap(), 512 * 1024);
-    assert_eq!(parse_memory_limit("512K").unwrap(), 512 * 1024);
-    assert_eq!(parse_memory_limit("2m").unwrap(), 2 * 1024 * 1024);
-    assert_eq!(parse_memory_limit("2M").unwrap(), 2 * 1024 * 1024);
-    assert_eq!(parse_memory_limit("1g").unwrap(), 1024 * 1024 * 1024);
-    assert_eq!(parse_memory_limit("1G").unwrap(), 1024 * 1024 * 1024);
-}
-
-/// Test large valid memory limits
-#[test]
-fn parse_memory_limit_large_values() {
-    assert_eq!(parse_memory_limit("1024M").unwrap(), 1024 * 1024 * 1024);
-    assert_eq!(parse_memory_limit("16G").unwrap(), 16 * 1024 * 1024 * 1024);
-}
-
-/// Test invalid memory limit inputs
-#[test]
-fn parse_memory_limit_invalid_inputs() {
-    assert!(parse_memory_limit("").is_err());
-    assert!(parse_memory_limit("invalid").is_err());
-    assert!(parse_memory_limit("1X").is_err());
-    assert!(parse_memory_limit("1T").is_err());
-    assert!(parse_memory_limit("-1K").is_err());
-    assert!(parse_memory_limit("1.5M").is_err());
-}
-
-/// Test memory limit overflow detection
-#[test]
-fn parse_memory_limit_overflow() {
-    // u64::MAX should overflow when multiplied
-    let max_str = format!("{}G", u64::MAX);
-    assert!(parse_memory_limit(&max_str).is_err());
-}
-
-/// Test edge case: zero value
-#[test]
-fn parse_memory_limit_zero() {
-    assert_eq!(parse_memory_limit("0").unwrap(), 0);
-    assert_eq!(parse_memory_limit("0K").unwrap(), 0);
-}
-
 /// Test recognition of valid compression extensions
 #[test]
 fn has_compression_extension_valid() {

@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use clap::Parser;
 
-use xz_cli::{parse_memory_limit, validate_suffix, CliConfig, Error, OperationMode};
+use xz_cli::{validate_suffix, CliConfig, Error, LimitArgs, OperationMode};
 use xz_core::{config::DecodeMode, options::IntegrityCheck};
 
 /// Modern XZ compression utility
@@ -111,42 +111,47 @@ pub struct XzOpts {
     pub level_9: bool,
 
     /// Use at most this many threads
-    #[arg(short = 'T', long = "threads", value_name = "NUM")]
-    pub threads: Option<usize>,
+    #[arg(
+        short = 'T',
+        long = "threads",
+        value_name = "NUM",
+        allow_hyphen_values = true
+    )]
+    pub threads: Option<String>,
 
     /// Memory usage limit for compression
     #[arg(
         long = "memlimit-compress",
         value_name = "LIMIT",
-        value_parser = parse_memory_limit
+        allow_hyphen_values = true
     )]
-    pub memlimit_compress: Option<u64>,
+    pub memlimit_compress: Option<String>,
 
-    /// Memory usage limit for decompression
+    /// Memory usage limit for compression and decompression
     #[arg(
         short = 'M',
         long = "memory",
         alias = "memlimit",
         value_name = "LIMIT",
-        value_parser = parse_memory_limit
+        allow_hyphen_values = true
     )]
-    pub memory: Option<u64>,
+    pub memory: Option<String>,
 
     /// Memory usage limit for decompression
     #[arg(
         long = "memlimit-decompress",
         value_name = "LIMIT",
-        value_parser = parse_memory_limit
+        allow_hyphen_values = true
     )]
-    pub memlimit_decompress: Option<u64>,
+    pub memlimit_decompress: Option<String>,
 
     /// Memory usage limit for multi-threaded decompression
     #[arg(
         long = "memlimit-mt-decompress",
         value_name = "LIMIT",
-        value_parser = parse_memory_limit
+        allow_hyphen_values = true
     )]
-    pub memlimit_mt_decompress: Option<u64>,
+    pub memlimit_mt_decompress: Option<String>,
 
     /// Disable automatic memory limit adjustment
     #[arg(long = "no-adjust")]
@@ -311,13 +316,18 @@ impl XzOpts {
 
     /// Build CLI configuration from the parsed options
     pub fn config(&self) -> Result<CliConfig, Box<dyn std::error::Error>> {
+        let limits = LimitArgs {
+            memlimit: self.memory.as_deref(),
+            memlimit_compress: self.memlimit_compress.as_deref(),
+            memlimit_decompress: self.memlimit_decompress.as_deref(),
+            memlimit_mt_decompress: self.memlimit_mt_decompress.as_deref(),
+            threads: self.threads.as_deref(),
+        }
+        .parse()?;
         let format = self.file_format()?;
         if let Some(suffix) = self.suffix.as_deref() {
             validate_suffix(suffix)?;
         }
-        let memory_limit = self.memlimit_decompress.or(self.memory);
-        let compression_memory_limit = self.memlimit_compress.or(self.memory);
-        let mt_memory_limit = self.memlimit_mt_decompress.or(self.memory);
         let config = CliConfig {
             mode: self.operation_mode(),
             force: self.force,
@@ -327,10 +337,11 @@ impl XzOpts {
             quiet: self.quiet,
             no_warn: self.no_warn,
             level: self.compression_level().map(u32::from),
-            threads: self.threads,
-            compression_memory_limit,
-            memory_limit,
-            mt_memory_limit,
+            threads: limits.threads,
+            force_mt: limits.force_mt,
+            compression_memory_limit: limits.compress,
+            memory_limit: limits.decompress,
+            mt_memory_limit: limits.mt_decompress,
             extreme: self.extreme,
             format,
             check: self.check_type_for_format(format)?,
@@ -472,7 +483,7 @@ mod tests {
 
         assert!(opts.decompress);
         assert!(opts.stdout);
-        assert_eq!(opts.memory, Some(1024 * 1024));
+        assert_eq!(opts.config().unwrap().memory_limit, Some(1024 * 1024));
         assert_eq!(opts.files, [PathBuf::from("file.xz")]);
     }
 
@@ -489,11 +500,8 @@ mod tests {
         ])
         .unwrap_or_else(|e| panic!("failed to parse upstream memlimit flags: {e}"));
 
-        assert_eq!(opts.memlimit_compress, Some(48 * 1024 * 1024));
-        assert_eq!(opts.memlimit_decompress, Some(5 * 1024 * 1024));
-        assert_eq!(opts.memlimit_mt_decompress, Some(3 * 1024 * 1024));
         assert!(opts.no_adjust);
-        assert_eq!(opts.threads, Some(1));
+        assert_eq!(opts.threads.as_deref(), Some("1"));
 
         let config = opts
             .config()
@@ -501,6 +509,7 @@ mod tests {
         assert_eq!(config.compression_memory_limit, Some(48 * 1024 * 1024));
         assert_eq!(config.memory_limit, Some(5 * 1024 * 1024));
         assert_eq!(config.mt_memory_limit, Some(3 * 1024 * 1024));
+        assert_eq!(config.threads, Some(1));
         assert!(config.no_adjust);
     }
 

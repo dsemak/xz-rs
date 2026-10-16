@@ -10,7 +10,10 @@ mod opts;
 
 use opts::UnlzmaOpts;
 
-use xz_cli::{exit_if_signaled, format_diagnostic_for_stderr, install_signal_handlers, run_cli};
+use xz_cli::{
+    exit_if_signaled, format_diagnostic_for_stderr, format_option_error, install_signal_handlers,
+    run_cli,
+};
 
 const PROGRAM_NAME: &str = "unlzma";
 
@@ -20,7 +23,7 @@ fn main() {
         Ok(config) => config,
         Err(err) => {
             if opts.quiet < 2 {
-                eprintln!("{PROGRAM_NAME}: {err}");
+                eprintln!("{}", format_option_error(PROGRAM_NAME, &err));
             }
             process::exit(1);
         }

@@ -28,7 +28,7 @@ use crate::threading::{sanitize_threads, Threading};
 
 mod memlimit;
 
-pub use memlimit::{default_mt_memlimit, MemlimitAdjustment};
+pub use memlimit::{default_mt_memlimit, total_ram, MemlimitAdjustment};
 
 const DEFAULT_INPUT_BUFFER: usize = 64 * 1024;
 const DEFAULT_OUTPUT_BUFFER: usize = 64 * 1024;
@@ -40,6 +40,8 @@ pub struct CompressionOptions {
     /// Integrity check, or `None` to use the default of the output format.
     check: Option<IntegrityCheck>,
     threads: Threading,
+    /// Whether the `.xz` encoder is multi-threaded even with one thread.
+    force_mt: bool,
     block_size: Option<NonZeroU64>,
     timeout: Option<Duration>,
     abort_check: Option<AbortCheck>,
@@ -58,6 +60,7 @@ impl Default for CompressionOptions {
             level: Compression::Level6,
             check: None,
             threads: Threading::Auto,
+            force_mt: false,
             block_size: None,
             timeout: None,
             abort_check: None,
@@ -225,6 +228,17 @@ impl CompressionOptions {
     #[must_use]
     pub fn with_threads(mut self, threads: Threading) -> Self {
         self.threads = threads;
+        self
+    }
+
+    /// Sets whether the `.xz` encoder is the multi-threaded one even if only one thread is
+    /// used (default `false`), like with `xz --threads=+1`.
+    ///
+    /// The multi-threaded encoder splits the input into blocks, so its output differs from
+    /// that of the single-threaded encoder.
+    #[must_use]
+    pub fn with_force_mt(mut self, force_mt: bool) -> Self {
+        self.force_mt = force_mt;
         self
     }
 
@@ -910,6 +924,19 @@ mod tests {
         options
             .build_encoder()
             .expect("single-threaded encoder should build successfully");
+    }
+
+    /// Test that forcing the multi-threaded encoder selects it with one thread.
+    #[test]
+    fn compression_force_mt_uses_mt_encoder_with_one_thread() {
+        let options = CompressionOptions::default().with_threads(Threading::Exact(1));
+        assert_eq!(options.xz_setup().unwrap().threads, None);
+
+        let options = options.with_force_mt(true);
+        assert_eq!(options.xz_setup().unwrap().threads, Some(1));
+        options
+            .build_encoder()
+            .expect("multi-threaded encoder with one thread should build successfully");
     }
 
     /// Test that auto-threading compression builds successfully.

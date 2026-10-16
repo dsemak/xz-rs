@@ -372,3 +372,190 @@ add_test!(
         assert!(output.stdout_raw == data);
     }
 );
+
+// Test that memory usage limits are accepted as a percentage of the physical memory, as
+// `max`, and with every spelling of the multiplier suffixes that upstream accepts.
+add_test!(limits_accept_upstream_syntax, async {
+    let mut fixture = Fixture::with_file("input", b"");
+    let data = generated_text();
+    let compressed = compress_with(&mut fixture, &["-T1", "-6", "-c"], &data).await;
+
+    for limit in [
+        "30%",
+        "100%",
+        "max%",
+        "max",
+        "0",
+        " 1G",
+        "5Gi",
+        "1GB",
+        "1gB",
+        "1048576kB",
+        "1048576Ki",
+        "1024Mi",
+        "1024MiB",
+    ] {
+        for option in ["-M", "--memlimit", "--memlimit-compress"] {
+            let output = fixture
+                .run_cargo_like_upstream("xz", &["-T1", "-6", option, limit, "-c"], &data)
+                .await;
+            assert!(
+                output.status.success(),
+                "{option} {limit:?}: {}",
+                output.stderr
+            );
+            assert!(
+                output.stderr.is_empty(),
+                "{option} {limit:?}: {}",
+                output.stderr
+            );
+            assert!(output.stdout_raw == compressed, "{option} {limit:?}");
+        }
+        for option in ["--memlimit-decompress", "--memlimit-mt-decompress"] {
+            let output = fixture
+                .run_cargo_like_upstream("xz", &["-dc", option, limit], &compressed)
+                .await;
+            assert!(
+                output.status.success(),
+                "{option} {limit:?}: {}",
+                output.stderr
+            );
+            assert!(output.stdout_raw == data, "{option} {limit:?}");
+        }
+    }
+});
+
+// Test that a limit given as a percentage of the physical memory takes effect: like
+// upstream, a small percentage makes `-9e` reduce the dictionary size to the limit, which the
+// warning reports in mebibytes.
+add_test!(percentage_limit_adjusts_settings_like_upstream, async {
+    let mut fixture = Fixture::with_file("input", b"");
+
+    for option in ["-M", "--memlimit-compress"] {
+        let output = fixture
+            .run_cargo_like_upstream("xz", &["-T1", "-9e", option, "1%", "-c"], &generated_text())
+            .await;
+        assert!(output.status.success(), "{option}: {}", output.stderr);
+    }
+});
+
+// Test that invalid memory usage limits and numbers of threads are reported like upstream,
+// with the exit status 1, before anything is processed.
+add_test!(invalid_limits_are_reported_like_upstream, async {
+    const SUFFIXES: &str = "xz: Valid suffixes are 'KiB' (2^10), 'MiB' (2^20), and 'GiB' (2^30).\n";
+
+    let mut fixture = Fixture::with_file("input", b"");
+    let not_integer =
+        |value: &str| format!("xz: {value}: Value is not a non-negative decimal integer\n");
+    let out_of_range = |name: &str, max: &str| {
+        format!("xz: Value of the option '{name}' must be in the range {max}\n")
+    };
+
+    for (args, expected) in [
+        (&["-M", "bogus"][..], not_integer("bogus")),
+        (&["-M", "-1"], not_integer("-1")),
+        (&["--memlimit", ""], not_integer("")),
+        (&["--memory=abc%"], not_integer("abc")),
+        (
+            &["-M", "5T"],
+            format!("xz: T: Invalid multiplier suffix\n{SUFFIXES}"),
+        ),
+        (
+            &["--memlimit-compress=5Kib"],
+            format!("xz: Kib: Invalid multiplier suffix\n{SUFFIXES}"),
+        ),
+        (
+            &["-M", "18446744073709551616"],
+            out_of_range("memlimit", "[0, 18446744073709551615]"),
+        ),
+        (
+            &["-M", "17179869184G"],
+            out_of_range("memlimit", "[0, 18446744073709551615]"),
+        ),
+        (&["-M", "0%"], out_of_range("memlimit%", "[1, 100]")),
+        (
+            &["--memlimit-compress=7K%"],
+            out_of_range("memlimit-compress%", "[1, 100]"),
+        ),
+        (
+            &["--memlimit-decompress=101%"],
+            out_of_range("memlimit-decompress%", "[1, 100]"),
+        ),
+        (
+            &["--memlimit-mt-decompress=0%"],
+            out_of_range("memlimit-mt-decompress%", "[1, 100]"),
+        ),
+        (&["-T", "16385"], out_of_range("threads", "[0, 16384]")),
+        (&["--threads=17K"], out_of_range("threads", "[0, 16384]")),
+        (&["-T", "++1"], not_integer("+1")),
+        (&["-T", "-1"], not_integer("-1")),
+    ] {
+        let output = fixture
+            .run_cargo_like_upstream("xz", &[args, &["-c"]].concat(), &generated_text())
+            .await;
+        assert_eq!(output.status.code(), Some(1), "{args:?}");
+        assert!(output.stdout_raw.is_empty(), "{args:?}");
+        assert_eq!(output.stderr, expected, "{args:?}");
+    }
+});
+
+// Test that the number of threads accepts a leading `+`, `max` and multiplier suffixes like
+// upstream.
+add_test!(threads_accept_upstream_syntax, async {
+    let mut fixture = Fixture::with_file("input", b"");
+    let data = generated_text();
+
+    for threads in ["0", "+0", "2", "+2", "max", "+max", "16K", " 3"] {
+        let output =
+            run_xz_like_upstream_if_multithreaded(&mut fixture, &["-T", threads, "-c"], &data)
+                .await;
+        assert!(output.status.success(), "{threads:?}: {}", output.stderr);
+        let output = fixture
+            .run_with_stdin_raw(BinaryType::cargo("xz"), &["-dc"], &output.stdout_raw)
+            .await;
+        assert!(output.stdout_raw == data, "{threads:?}");
+    }
+});
+
+// Test that `-T+1` uses the multi-threaded encoder with one thread like upstream, which makes
+// the output differ from that of `-T1`.
+add_test!(threads_plus_one_uses_multithreaded_encoder, async {
+    let mut fixture = Fixture::with_file("input", b"");
+    let data = generated_text();
+
+    let single = fixture
+        .run_cargo_like_upstream("xz", &["-T1", "-c"], &data)
+        .await;
+    assert!(single.status.success(), "{}", single.stderr);
+    for args in [&["-T", "+1"][..], &["--threads=+1"], &["-T+1"]] {
+        let output = fixture
+            .run_cargo_like_upstream("xz", &[args, &["-c"]].concat(), &data)
+            .await;
+        assert!(output.status.success(), "{args:?}: {}", output.stderr);
+        assert!(output.stdout_raw != single.stdout_raw, "{args:?}");
+        let decompressed = fixture
+            .run_with_stdin_raw(BinaryType::cargo("xz"), &["-dc"], &output.stdout_raw)
+            .await;
+        assert!(decompressed.stdout_raw == data, "{args:?}");
+    }
+
+    // The multi-threaded encoder needs more memory, so a limit that only the single-threaded
+    // one meets makes it switch to the latter, or fail with `--no-adjust`.
+    let output = fixture
+        .run_cargo_like_upstream("xz", &["-T+1", "-9", "--memlimit=700MiB", "-c"], &data)
+        .await;
+    assert!(output.status.success(), "{}", output.stderr);
+    assert_eq!(
+        output.stderr,
+        "xz: Switching to single-threaded mode to not exceed the memory usage limit of 700 MiB\n"
+    );
+    let output = fixture
+        .run_cargo_like_upstream(
+            "xz",
+            &["-T+1", "-9", "--no-adjust", "--memlimit=700MiB", "-c"],
+            &data,
+        )
+        .await;
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout_raw.is_empty());
+});

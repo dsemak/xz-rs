@@ -47,8 +47,11 @@ pub struct CliConfig {
     pub no_warn: bool,
     /// Compression level (0-9)
     pub level: Option<u32>,
-    /// Number of threads to use
-    pub threads: Option<usize>,
+    /// Number of threads to use (`--threads`), where zero means as many as there are
+    /// processors
+    pub threads: Option<u32>,
+    /// Use the multi-threaded `.xz` encoder even with one thread (`--threads=+1`)
+    pub force_mt: bool,
     /// Memory limit for compression compatibility flags.
     pub compression_memory_limit: Option<u64>,
     /// Memory limit for decompression
@@ -103,6 +106,7 @@ impl Default for CliConfig {
             no_warn: false,
             level: None,
             threads: None,
+            force_mt: false,
             compression_memory_limit: None,
             memory_limit: None,
             mt_memory_limit: None,

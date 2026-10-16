@@ -373,24 +373,23 @@ fn apply_filters_override(
 
 /// Apply `--threads` to compression options when supported by the container format.
 fn apply_threads_for_compression(
-    mut options: CompressionOptions,
+    options: CompressionOptions,
     config: &CliConfig,
     encode_format: EncodeFormat,
-) -> Result<CompressionOptions> {
+) -> CompressionOptions {
     let Some(threads) = config.threads else {
-        return Ok(options);
+        return options;
     };
 
     if matches!(encode_format, EncodeFormat::Lzma | EncodeFormat::Raw) {
         // `.lzma` is always single-threaded. Keep CLI compatibility by accepting `--threads`
         // but ignoring it for these single-threaded formats.
-        return Ok(options);
+        return options;
     }
 
-    let thread_count = u32::try_from(threads)
-        .map_err(|_| DiagnosticCause::from(Error::InvalidThreadCount { count: threads }))?;
-    options = options.with_threads(xz_core::Threading::Exact(thread_count));
-    Ok(options)
+    options
+        .with_threads(xz_core::Threading::Exact(threads))
+        .with_force_mt(config.force_mt)
 }
 
 /// Returns the memory usage limit for compression, or `None` if it is not limited.
@@ -429,7 +428,11 @@ fn build_compression_options(config: &CliConfig) -> Result<CompressionOptions> {
     let options = apply_lzma1_overrides(options, config, encode_format, compression_level)?;
     let options = apply_lzma2_overrides(options, config, encode_format, compression_level)?;
     let options = apply_filters_override(options, config, encode_format, compression_level)?;
-    apply_threads_for_compression(options, config, encode_format)
+    Ok(apply_threads_for_compression(
+        options,
+        config,
+        encode_format,
+    ))
 }
 
 /// Checks the compression settings against the memory usage limit like upstream `xz` does
@@ -655,27 +658,24 @@ fn apply_memlimit(options: DecompressionOptions, config: &CliConfig) -> Decompre
 
 /// Apply `--threads` to decompression options (skipped for LZMA streams).
 fn apply_threads_for_decompression(
-    mut options: DecompressionOptions,
+    options: DecompressionOptions,
     config: &CliConfig,
-) -> Result<DecompressionOptions> {
+) -> DecompressionOptions {
     let Some(threads) = config.threads else {
-        return Ok(options);
+        return options;
     };
 
     if config.format == xz_core::config::DecodeMode::Auto {
         // Auto-detect mode cannot use liblzma's multi-threaded decoder. Ignore the
         // CLI thread request here so common `xz -d -T4 file.xz` style invocations
         // keep working instead of failing up front.
-        return Ok(options);
+        return options;
     }
     if config.format == xz_core::config::DecodeMode::Lzma {
-        return Ok(options);
+        return options;
     }
 
-    let thread_count = u32::try_from(threads)
-        .map_err(|_| DiagnosticCause::from(Error::InvalidThreadCount { count: threads }))?;
-    options = options.with_threads(xz_core::Threading::Exact(thread_count));
-    Ok(options)
+    options.with_threads(xz_core::Threading::Exact(threads))
 }
 
 /// Build decoder flags from CLI configuration.
@@ -877,7 +877,7 @@ fn build_decompression_options(
         .with_mode(config.format)
         .with_flags(build_decoder_flags(config))
         .with_unknown_input_policy(unknown_input_policy);
-    let options = apply_threads_for_decompression(options, config)?;
+    let options = apply_threads_for_decompression(options, config);
     let unsupported_checks = Arc::clone(unsupported_checks);
     Ok(
         apply_memlimit(options, config).with_unsupported_check_handler(move |_| {

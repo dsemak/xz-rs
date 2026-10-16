@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use clap::Parser;
 
-use xz_cli::{parse_memory_limit, CliConfig, OperationMode};
+use xz_cli::{CliConfig, Error, LimitArgs, OperationMode};
 
 /// Small .xz decompressor
 ///
@@ -44,13 +44,13 @@ pub struct XzDecOpts {
         long = "memory",
         alias = "memlimit",
         value_name = "LIMIT",
-        value_parser = parse_memory_limit
+        allow_hyphen_values = true
     )]
-    memory: Option<u64>,
+    memory: Option<String>,
 
     /// Suppress errors when specified twice
     #[arg(short = 'q', long = "quiet", action = clap::ArgAction::Count)]
-    quiet: u8,
+    pub quiet: u8,
 
     /// Ignored for xz(1) compatibility. xzdec never uses the exit status 2.
     #[arg(short = 'Q', long = "no-warn")]
@@ -64,8 +64,18 @@ impl XzDecOpts {
     }
 
     /// Build CLI configuration from the parsed options
-    pub fn config(&self) -> CliConfig {
-        CliConfig {
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the memory usage limit is invalid.
+    pub fn config(&self) -> Result<CliConfig, Error> {
+        let limits = LimitArgs {
+            memlimit: self.memory.as_deref(),
+            ..LimitArgs::default()
+        }
+        .parse()?;
+
+        Ok(CliConfig {
             mode: OperationMode::Cat,
             force: false,
             keep: true,
@@ -77,8 +87,9 @@ impl XzDecOpts {
             no_warn: false,
             level: None,
             threads: None,
+            force_mt: false,
             compression_memory_limit: None,
-            memory_limit: self.memory,
+            memory_limit: limits.decompress,
             mt_memory_limit: None,
             extreme: false,
             format: xz_core::config::DecodeMode::Auto,
@@ -99,7 +110,7 @@ impl XzDecOpts {
             // Upstream xzdec leaves recognizing the format to its `.xz` decoder, which needs
             // the whole stream header first.
             report_short_input_truncated: true,
-        }
+        })
     }
 
     /// Files supplied on the command line
@@ -126,12 +137,12 @@ mod tests {
             decompress: false,
             keep: false,
             stdout: false,
-            memory: Some(1024),
+            memory: Some("1024".to_string()),
             quiet: 0,
             no_warn: false,
         };
 
-        let config = opts.config();
+        let config = opts.config().unwrap();
         assert_eq!(config.mode, OperationMode::Cat);
         assert!(config.stdout);
         assert!(config.keep);
@@ -148,7 +159,7 @@ mod tests {
         let opts = XzDecOpts::try_parse_from(["xzdec", "-M", "512K", "input.xz"]).unwrap();
 
         assert_eq!(opts.files(), [PathBuf::from("input.xz")]);
-        assert_eq!(opts.memory, Some(512 * 1024));
+        assert_eq!(opts.config().unwrap().memory_limit, Some(512 * 1024));
         assert!(!opts.is_quiet());
     }
 
@@ -193,6 +204,6 @@ mod tests {
         assert_eq!(opts.files(), [PathBuf::from("input.xz")]);
         assert!(opts.decompress);
         assert!(opts.stdout);
-        assert_eq!(opts.memory, Some(512 * 1024));
+        assert_eq!(opts.config().unwrap().memory_limit, Some(512 * 1024));
     }
 }

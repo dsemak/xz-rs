@@ -218,6 +218,21 @@ pub fn print_usage_error(quiet: u8, diagnostic: &Diagnostic) {
     }
 }
 
+/// Formats an error in the command line arguments for stderr like upstream `xz` reports it:
+/// prefixed with the program name and followed by the additional line of [`Error::detail`],
+/// if any.
+///
+/// # Parameters
+///
+/// - `program`: Program name to prefix the lines with.
+/// - `err`: Error found in the command line arguments.
+pub fn format_option_error(program: &str, err: &(dyn std::error::Error + 'static)) -> String {
+    match err.downcast_ref::<Error>().and_then(Error::detail) {
+        Some(detail) => format!("{program}: {err}\n{program}: {detail}"),
+        None => format!("{program}: {err}"),
+    }
+}
+
 /// Warning conditions for XZ CLI operations.
 ///
 /// These are non-fatal conditions that upstream `xz` typically reports as a
@@ -461,16 +476,30 @@ pub enum Error {
         message: String,
     },
 
-    /// Thread count too large
-    #[error("The number of threads must not exceed {}", u32::MAX)]
-    InvalidThreadCount {
-        /// The invalid thread count
-        count: usize,
+    /// The value of a numeric option doesn't start with a decimal digit
+    #[error("{value}: Value is not a non-negative decimal integer")]
+    NotNonNegativeInteger {
+        /// The value without leading blanks (and the `%` of a percentage)
+        value: String,
     },
 
-    /// Invalid memory limit format
-    #[error("Invalid memory limit: {0}")]
-    InvalidMemoryLimit(String),
+    /// The value of a numeric option has a suffix other than those of KiB, MiB and GiB
+    #[error("{suffix}: Invalid multiplier suffix")]
+    InvalidMultiplierSuffix {
+        /// The suffix following the digits
+        suffix: String,
+    },
+
+    /// The value of a numeric option is out of its range, or too large for a 64-bit integer
+    #[error("Value of the option '{name}' must be in the range [{min}, {max}]")]
+    OptionValueOutOfRange {
+        /// Name of the option, as upstream `xz` reports it
+        name: &'static str,
+        /// The smallest valid value
+        min: u64,
+        /// The largest valid value
+        max: u64,
+    },
 
     /// The memory usage limit is too low for the compression settings, or for the filter
     /// chain of raw decompression
@@ -615,6 +644,9 @@ impl Error {
             Error::ListModeStdinUnsupported
                 | Error::StdinUsedForFileList
                 | Error::RawFormatRequiresSuffix
+                | Error::NotNonNegativeInteger { .. }
+                | Error::InvalidMultiplierSuffix { .. }
+                | Error::OptionValueOutOfRange { .. }
                 | Error::MemlimitTooLow { .. }
                 | Error::CompressedOutputToTerminal
                 | Error::CompressedInputFromTerminal
@@ -640,6 +672,9 @@ impl Error {
                     "{} MiB of memory is required. The limit is {limit}.",
                     round_up_to_mib(*required)
                 ))
+            }
+            Error::InvalidMultiplierSuffix { .. } => {
+                Some("Valid suffixes are 'KiB' (2^10), 'MiB' (2^20), and 'GiB' (2^30).".to_string())
             }
             _ => None,
         }

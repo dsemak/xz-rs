@@ -4,6 +4,7 @@
 //! operations, file I/O handling, and CLI configuration management. It serves as the
 //! primary interface between command-line tools and the core XZ functionality.
 
+mod args;
 mod config;
 mod error;
 mod format;
@@ -18,19 +19,18 @@ mod utils;
 #[cfg(test)]
 mod tests;
 
+pub use args::{LimitArgs, Limits};
 pub use config::{CliConfig, OperationMode, DEFAULT_BUFFER_SIZE, LZMA_EXTENSION, XZ_EXTENSION};
 pub use error::{
-    format_diagnostic_for_stderr, print_usage_error, Diagnostic, DiagnosticCause, Error,
-    ExitStatus, IoErrorNoCode, Report, Result, Severity, Warning,
+    format_diagnostic_for_stderr, format_option_error, print_usage_error, Diagnostic,
+    DiagnosticCause, Error, ExitStatus, IoErrorNoCode, Report, Result, Severity, Warning,
 };
 pub use io::{
     generate_output_filename, has_compression_extension, open_input, open_input_file, open_output,
     validate_suffix,
 };
 pub use operations::{check_compression_settings, compress_file, decompress_file};
-pub use process::{
-    parse_memory_limit, process_file, run_cli, run_cli_with_listed_files, ListedFiles,
-};
+pub use process::{process_file, run_cli, run_cli_with_listed_files, ListedFiles};
 pub use signals::{
     caught_signal, exit_if_signaled, exit_if_terminated_by_signal, inherit_ignored_sigpipe,
     install_signal_handlers, io_aborted, restore_default_sigpipe, shell_exit_status,

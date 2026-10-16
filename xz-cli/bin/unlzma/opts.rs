@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use clap::Parser;
 
-use xz_cli::{parse_memory_limit, validate_suffix, CliConfig, Error, OperationMode};
+use xz_cli::{validate_suffix, CliConfig, Error, LimitArgs, OperationMode};
 
 /// LZMA decompression utility.
 ///
@@ -48,8 +48,13 @@ pub struct UnlzmaOpts {
     test: bool,
 
     /// Use at most this many threads (ignored for .lzma; kept for CLI compatibility)
-    #[arg(short = 'T', long = "threads", value_name = "NUM")]
-    threads: Option<usize>,
+    #[arg(
+        short = 'T',
+        long = "threads",
+        value_name = "NUM",
+        allow_hyphen_values = true
+    )]
+    threads: Option<String>,
 
     /// Memory usage limit for decompression
     #[arg(
@@ -57,9 +62,9 @@ pub struct UnlzmaOpts {
         long = "memory",
         alias = "memlimit",
         value_name = "LIMIT",
-        value_parser = parse_memory_limit
+        allow_hyphen_values = true
     )]
-    memory: Option<u64>,
+    memory: Option<String>,
 
     /// Use custom suffix on compressed files
     #[arg(short = 'S', long = "suffix", value_name = "SUFFIX")]
@@ -84,8 +89,15 @@ impl UnlzmaOpts {
     ///
     /// # Errors
     ///
-    /// Returns an error if `--suffix` is invalid.
+    /// Returns an error if a memory usage limit, the number of threads or `--suffix` is
+    /// invalid.
     pub fn config(&self) -> Result<CliConfig, Error> {
+        let limits = LimitArgs {
+            memlimit: self.memory.as_deref(),
+            threads: self.threads.as_deref(),
+            ..LimitArgs::default()
+        }
+        .parse()?;
         if let Some(suffix) = self.suffix.as_deref() {
             validate_suffix(suffix)?;
         }
@@ -105,10 +117,11 @@ impl UnlzmaOpts {
             quiet: self.quiet,
             no_warn: false,
             level: None,
-            threads: self.threads,
+            threads: limits.threads,
+            force_mt: false,
             compression_memory_limit: None,
-            memory_limit: self.memory,
-            mt_memory_limit: self.memory,
+            memory_limit: limits.decompress,
+            mt_memory_limit: limits.mt_decompress,
             extreme: false,
             format: xz_core::config::DecodeMode::Lzma,
             check: xz_core::options::IntegrityCheck::None,

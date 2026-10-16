@@ -1,5 +1,5 @@
 use crate::add_test;
-use crate::common::{generate_random_data, Fixture};
+use crate::common::{generate_random_data, generated_text, BinaryType, Fixture};
 use crate::KB;
 
 // Test xzdec with files compressed at different levels
@@ -133,4 +133,33 @@ add_test!(memory_limited_compression, async {
     let output = fixture.run_cargo("xzdec", &[&compressed_path]).await;
     assert!(output.status.success());
     assert!(output.stdout_raw == data);
+});
+
+// Test that the memory usage limit, which upstream xzdec doesn't support, is parsed like in
+// upstream xz, including percentages and `max`.
+add_test!(memlimit_is_parsed_like_xz, async {
+    let data = generated_text();
+    let mut fixture = Fixture::with_file("input", b"");
+    let compressed = fixture
+        .run_with_stdin_raw(BinaryType::cargo("xz"), &["-T1", "-c"], &data)
+        .await
+        .stdout_raw;
+
+    for limit in ["50%", "max", "1Gi"] {
+        let output = fixture
+            .run_with_stdin_raw(BinaryType::cargo("xzdec"), &["-M", limit], &compressed)
+            .await;
+        assert!(output.status.success(), "{limit}: {}", output.stderr);
+        assert!(output.stdout_raw == data, "{limit}");
+    }
+
+    let output = fixture
+        .run_with_stdin_raw(BinaryType::cargo("xzdec"), &["-M", "bogus"], &compressed)
+        .await;
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout_raw.is_empty());
+    assert_eq!(
+        output.stderr,
+        "xzdec: bogus: Value is not a non-negative decimal integer\n"
+    );
 });

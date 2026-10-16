@@ -10,13 +10,24 @@ mod opts;
 
 use opts::LzCatOpts;
 
-use xz_cli::{exit_if_signaled, format_diagnostic_for_stderr, install_signal_handlers, run_cli};
+use xz_cli::{
+    exit_if_signaled, format_diagnostic_for_stderr, format_option_error, install_signal_handlers,
+    run_cli,
+};
 
 const PROGRAM_NAME: &str = "lzcat";
 
 fn main() {
     let opts = LzCatOpts::parse();
-    let config = opts.config();
+    let config = match opts.config() {
+        Ok(config) => config,
+        Err(err) => {
+            if opts.quiet < 2 {
+                eprintln!("{}", format_option_error(PROGRAM_NAME, &err));
+            }
+            process::exit(1);
+        }
+    };
     if install_signal_handlers().is_err() {
         if config.quiet < 2 {
             eprintln!("{PROGRAM_NAME}: Cannot establish signal handlers");

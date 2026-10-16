@@ -12,7 +12,8 @@ use opts::LzmaOpts;
 
 use xz_cli::{
     check_compressed_output, check_compression_settings, exit_if_signaled,
-    format_diagnostic_for_stderr, install_signal_handlers, print_usage_error, run_cli, Diagnostic,
+    format_diagnostic_for_stderr, format_option_error, install_signal_handlers, print_usage_error,
+    run_cli, Diagnostic,
 };
 
 const PROGRAM_NAME: &str = "lzma";
@@ -23,7 +24,7 @@ fn main() {
         Ok(config) => config,
         Err(err) => {
             if opts.quiet < 2 {
-                eprintln!("{PROGRAM_NAME}: {err}");
+                eprintln!("{}", format_option_error(PROGRAM_NAME, &err));
             }
             process::exit(1);
         }
