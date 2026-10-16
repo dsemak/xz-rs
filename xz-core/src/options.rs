@@ -8,6 +8,7 @@ use std::time::Duration;
 use lzma_safe::decoder::options::{Flags as DecoderFlags, Options as DecoderMtOptions};
 use lzma_safe::decoder::{Failure, Progress};
 use lzma_safe::encoder::options::{raw_decoder_memusage, Options as EncoderMtOptions};
+use lzma_safe::encoder::Progress as EncoderProgress;
 use lzma_safe::{AloneEncoder, Decoder, Encoder, RawDecoder, RawEncoder, Stream};
 
 pub use lzma_safe::decoder::options::Flags;
@@ -43,6 +44,10 @@ pub struct CompressionOptions {
     /// Whether the `.xz` encoder is multi-threaded even with one thread.
     force_mt: bool,
     block_size: Option<NonZeroU64>,
+    /// Sizes of the Blocks to start, see [`Self::with_block_list`].
+    block_list: Vec<NonZeroU64>,
+    /// Whether a read that times out flushes the encoder, see [`Self::with_flush_on_timeout`].
+    flush_on_timeout: bool,
     timeout: Option<Duration>,
     abort_check: Option<AbortCheck>,
     filters: Vec<FilterConfig>,
@@ -62,6 +67,8 @@ impl Default for CompressionOptions {
             threads: Threading::Auto,
             force_mt: false,
             block_size: None,
+            block_list: Vec::new(),
+            flush_on_timeout: false,
             timeout: None,
             abort_check: None,
             filters: Vec::new(),
@@ -112,28 +119,42 @@ impl fmt::Debug for UnsupportedCheckHandler {
 
 /// Encoder built from [`CompressionOptions`].
 pub(crate) enum BuiltEncoder {
-    Xz(Encoder),
+    Xz {
+        encoder: Encoder,
+        /// Whether this is the multi-threaded encoder
+        multithreaded: bool,
+    },
     Lzma(AloneEncoder),
     Raw(RawEncoder),
 }
 
 impl BuiltEncoder {
+    /// Advances the encoder by one step like [`Encoder::process_with_status`].
+    ///
+    /// Only the `.xz` encoder supports the flushing actions.
     pub(crate) fn process(
         &mut self,
         input: &[u8],
         output: &mut [u8],
         action: lzma_safe::Action,
-    ) -> std::result::Result<(usize, usize), lzma_safe::Error> {
-        match self {
-            BuiltEncoder::Xz(enc) => enc.process(input, output, action),
-            BuiltEncoder::Lzma(enc) => enc.process(input, output, action),
-            BuiltEncoder::Raw(enc) => enc.process(input, output, action),
-        }
+    ) -> std::result::Result<EncoderProgress, lzma_safe::Error> {
+        let (bytes_read, bytes_written) = match self {
+            BuiltEncoder::Xz { encoder, .. } => {
+                return encoder.process_with_status(input, output, action);
+            }
+            BuiltEncoder::Lzma(enc) => enc.process(input, output, action)?,
+            BuiltEncoder::Raw(enc) => enc.process(input, output, action)?,
+        };
+        Ok(EncoderProgress {
+            bytes_read,
+            bytes_written,
+            completed: self.is_finished(),
+        })
     }
 
     pub(crate) fn is_finished(&self) -> bool {
         match self {
-            BuiltEncoder::Xz(enc) => enc.is_finished(),
+            BuiltEncoder::Xz { encoder, .. } => encoder.is_finished(),
             BuiltEncoder::Lzma(enc) => enc.is_finished(),
             BuiltEncoder::Raw(enc) => enc.is_finished(),
         }
@@ -242,19 +263,69 @@ impl CompressionOptions {
         self
     }
 
-    /// Sets a custom block size for multi-threaded compression.
+    /// Sets the size of the Blocks of `.xz` output in bytes of uncompressed data, like
+    /// `xz --block-size`.
     ///
     /// Block size affects both compression ratio and memory usage:
     ///
     /// - Larger blocks: Better compression ratio, more memory usage
     /// - Smaller blocks: Lower memory usage, potentially worse compression
     ///
-    /// If `None` (default), the block size is determined by the compression level.
-    /// This setting only applies to multi-threaded compression.
+    /// The multi-threaded encoder splits the input into Blocks of this size, and the
+    /// single-threaded encoder starts a new Block whenever this much input has been
+    /// compressed into the current one. If `None` (default), the multi-threaded encoder uses
+    /// a size determined by the filter chain, and the single-threaded encoder puts all input
+    /// into one Block unless [`Self::with_block_list`] is used.
     #[must_use]
     pub fn with_block_size(mut self, block_size: Option<NonZeroU64>) -> Self {
         self.block_size = block_size;
         self
+    }
+
+    /// Sets the sizes of the Blocks of `.xz` output in bytes of uncompressed data, like
+    /// `xz --block-list` (default none).
+    ///
+    /// A new Block is started after each of the given sizes in turn, and once the list has
+    /// been used up, after every last size. A size of [`NonZeroU64::MAX`] puts all the rest
+    /// of the input into one Block. Blocks of the single-threaded encoder larger than the
+    /// size set with [`Self::with_block_size`] are split further.
+    ///
+    /// Unless a Block size is set, the Block size of the multi-threaded encoder is reduced to
+    /// the largest size in the list, which saves memory, like upstream `xz` does.
+    #[must_use]
+    pub fn with_block_list(mut self, block_list: Vec<NonZeroU64>) -> Self {
+        self.block_list = block_list;
+        self
+    }
+
+    /// Sets whether a read of the input that fails with the error of
+    /// [`crate::pipeline::FlushTimeout`] flushes the `.xz` encoder instead of failing
+    /// compression (default `false`).
+    ///
+    /// This is how `xz --flush-timeout` is implemented: a reader that times out when no
+    /// input has arrived for a while makes all the input read so far get compressed and
+    /// written to the writer, which is then flushed, so that the output can be decompressed
+    /// up to that point. Reading then continues.
+    ///
+    /// The multi-threaded encoder can't flush, so the single-threaded one is used. Flushing
+    /// also requires that all filters in the chain support it, which only LZMA2 and Delta
+    /// do.
+    #[must_use]
+    pub fn with_flush_on_timeout(mut self, flush_on_timeout: bool) -> Self {
+        self.flush_on_timeout = flush_on_timeout;
+        self
+    }
+
+    /// Returns the Block size set with [`Self::with_block_size`] and the list set with
+    /// [`Self::with_block_list`].
+    pub(crate) fn block_sizes(&self) -> (Option<NonZeroU64>, &[NonZeroU64]) {
+        (self.block_size, &self.block_list)
+    }
+
+    /// Returns `true` if a read that times out flushes the encoder (see
+    /// [`Self::with_flush_on_timeout`]).
+    pub(crate) fn flushes_on_timeout(&self) -> bool {
+        self.flush_on_timeout
     }
 
     /// Sets a timeout for multi-threaded compression operations.
@@ -322,8 +393,7 @@ impl CompressionOptions {
     /// encoder is used instead, and if that is not enough either, the dictionary size of the
     /// LZMA1 or LZMA2 filter is reduced. Both of these change the compressed output, so they
     /// can be disabled with [`Self::with_auto_adjust`]. The single-threaded encoder ignores
-    /// the block size and timeout settings. With [`EncodeFormat::Raw`], the settings are
-    /// never adjusted.
+    /// the timeout setting. With [`EncodeFormat::Raw`], the settings are never adjusted.
     ///
     /// If `None` (default), the memory usage isn't limited, except that with
     /// [`Threading::Auto`] the number of threads is reduced to keep the memory usage of the
@@ -368,22 +438,27 @@ impl CompressionOptions {
 
     pub(crate) fn build_encoder(&self) -> Result<BuiltEncoder> {
         match self.format {
-            EncodeFormat::Xz => self.build_xz_encoder().map(BuiltEncoder::Xz),
+            EncodeFormat::Xz => self.build_xz_encoder(),
             EncodeFormat::Lzma => self.build_lzma_encoder().map(BuiltEncoder::Lzma),
             EncodeFormat::Raw => self.build_raw_encoder().map(BuiltEncoder::Raw),
         }
     }
 
-    fn build_xz_encoder(&self) -> Result<Encoder> {
+    fn build_xz_encoder(&self) -> Result<BuiltEncoder> {
         let setup = self.xz_setup()?;
         let stream = Stream::default();
 
+        let multithreaded = setup.threads.is_some();
         let result = match (setup.threads, setup.filters) {
             (Some(threads), _) => Encoder::new_mt(self.mt_options(threads), stream),
             (None, Some(filters)) => Encoder::new_with_filters(filters, self.xz_check(), stream),
             (None, None) => Encoder::new(self.level, self.xz_check(), stream),
         };
-        result.map_err(Error::from)
+        let encoder = result.map_err(Error::from)?;
+        Ok(BuiltEncoder::Xz {
+            encoder,
+            multithreaded,
+        })
     }
 
     /// Returns the integrity check of the `.xz` encoder.
@@ -414,8 +489,8 @@ impl CompressionOptions {
             .with_check(self.xz_check())
             .with_threads(threads);
 
-        if let Some(block) = self.block_size {
-            options = options.with_block_size(block.get());
+        if let Some(block_size) = self.mt_block_size() {
+            options = options.with_block_size(block_size);
         }
 
         if let Some(timeout) = self.timeout {
@@ -427,6 +502,26 @@ impl CompressionOptions {
         }
 
         options
+    }
+
+    /// Returns the Block size of the multi-threaded encoder, or `None` for the default.
+    ///
+    /// Without an explicit Block size, the default one is reduced to the largest size in
+    /// the Block list like upstream `xz` does, since larger Blocks would only waste memory.
+    fn mt_block_size(&self) -> Option<u64> {
+        if let Some(block_size) = self.block_size {
+            return Some(block_size.get());
+        }
+
+        let largest = self.block_list.iter().max()?.get();
+        let filters = if self.filters.is_empty() {
+            memlimit::preset_filters(self.level).ok()?
+        } else {
+            self.filters.clone()
+        };
+        // Invalid filter chains are reported when the encoder is initialized.
+        let default = lzma_safe::encoder::options::mt_block_size(&filters)?;
+        (default > largest).then_some(largest)
     }
 
     fn build_lzma_encoder(&self) -> Result<AloneEncoder> {
@@ -443,9 +538,14 @@ impl CompressionOptions {
                 });
             }
         }
-        if self.block_size.is_some() {
+        if self.block_size.is_some() || !self.block_list.is_empty() {
             return Err(Error::InvalidOption(
                 "block size is not supported in .lzma format".into(),
+            ));
+        }
+        if self.flush_on_timeout {
+            return Err(Error::InvalidOption(
+                "flushing is not supported in .lzma format".into(),
             ));
         }
         if self.timeout.is_some() {
@@ -484,7 +584,7 @@ impl CompressionOptions {
                 ));
             }
         }
-        if self.block_size.is_some() {
+        if self.block_size.is_some() || !self.block_list.is_empty() {
             return Err(Error::InvalidOption(
                 "block size is not supported in raw format".into(),
             ));
@@ -499,8 +599,15 @@ impl CompressionOptions {
                 "custom filter chains are not supported in raw format".into(),
             ));
         }
+        let lzma1 = self.raw_lzma1_options()?;
+        // The raw encoder supports only the LZMA1 filter, which can't flush.
+        if self.flush_on_timeout {
+            return Err(Error::InvalidOption(
+                "flushing is not supported by the LZMA1 filter".into(),
+            ));
+        }
 
-        let (options, _) = self.fit_lzma1_to_memlimit(self.raw_lzma1_options()?, false)?;
+        let (options, _) = self.fit_lzma1_to_memlimit(lzma1, false)?;
         RawEncoder::new_lzma1(options, Stream::default()).map_err(Error::from)
     }
 
@@ -1030,6 +1137,67 @@ mod tests {
         // Should not fail validation
         let result = options.build_decoder();
         assert!(result.is_ok() || matches!(result, Err(Error::ThreadingUnsupported { .. })));
+    }
+
+    /// Test that the Block size of the multi-threaded encoder is reduced to the largest size
+    /// in the Block list unless a Block size is set.
+    #[test]
+    fn mt_block_size_is_reduced_to_largest_block_list_size() {
+        let mib = NonZeroU64::new(1 << 20).unwrap();
+        let options = CompressionOptions::default().with_level(Compression::Level1);
+        assert_eq!(options.mt_options(2).block_size, 0);
+
+        let options = options.with_block_list(vec![NonZeroU64::MIN, mib, NonZeroU64::MIN]);
+        assert_eq!(options.mt_options(2).block_size, 1 << 20);
+
+        // Larger sizes than the default, including the rest of the input, keep the default.
+        let unlimited = options.clone().with_block_list(vec![mib, NonZeroU64::MAX]);
+        assert_eq!(unlimited.mt_options(2).block_size, 0);
+
+        let options = options.with_block_size(NonZeroU64::new(5 << 20));
+        assert_eq!(options.mt_options(2).block_size, 5 << 20);
+    }
+
+    /// Test that the `.lzma` and raw formats reject the options that only `.xz` supports.
+    #[test]
+    fn lzma_and_raw_formats_reject_block_list_and_flushing() {
+        let lzma1 = lzma1::Lzma1Options::from_preset(Compression::Level1).unwrap();
+        for format in [EncodeFormat::Lzma, EncodeFormat::Raw] {
+            let options = CompressionOptions::default()
+                .with_format(format)
+                .with_lzma1_options(Some(lzma1.clone()));
+            assert!(options.build_encoder().is_ok(), "{format:?}");
+
+            let list = options.clone().with_block_list(vec![NonZeroU64::MIN]);
+            assert!(
+                matches!(list.build_encoder(), Err(Error::InvalidOption(_))),
+                "{format:?}"
+            );
+            let flushing = options.with_flush_on_timeout(true);
+            assert!(
+                matches!(flushing.build_encoder(), Err(Error::InvalidOption(_))),
+                "{format:?}"
+            );
+        }
+    }
+
+    /// Test that the single-threaded encoder is used when it must be able to flush, as the
+    /// multi-threaded one can't.
+    #[test]
+    fn flushing_selects_single_threaded_encoder() {
+        let options = CompressionOptions::default()
+            .with_level(Compression::Level1)
+            .with_threads(Threading::Exact(2))
+            .with_force_mt(true);
+        assert_eq!(options.xz_setup().unwrap().threads, Some(2));
+        assert_eq!(
+            options
+                .with_flush_on_timeout(true)
+                .xz_setup()
+                .unwrap()
+                .threads,
+            None
+        );
     }
 
     /// Test that LZMA mode rejects multi-threading.

@@ -23,7 +23,22 @@ const PROGRAM_NAME: &str = "xz";
 fn main() {
     let opts = XzOpts::parse();
 
-    let config = match opts.config() {
+    let config = opts.config();
+
+    // Like upstream, this is reported once the options have been parsed, before the
+    // configuration is checked any further.
+    let options_parsed = match &config {
+        Ok(_) => true,
+        Err(err) => matches!(
+            err.downcast_ref::<Error>(),
+            Some(Error::RawFormatRequiresSuffix)
+        ),
+    };
+    if options_parsed && opts.block_list_ignored() && opts.quiet == 0 {
+        eprintln!("{PROGRAM_NAME}: --block-list is ignored unless compressing to the .xz format");
+    }
+
+    let config = match config {
         Ok(config) => config,
         Err(err) => {
             // Match upstream `xz`: `-qq` suppresses runtime error messages but does

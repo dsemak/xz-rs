@@ -11,6 +11,8 @@ use crate::config::{CliConfig, OperationMode, DEFAULT_BUFFER_SIZE, LZMA_EXTENSIO
 use crate::error::{DiagnosticCause, Error, IoErrorNoCode, Result, Warning};
 use crate::signals::AbortOnSignal;
 
+#[cfg(unix)]
+mod flush_timeout;
 mod output_file;
 mod sparse_writer;
 
@@ -258,6 +260,54 @@ pub(crate) fn open_stdin() -> Box<dyn io::Read> {
         DEFAULT_BUFFER_SIZE,
         AbortOnSignal::new(io::stdin()),
     ))
+}
+
+/// Returns a buffered reader of the input `file` opened with [`open_input_file`], or of
+/// stdin if `None`, for processing it with `config`.
+///
+/// Reading fails once a signal that aborts the operation has been caught (see
+/// [`crate::install_signal_handlers`]). When compressing with `--flush-timeout`, reading also
+/// times out like in upstream `xz`, so that the compressed data is flushed (see
+/// [`flush_timeout::FlushTimeoutReader`]). Like in upstream, this isn't supported on
+/// Windows.
+///
+/// # Errors
+///
+/// Returns an error if stdin cannot be duplicated for reading it with a timeout.
+pub(crate) fn input_reader(file: Option<File>, config: &CliConfig) -> Result<Box<dyn io::Read>> {
+    #[cfg(unix)]
+    if let Some(timeout) = config
+        .flush_timeout
+        .filter(|_| config.mode == OperationMode::Compress)
+    {
+        use std::os::fd::AsFd;
+
+        // Standard input is read directly instead of through its buffer, so that waiting for
+        // more input doesn't miss input that has been buffered.
+        let file = match file {
+            Some(file) => file,
+            None => File::from(io::stdin().as_fd().try_clone_to_owned().map_err(|source| {
+                DiagnosticCause::from(Error::ReadInput {
+                    source: IoErrorNoCode::new(source),
+                })
+            })?),
+        };
+        return Ok(Box::new(io::BufReader::with_capacity(
+            DEFAULT_BUFFER_SIZE,
+            AbortOnSignal::new(flush_timeout::FlushTimeoutReader::new(file, timeout)),
+        )));
+    }
+    // Like in upstream, reading never times out elsewhere.
+    #[cfg(not(unix))]
+    let _ = config;
+
+    Ok(match file {
+        Some(file) => Box::new(io::BufReader::with_capacity(
+            DEFAULT_BUFFER_SIZE,
+            AbortOnSignal::new(file),
+        )),
+        None => open_stdin(),
+    })
 }
 
 /// Opens a named input file, rejecting inputs that upstream xz skips.

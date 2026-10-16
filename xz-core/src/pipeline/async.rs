@@ -30,6 +30,7 @@ use crate::io::read_retrying_async;
 use crate::options::{CompressionOptions, DecompressionOptions};
 
 use super::decode::{passthrough_async, probe_async, DecoderSession, PrefixedAsyncReader};
+use super::encode::FlushTimeout;
 use super::sync::{compress, decompress_stream};
 
 /// Number of output chunks that the coder can produce before it waits for the writer.
@@ -159,6 +160,8 @@ fn decompression_coder(
 enum Request {
     /// Write the whole chunk.
     Write(Vec<u8>),
+    /// Flush the writer.
+    Flush,
     /// Read into the buffer, up to its length, and send it back truncated to the bytes
     /// read. An empty buffer means the end of the input.
     Read(Vec<u8>),
@@ -171,7 +174,9 @@ enum Request {
 /// written before it gets more input, like in the synchronous pipeline. Serving stops at
 /// the first I/O error, which is returned without waiting for `coder`: its next read or
 /// write then fails, as it does when the returned future is dropped, and `coder` is
-/// dropped on its thread.
+/// dropped on its thread. Only a read that fails with the error of [`FlushTimeout`] is
+/// passed on to `coder` instead, which may flush its output then (see
+/// [`CompressionOptions::with_flush_on_timeout`]).
 ///
 /// # Errors
 ///
@@ -211,12 +216,17 @@ where
     while let Some(request) = request_rx.recv().await {
         match request {
             Request::Write(chunk) => writer.write_all(&chunk).await.map_err(Error::Write)?,
+            Request::Flush => writer.flush().await.map_err(Error::Write)?,
             Request::Read(mut buffer) => {
-                let read = read_retrying_async(&mut reader, &mut buffer)
-                    .await
-                    .map_err(Error::Read)?;
-                buffer.truncate(read);
-                if input_tx.send(buffer).await.is_err() {
+                let input = match read_retrying_async(&mut reader, &mut buffer).await {
+                    Ok(read) => {
+                        buffer.truncate(read);
+                        Ok(buffer)
+                    }
+                    Err(err) if FlushTimeout::is(&err) => Err(err),
+                    Err(err) => return Err(Error::Read(err)),
+                };
+                if input_tx.send(input).await.is_err() {
                     break;
                 }
             }
@@ -245,7 +255,7 @@ where
 /// Input of a coder running on its own thread, read by the task that owns the reader.
 struct ChannelReader {
     requests: mpsc::Sender<Request>,
-    input: mpsc::Receiver<Vec<u8>>,
+    input: mpsc::Receiver<io::Result<Vec<u8>>>,
     /// Buffer of the previous read, reused by the next one.
     buffer: Vec<u8>,
 }
@@ -260,7 +270,7 @@ impl io::Read for ChannelReader {
             .blocking_send(Request::Read(buffer))
             .map_err(|_| disconnected())?;
 
-        let buffer = self.input.blocking_recv().ok_or_else(disconnected)?;
+        let buffer = self.input.blocking_recv().ok_or_else(disconnected)??;
         let read = buffer.len();
         buf[..read].copy_from_slice(&buffer);
         self.buffer = buffer;
@@ -281,9 +291,10 @@ impl io::Write for ChannelWriter {
         Ok(buf.len())
     }
 
-    /// Does nothing: the task that owns the writer flushes it once the coder has returned.
     fn flush(&mut self) -> io::Result<()> {
-        Ok(())
+        self.requests
+            .blocking_send(Request::Flush)
+            .map_err(|_| disconnected())
     }
 }
 
@@ -606,6 +617,116 @@ mod tests {
             .await
             .unwrap();
         assert!(decompressed == SAMPLE);
+    });
+
+    /// A reader of chunks of data, where `None` is a read that fails with `timeout_error`.
+    struct TimingOutReader {
+        chunks: std::collections::VecDeque<Option<&'static [u8]>>,
+        timeout_error: fn() -> io::Error,
+    }
+
+    impl AsyncRead for TimingOutReader {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Poll::Ready(match self.chunks.pop_front() {
+                Some(Some(chunk)) => {
+                    buf.put_slice(chunk);
+                    Ok(())
+                }
+                Some(None) => Err((self.timeout_error)()),
+                None => Ok(()),
+            })
+        }
+    }
+
+    /// A writer that records how much had been written whenever it was flushed.
+    #[derive(Default)]
+    struct FlushRecorder {
+        data: Vec<u8>,
+        flushes: Vec<usize>,
+    }
+
+    impl AsyncWrite for FlushRecorder {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            self.data.extend_from_slice(buf);
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            let len = self.data.len();
+            self.flushes.push(len);
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    // Test that a read that times out flushes the encoder and the writer when enabled, so
+    // that the input read before can be decompressed from the output written up to the
+    // first flush.
+    async_test!(read_timeout_flushes_encoder, {
+        let first = &SAMPLE[..20];
+        let options = CompressionOptions::default()
+            .with_level(Compression::Level1)
+            .with_flush_on_timeout(true);
+        let reader = TimingOutReader {
+            chunks: [Some(first), None, Some(&SAMPLE[20..])].into(),
+            timeout_error: FlushTimeout::error,
+        };
+        let mut writer = FlushRecorder::default();
+        let summary = compress_async(reader, &mut writer, &options).await.unwrap();
+        assert_eq!(summary.bytes_read, SAMPLE.len() as u64);
+
+        let flushed = &writer.data[..writer.flushes[0]];
+        let mut decoder = lzma_safe::Stream::default()
+            .decoder(u64::MAX, Flags::empty())
+            .unwrap();
+        let mut decoded = vec![0; SAMPLE.len()];
+        let (read, written) = decoder
+            .process(flushed, &mut decoded, lzma_safe::Action::Run)
+            .unwrap();
+        assert_eq!(read, flushed.len());
+        assert_eq!(&decoded[..written], first);
+
+        let mut decompressed = Vec::new();
+        let options = DecompressionOptions::default();
+        decompress_async(writer.data.as_slice(), &mut decompressed, &options)
+            .await
+            .unwrap();
+        assert_eq!(decompressed, SAMPLE);
+    });
+
+    // Test that a read that times out fails compression unless flushing is enabled, and that
+    // a read error of kind `TimedOut` other than `FlushTimeout`, such as one of the operating
+    // system, always does.
+    async_test!(read_timeout_fails_without_flushing, {
+        let os_timeout = || io::Error::from(io::ErrorKind::TimedOut);
+        for (flush_on_timeout, timeout_error) in [
+            (false, FlushTimeout::error as fn() -> io::Error),
+            (true, os_timeout),
+        ] {
+            let reader = TimingOutReader {
+                chunks: [Some(SAMPLE), None].into(),
+                timeout_error,
+            };
+            let options = CompressionOptions::default().with_flush_on_timeout(flush_on_timeout);
+            let err = compress_async(reader, Vec::new(), &options)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(&err, Error::Read(err) if err.kind() == io::ErrorKind::TimedOut),
+                "{err:?}"
+            );
+        }
     });
 
     // Test that the multithreaded encoder keeps all input when its timeout expires.

@@ -1,5 +1,8 @@
 //! Parsing of the values of numeric command line options like upstream `xz`.
 
+use std::num::NonZeroU64;
+use std::time::Duration;
+
 use xz_core::options::total_ram;
 
 use crate::error::Error;
@@ -183,6 +186,106 @@ fn parse_threads(value: &str) -> Result<Threads, Error> {
         count,
         force_mt: plus && count == 1,
     })
+}
+
+/// Largest Block size accepted by `--block-size`, the largest value of a variable-length
+/// integer in the `.xz` format (`LZMA_VLI_MAX`).
+const MAX_BLOCK_SIZE: u64 = i64::MAX as u64;
+
+/// Parses the value of `--block-size` like upstream `xz`.
+///
+/// The value is a number of bytes in the range 0 to 2^63 - 1 as accepted by
+/// [`str_to_uint64`], where zero means the default.
+///
+/// # Returns
+///
+/// The Block size, or `None` for the default.
+///
+/// # Errors
+///
+/// Returns an error worded like upstream if the value is not a valid Block size.
+pub fn parse_block_size(value: &str) -> Result<Option<NonZeroU64>, Error> {
+    str_to_uint64("block-size", value, 0, MAX_BLOCK_SIZE).map(NonZeroU64::new)
+}
+
+/// An element of the value of `--block-list`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BlockListEntry {
+    /// Number of the filter chain of the Block in the range 0-9, where 0 is the default
+    /// filter chain
+    pub chain: u32,
+    /// Uncompressed size of the Block in bytes, where [`NonZeroU64::MAX`] means all the rest
+    /// of the input
+    pub size: NonZeroU64,
+}
+
+/// Parses the value of `--block-list` like upstream `parse_block_list()`.
+///
+/// The value is a comma-separated list of Block sizes as accepted by [`str_to_uint64`],
+/// each optionally preceded by the number of its filter chain and a colon, such as `2:1MiB`.
+/// An empty element repeats the previous one, and only the last element may be zero, which
+/// means that the rest of the input goes into one Block.
+///
+/// # Errors
+///
+/// Returns an error worded like upstream if the value is not a valid list.
+pub fn parse_block_list(value: &str) -> Result<Vec<BlockListEntry>, Error> {
+    let invalid = || Error::InvalidBlockList {
+        value: value.to_string(),
+    };
+    if value.is_empty() || value.starts_with(',') {
+        return Err(invalid());
+    }
+
+    let count = value.split(',').count();
+    let mut list: Vec<BlockListEntry> = Vec::with_capacity(count);
+    for (index, element) in value.split(',').enumerate() {
+        let (chain, size) = match element.as_bytes() {
+            [digit @ b'0'..=b'9', b':', ..] => (Some(*digit), &element[2..]),
+            _ => (None, element),
+        };
+
+        let entry = match (chain, size) {
+            (Some(digit), "") => {
+                return Err(Error::BlockListSizeMissing {
+                    chain: char::from(digit),
+                });
+            }
+            // The first element is not empty, so there is a previous one to repeat.
+            (None, "") => *list.last().ok_or_else(invalid)?,
+            (chain, size) => {
+                let size = str_to_uint64("block-list", size, 0, u64::MAX)?;
+                let size = match NonZeroU64::new(size) {
+                    Some(size) => size,
+                    None if index + 1 == count => NonZeroU64::MAX,
+                    None => return Err(Error::BlockListZeroNotLast),
+                };
+                BlockListEntry {
+                    chain: chain.map_or(0, |digit| u32::from(digit - b'0')),
+                    size,
+                }
+            }
+        };
+        list.push(entry);
+    }
+    Ok(list)
+}
+
+/// Parses the value of `--flush-timeout` like upstream `xz`.
+///
+/// The value is a number of milliseconds as accepted by [`str_to_uint64`], where zero
+/// disables the timeout.
+///
+/// # Returns
+///
+/// The timeout, or `None` if it is disabled.
+///
+/// # Errors
+///
+/// Returns an error worded like upstream if the value is not a valid number.
+pub fn parse_flush_timeout(value: &str) -> Result<Option<Duration>, Error> {
+    let millis = str_to_uint64("flush-timeout", value, 0, u64::MAX)?;
+    Ok((millis != 0).then(|| Duration::from_millis(millis)))
 }
 
 /// Parses a non-negative decimal integer with an optional binary multiplier suffix like
@@ -532,5 +635,101 @@ mod tests {
             16 * GIB
         };
         assert_eq!(cap_compress_limit(16 * GIB), expected);
+    }
+
+    /// Returns the entry of `--block-list` for a Block of `size` bytes with filter chain
+    /// `chain`.
+    fn entry(chain: u32, size: u64) -> BlockListEntry {
+        BlockListEntry {
+            chain,
+            size: NonZeroU64::new(size).unwrap(),
+        }
+    }
+
+    /// Test sizes with suffixes and filter chain numbers, repeated empty elements and a
+    /// final zero, which means the rest of the input.
+    #[test]
+    fn parse_block_list_like_upstream() {
+        assert_eq!(parse_block_list("5").unwrap(), [entry(0, 5)]);
+        assert_eq!(
+            parse_block_list("2:1MiB,1:5k,,8M,0:0").unwrap(),
+            [
+                entry(2, MIB),
+                entry(1, 5 * KIB),
+                entry(1, 5 * KIB),
+                entry(0, 8 * MIB),
+                entry(0, u64::MAX),
+            ]
+        );
+        assert_eq!(
+            parse_block_list("100,0").unwrap(),
+            [entry(0, 100), entry(0, u64::MAX)]
+        );
+        assert_eq!(
+            parse_block_list("100,").unwrap(),
+            [entry(0, 100), entry(0, 100)]
+        );
+    }
+
+    /// Test that invalid lists are reported like upstream.
+    #[test]
+    fn parse_block_list_rejects_invalid_lists() {
+        for (value, message) in [
+            ("", ": Invalid argument to --block-list"),
+            (",5", ",5: Invalid argument to --block-list"),
+            (
+                "0,5",
+                "0 can only be used as the last element in --block-list",
+            ),
+            (
+                "5,0,",
+                "0 can only be used as the last element in --block-list",
+            ),
+            (
+                "1,7:",
+                "In --block-list, block size is missing after filter chain number '7:'",
+            ),
+            ("10:5", ":5: Invalid multiplier suffix"),
+            ("x", "x: Value is not a non-negative decimal integer"),
+            (
+                "18446744073709551616",
+                "Value of the option 'block-list' must be in the range [0, 18446744073709551615]",
+            ),
+        ] {
+            let err = parse_block_list(value).unwrap_err();
+            assert_eq!(err.to_string(), message, "{value:?}");
+        }
+    }
+
+    /// Test that zero means the default Block size and that larger sizes than `.xz` can
+    /// store are rejected.
+    #[test]
+    fn parse_block_size_like_upstream() {
+        assert_eq!(parse_block_size("0").unwrap(), None);
+        assert_eq!(parse_block_size("4MiB").unwrap(), NonZeroU64::new(4 * MIB));
+        assert_eq!(
+            parse_block_size("max").unwrap(),
+            NonZeroU64::new(MAX_BLOCK_SIZE)
+        );
+        assert_eq!(
+            parse_block_size("9223372036854775808")
+                .unwrap_err()
+                .to_string(),
+            "Value of the option 'block-size' must be in the range [0, 9223372036854775807]"
+        );
+    }
+
+    /// Test that zero disables the flush timeout.
+    #[test]
+    fn parse_flush_timeout_like_upstream() {
+        assert_eq!(parse_flush_timeout("0").unwrap(), None);
+        assert_eq!(
+            parse_flush_timeout("1k").unwrap(),
+            Some(Duration::from_millis(1024))
+        );
+        assert_eq!(
+            parse_flush_timeout("max").unwrap(),
+            Some(Duration::from_millis(u64::MAX))
+        );
     }
 }

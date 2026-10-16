@@ -17,7 +17,7 @@ use xz_core::{
         MemlimitAdjustment,
     },
     pipeline::{prepare_compress, prepare_decompress, PreparedCompression, PreparedDecompression},
-    ratio, Error as CoreError, UnknownInputPolicy, XZ_STREAM_HEADER_SIZE,
+    ratio, BackendError, Error as CoreError, UnknownInputPolicy, XZ_STREAM_HEADER_SIZE,
 };
 
 use crate::config::CliConfig;
@@ -415,8 +415,10 @@ fn build_compression_options(config: &CliConfig) -> Result<CompressionOptions> {
 
     let compression_level = resolve_compression_level(config)?;
 
-    // Only `.xz` has a multi-threaded encoder, and the other formats reject a timeout.
-    let timeout = (encode_format == EncodeFormat::Xz).then_some(MT_ENCODER_TIMEOUT);
+    // Only `.xz` has a multi-threaded encoder and Blocks, and the other formats reject a
+    // timeout. Like upstream, `--block-size` is ignored with them.
+    let xz = encode_format == EncodeFormat::Xz;
+    let timeout = xz.then_some(MT_ENCODER_TIMEOUT);
     let options = CompressionOptions::default()
         .with_format(encode_format)
         .with_check(config.check)
@@ -424,6 +426,9 @@ fn build_compression_options(config: &CliConfig) -> Result<CompressionOptions> {
         .with_memlimit(compression_memory_limit(config))
         .with_auto_adjust(!config.no_adjust)
         .with_timeout(timeout)
+        .with_block_size(config.block_size.filter(|_| xz))
+        .with_block_list(config.block_list.clone())
+        .with_flush_on_timeout(config.flush_timeout.is_some())
         .with_abort_check(signals::compression_aborted);
     let options = apply_lzma1_overrides(options, config, encode_format, compression_level)?;
     let options = apply_lzma2_overrides(options, config, encode_format, compression_level)?;
@@ -435,8 +440,14 @@ fn build_compression_options(config: &CliConfig) -> Result<CompressionOptions> {
     ))
 }
 
-/// Checks the compression settings against the memory usage limit like upstream `xz` does
-/// before processing any file.
+/// Checks the compression settings like upstream `xz` does before processing any file.
+///
+/// With `--flush-timeout`, the filter chain must support flushing, and like upstream, a
+/// warning is printed to stderr unless `--quiet` is used if the multi-threaded encoder would
+/// otherwise be used, as the single-threaded one is used instead (see
+/// [`CompressionOptions::with_flush_on_timeout`]).
+///
+/// The compression settings are then checked against the memory usage limit.
 ///
 /// If the settings have to be adjusted to meet the limit (see
 /// [`CompressionOptions::with_memlimit`]), a warning about each change is printed to stderr
@@ -454,7 +465,10 @@ fn build_compression_options(config: &CliConfig) -> Result<CompressionOptions> {
 ///
 /// # Errors
 ///
-/// Returns [`Error::MemlimitTooLow`] if the settings cannot be adjusted to meet the limit.
+/// Returns [`Error::FlushTimeoutIncompatibleFilters`] if the filter chain can't be used
+/// with `--flush-timeout`, [`Error::UnsupportedCompressionSettings`] if the multi-threaded
+/// encoder doesn't support the settings, such as a too large `--block-size`, and
+/// [`Error::MemlimitTooLow`] if the settings cannot be adjusted to meet the limit.
 pub fn check_compression_settings(config: &CliConfig, program: &str) -> Result<()> {
     match config.mode {
         crate::config::OperationMode::Compress => {}
@@ -463,6 +477,9 @@ pub fn check_compression_settings(config: &CliConfig, program: &str) -> Result<(
             return check_raw_decompression_settings(config);
         }
         _ => return Ok(()),
+    }
+    if config.flush_timeout.is_some() {
+        check_flush_timeout(config, program)?;
     }
     let Ok(options) = build_compression_options(config) else {
         return Ok(());
@@ -478,6 +495,11 @@ pub fn check_compression_settings(config: &CliConfig, program: &str) -> Result<(
             let err = DiagnosticCause::from(Error::MemlimitTooLow { required, limit });
             (adjustments, Err(err))
         }
+        // Like upstream, settings whose memory usage can't be calculated, such as a Block
+        // size too large for the multi-threaded encoder, are reported before any file.
+        Err(CoreError::Backend(BackendError::OptionsError)) => {
+            return Err(DiagnosticCause::from(Error::UnsupportedCompressionSettings));
+        }
         Err(_) => return Ok(()),
     };
 
@@ -491,6 +513,63 @@ pub fn check_compression_settings(config: &CliConfig, program: &str) -> Result<(
         }
     }
     result
+}
+
+/// Checks the settings of compression with `--flush-timeout`, see
+/// [`check_compression_settings`].
+fn check_flush_timeout(config: &CliConfig, program: &str) -> Result<()> {
+    // Like upstream, the filter chain is the one given with `--filters`, `--lzma1` or
+    // `--lzma2`, or else the preset, which uses LZMA1 with `.lzma` and LZMA2 otherwise.
+    let encode_format = resolve_encode_format(config);
+    let filters: Vec<FilterType> = if let Some(raw_filters) = config.filters.as_deref() {
+        let Ok(filters) = resolve_compression_level(config)
+            .and_then(|level| parse_filters_chain(raw_filters, level))
+        else {
+            return Ok(());
+        };
+        filters.iter().map(|filter| filter.filter_type).collect()
+    } else if config.lzma1.is_some() || config.lzma2.is_some() {
+        let lzma1 = config.lzma1.as_ref().map(|_| FilterType::Lzma1);
+        let lzma2 = config.lzma2.as_ref().map(|_| FilterType::Lzma2);
+        lzma1.into_iter().chain(lzma2).collect()
+    } else if encode_format == EncodeFormat::Lzma {
+        vec![FilterType::Lzma1]
+    } else {
+        vec![FilterType::Lzma2]
+    };
+
+    // A filter chain that is invalid or can't be used with the format is reported when
+    // processing each file, without the warning below, as upstream reports it before
+    // checking for flushing.
+    let usable = match encode_format {
+        EncodeFormat::Xz => !filters.contains(&FilterType::Lzma1),
+        EncodeFormat::Lzma => filters == [FilterType::Lzma1],
+        EncodeFormat::Raw => true,
+    };
+    if !usable {
+        return Ok(());
+    }
+
+    // Only LZMA2 and Delta support flushing.
+    let compatible = filters
+        .iter()
+        .all(|filter| matches!(filter, FilterType::Lzma2 | FilterType::Delta));
+    if !compatible {
+        return Err(DiagnosticCause::from(
+            Error::FlushTimeoutIncompatibleFilters,
+        ));
+    }
+
+    // Like upstream, an automatic number of threads selects the multi-threaded encoder even
+    // with one processor.
+    let multithreaded = match config.threads {
+        Some(1) => config.force_mt,
+        _ => true,
+    };
+    if multithreaded && config.quiet == 0 {
+        eprintln!("{program}: Switching to single-threaded mode due to --flush-timeout");
+    }
+    Ok(())
 }
 
 /// Checks the memory usage of the raw decoder against the memory usage limit for

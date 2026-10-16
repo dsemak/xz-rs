@@ -105,6 +105,15 @@ pub(crate) fn lzma_stream_encoder_mt_memusage(config: &encoder::Options) -> Opti
     (memusage != u64::MAX).then_some(memusage)
 }
 
+/// Get the default Block size of the multithreaded encoder via `lzma_mt_block_size`, or
+/// `None` if the filter chain is invalid.
+pub(crate) fn lzma_mt_block_size(filters: &encoder::options::RawFilters) -> Option<u64> {
+    // SAFETY: `filters` is a terminated filter chain whose option buffers stay valid for the
+    // duration of this call.
+    let block_size = unsafe { liblzma_sys::lzma_mt_block_size(filters.as_ptr()) };
+    (block_size != u64::MAX).then_some(block_size)
+}
+
 /// Calculate the memory usage of a raw decoder filter chain via `lzma_raw_decoder_memusage`,
 /// or `None` if the filter chain is invalid.
 pub(crate) fn lzma_raw_decoder_memusage(filters: &encoder::options::RawFilters) -> Option<u64> {

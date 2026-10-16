@@ -596,3 +596,46 @@ fn encoder_does_not_retain_previous_input() {
     assert!(decoder.is_finished());
     assert_eq!(&decoded[..decoded_len], expected.as_slice());
 }
+
+/// Test that completing a flushing action keeps the stream open, so that encoding continues
+/// after it, and that only completing [`Action::Finish`] ends the stream.
+#[test]
+fn flushing_actions_keep_the_stream_open() {
+    for flush in [Action::SyncFlush, Action::FullFlush, Action::FullBarrier] {
+        let mut encoder = Stream::default()
+            .easy_encoder(Compression::Level1, IntegrityCheck::Crc64)
+            .unwrap();
+        let mut output = vec![0u8; 4096];
+        let mut compressed = Vec::new();
+
+        // The same input is passed until the flush has been completed.
+        let mut input = TEST_DATA;
+        loop {
+            let progress = encoder
+                .process_with_status(input, &mut output, flush)
+                .unwrap();
+            input = &input[progress.bytes_read..];
+            compressed.extend_from_slice(&output[..progress.bytes_written]);
+            if progress.completed {
+                break;
+            }
+        }
+        assert!(input.is_empty(), "{flush:?}");
+        assert!(!encoder.is_finished(), "{flush:?}");
+
+        compressed.extend(encode_all(&mut encoder, TEST_DATA));
+        assert!(encoder.is_finished(), "{flush:?}");
+
+        let mut decoder = Stream::default().decoder(u64::MAX, Flags::empty()).unwrap();
+        let mut decoded = vec![0u8; 4 * TEST_DATA.len()];
+        let (_, written) = decoder
+            .process(&compressed, &mut decoded, Action::Finish)
+            .unwrap();
+        assert!(decoder.is_finished(), "{flush:?}");
+        assert_eq!(
+            &decoded[..written],
+            [TEST_DATA, TEST_DATA].concat(),
+            "{flush:?}"
+        );
+    }
+}

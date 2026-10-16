@@ -281,6 +281,16 @@ pub fn raw_encoder_memusage(configs: &[FilterConfig]) -> Option<u64> {
     crate::ffi::lzma_raw_encoder_memusage(&prepare_filters(configs))
 }
 
+/// Returns the default Block size of the multithreaded encoder with the given filter chain,
+/// which is also the largest Block size recommended for it.
+///
+/// # Returns
+///
+/// The Block size in bytes, or `None` if liblzma rejects the filter chain.
+pub fn mt_block_size(configs: &[FilterConfig]) -> Option<u64> {
+    crate::ffi::lzma_mt_block_size(&prepare_filters(configs))
+}
+
 /// Calculates the memory usage of a raw decoder with the given filter chain.
 ///
 /// # Returns

@@ -12,6 +12,20 @@ pub use alone::AloneEncoder;
 pub use options::Options;
 pub use raw::RawEncoder;
 
+/// Result of a successful [`Encoder::process_with_status`] call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Progress {
+    /// Number of input bytes consumed by the call.
+    pub bytes_read: usize,
+
+    /// Number of output bytes produced by the call.
+    pub bytes_written: usize,
+
+    /// Whether the action of the call has been completed (`LZMA_STREAM_END`): the stream has
+    /// ended after [`Action::Finish`], or the requested flush has been done.
+    pub completed: bool,
+}
+
 /// Safe wrapper around an `lzma_stream` configured for compression.
 pub struct Encoder {
     /// Encoder configuration options (compression level, check, threads, etc.).
@@ -158,12 +172,38 @@ impl Encoder {
     /// Returns a tuple `(bytes_read, bytes_written)` indicating how many bytes were consumed from
     /// the input and how many bytes were written to the output. Unconsumed input
     /// (`input[bytes_read..]`) is not retained and must be passed again on the next call.
+    /// Use [`Self::process_with_status`] to find out when a flush has completed.
     pub fn process(
         &mut self,
         input: &[u8],
         output: &mut [u8],
         action: Action,
     ) -> Result<(usize, usize)> {
+        self.process_with_status(input, output, action)
+            .map(|progress| (progress.bytes_read, progress.bytes_written))
+    }
+
+    /// Compresses input data like [`Self::process`], also returning whether `action` has
+    /// been completed.
+    ///
+    /// The stream ends only once [`Action::Finish`] has been completed. With one of the
+    /// flushing actions, such as [`Action::SyncFlush`] or [`Action::FullBarrier`], the
+    /// encoder must be called with the same action and the rest of the same input until the
+    /// action has been completed, after which encoding continues.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Self::process`].
+    ///
+    /// # Returns
+    ///
+    /// Returns the [`Progress`] made by the call.
+    pub fn process_with_status(
+        &mut self,
+        input: &[u8],
+        output: &mut [u8],
+        action: Action,
+    ) -> Result<Progress> {
         let Some(mut stream) = self.stream.take() else {
             // Stream is already finished; this is a logic error.
             return Err(crate::Error::ProgError);
@@ -187,23 +227,29 @@ impl Encoder {
         self.total_in = stream.total_in();
         self.total_out = stream.total_out();
 
-        match result {
-            Ok(()) => {
-                // Encoding succeeded, keep the stream for further use.
-                self.stream = Some(stream);
-                Ok((bytes_read, bytes_written))
-            }
-            Err(crate::Error::StreamEnd) => {
-                // The stream has ended; mark as finished and return the last processed bytes.
-                stream.finish();
-                Ok((bytes_read, bytes_written))
-            }
+        let completed = match result {
+            Ok(()) => false,
+            Err(crate::Error::StreamEnd) => true,
             Err(err) => {
                 // On error, retain the stream for possible recovery or inspection.
                 self.stream = Some(stream);
-                Err(err)
+                return Err(err);
             }
+        };
+
+        // liblzma reports the completion of every action with `LZMA_STREAM_END`, but only
+        // `LZMA_FINISH` ends the stream.
+        if completed && action == Action::Finish {
+            stream.finish();
+        } else {
+            self.stream = Some(stream);
         }
+
+        Ok(Progress {
+            bytes_read,
+            bytes_written,
+            completed,
+        })
     }
 
     /// Whether the underlying stream has been closed.

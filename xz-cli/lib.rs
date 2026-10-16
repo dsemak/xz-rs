@@ -19,7 +19,9 @@ mod utils;
 #[cfg(test)]
 mod tests;
 
-pub use args::{LimitArgs, Limits};
+pub use args::{
+    parse_block_list, parse_block_size, parse_flush_timeout, BlockListEntry, LimitArgs, Limits,
+};
 pub use config::{CliConfig, OperationMode, DEFAULT_BUFFER_SIZE, LZMA_EXTENSION, XZ_EXTENSION};
 pub use error::{
     format_diagnostic_for_stderr, format_option_error, print_usage_error, Diagnostic,

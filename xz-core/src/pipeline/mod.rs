@@ -6,6 +6,7 @@ mod decode;
 mod encode;
 mod sync;
 
+pub use encode::FlushTimeout;
 #[cfg(feature = "async")]
 pub use r#async::{compress_async, decompress_async};
 pub use sync::{

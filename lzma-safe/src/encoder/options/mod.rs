@@ -8,8 +8,9 @@ mod present;
 pub use check::IntegrityCheck;
 pub(crate) use filter::prepare_filters;
 pub use filter::{
-    prepare_lzma1_filters, raw_decoder_memusage, raw_encoder_memusage, BcjOptions, DeltaOptions,
-    FilterConfig, FilterOptions, FilterType, LzmaOptions, OwnedFilterOptions, RawFilters,
+    mt_block_size, prepare_lzma1_filters, raw_decoder_memusage, raw_encoder_memusage, BcjOptions,
+    DeltaOptions, FilterConfig, FilterOptions, FilterType, LzmaOptions, OwnedFilterOptions,
+    RawFilters,
 };
 pub use lzma1::{Lzma1Options, MatchFinder, Mode};
 pub use present::Compression;

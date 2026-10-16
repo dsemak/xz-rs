@@ -501,6 +501,40 @@ pub enum Error {
         max: u64,
     },
 
+    /// The value of `--block-list` is empty or begins with a comma
+    #[error("{value}: Invalid argument to --block-list")]
+    InvalidBlockList {
+        /// The value of the option
+        value: String,
+    },
+
+    /// An element of `--block-list` consists only of a filter chain number
+    #[error("In --block-list, block size is missing after filter chain number '{chain}:'")]
+    BlockListSizeMissing {
+        /// The filter chain number
+        chain: char,
+    },
+
+    /// An element of `--block-list` other than the last one is zero
+    #[error("0 can only be used as the last element in --block-list")]
+    BlockListZeroNotLast,
+
+    /// `--block-list` uses a filter chain that hasn't been specified with `--filtersN`
+    #[error("filter chain {chain} used by --block-list but not specified with --filters{chain}=")]
+    BlockListChainNotSpecified {
+        /// The lowest filter chain number used that hasn't been specified
+        chain: u32,
+    },
+
+    /// `--flush-timeout` is used with a filter chain containing a filter that can't flush
+    #[error("Filter chain 0 is incompatible with --flush-timeout")]
+    FlushTimeoutIncompatibleFilters,
+
+    /// The encoder doesn't support the compression settings, such as a Block size too large
+    /// for the multi-threaded encoder
+    #[error("Unsupported filter chain or filter options")]
+    UnsupportedCompressionSettings,
+
     /// The memory usage limit is too low for the compression settings, or for the filter
     /// chain of raw decompression
     #[error("Memory usage limit is too low for the given filter setup.")]
@@ -655,6 +689,12 @@ impl Error {
                 | Error::NotNonNegativeInteger { .. }
                 | Error::InvalidMultiplierSuffix { .. }
                 | Error::OptionValueOutOfRange { .. }
+                | Error::InvalidBlockList { .. }
+                | Error::BlockListSizeMissing { .. }
+                | Error::BlockListZeroNotLast
+                | Error::BlockListChainNotSpecified { .. }
+                | Error::FlushTimeoutIncompatibleFilters
+                | Error::UnsupportedCompressionSettings
                 | Error::MemlimitTooLow { .. }
                 | Error::CompressedOutputToTerminal
                 | Error::CompressedInputFromTerminal

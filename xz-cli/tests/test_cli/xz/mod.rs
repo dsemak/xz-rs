@@ -1,5 +1,6 @@
 mod attributes;
 mod basic;
+mod blocks;
 mod cli_options;
 mod edge_cases;
 mod formats;

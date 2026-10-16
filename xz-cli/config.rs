@@ -1,5 +1,8 @@
 //! Configuration types and constants for XZ CLI operations.
 
+use std::num::NonZeroU64;
+use std::time::Duration;
+
 use xz_core::config::DecodeMode;
 use xz_core::options::IntegrityCheck;
 
@@ -74,6 +77,14 @@ pub struct CliConfig {
     pub lzma2: Option<String>,
     /// Optional filter chain string (from `--filters=CHAIN`)
     pub filters: Option<String>,
+    /// Size of the Blocks of `.xz` output (`--block-size`), or `None` for the default
+    pub block_size: Option<NonZeroU64>,
+    /// Sizes of the Blocks of `.xz` output (`--block-list`), where [`NonZeroU64::MAX`]
+    /// means the rest of the input. Empty if not given or ignored.
+    pub block_list: Vec<NonZeroU64>,
+    /// Time after which the compressed data read so far is flushed to the output if no more
+    /// input arrives (`--flush-timeout`), or `None` if it isn't flushed
+    pub flush_timeout: Option<Duration>,
     /// Machine-readable output
     pub robot: bool,
     /// Custom suffix for compressed files
@@ -120,6 +131,9 @@ impl Default for CliConfig {
             lzma1: None,
             lzma2: None,
             filters: None,
+            block_size: None,
+            block_list: Vec::new(),
+            flush_timeout: None,
             robot: false,
             suffix: None,
             single_stream: false,

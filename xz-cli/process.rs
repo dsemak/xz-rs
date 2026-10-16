@@ -7,13 +7,13 @@ use std::path::{Path, PathBuf};
 
 use xz_core::pipeline::PreparedCompression;
 
-use crate::config::{CliConfig, OperationMode, DEFAULT_BUFFER_SIZE};
+use crate::config::{CliConfig, OperationMode};
 use crate::error::{
     DiagnosticCause, Error, ExitStatus, FileFailure, IoErrorNoCode, Report, Result, Warning,
 };
 use crate::format::list::{list_output, Lister};
 use crate::io::{
-    generate_output_filename, open_input_file, open_output, open_stdin, FileIdentity, OutputFile,
+    generate_output_filename, input_reader, open_input_file, open_output, FileIdentity, OutputFile,
 };
 use crate::operations::{
     check_list_format, finish_compression, list_file, list_file_with, start_compression,
@@ -195,13 +195,7 @@ fn process_file_with_warnings(
         _ => None,
     };
 
-    let input: Box<dyn io::Read> = match input_file {
-        Some(file) => Box::new(io::BufReader::with_capacity(
-            DEFAULT_BUFFER_SIZE,
-            AbortOnSignal::new(file),
-        )),
-        None => open_stdin(),
-    };
+    let input = input_reader(input_file, config)?;
 
     // Like upstream, the operation is started before the output file is named and created,
     // so that input that can't be processed is reported as such, and an existing output file

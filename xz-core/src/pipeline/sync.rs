@@ -91,10 +91,10 @@ impl<R: Read> PreparedCompression<R> {
             match outcome.action {
                 EncodeAction::Continue => {}
                 EncodeAction::Read => {
-                    let read = read_retrying(&mut self.reader, session.read_buffer_mut())
-                        .map_err(Error::Read)?;
-                    session.commit_read(read);
+                    let read = read_retrying(&mut self.reader, session.read_buffer_mut());
+                    session.commit_read(read)?;
                 }
+                EncodeAction::Flushed => writer.flush().map_err(Error::Write)?,
                 EncodeAction::Finished => {
                     writer.flush().map_err(Error::Write)?;
                     return Ok(session.summary());
@@ -292,6 +292,7 @@ mod tests {
         BAD_CRC32_CHECK_XZ, CRC32_CHECK_XZ, EMPTY_SAMPLE, HELLO_WORLD, LARGE_SAMPLE, SAMPLE,
         TIMEOUT_BLOCK_SIZE, TIMEOUT_SAMPLE_SIZE, UNSUPPORTED_CHECK_XZ,
     };
+    use crate::pipeline::FlushTimeout;
     use crate::threading::Threading;
 
     use super::*;
@@ -644,6 +645,179 @@ mod tests {
         assert_eq!(summary.bytes_read, compressed.len() as u64);
         assert_eq!(summary.bytes_written, data.len() as u64);
         assert!(decompressed == data);
+    }
+
+    /// Returns the uncompressed sizes of the Blocks of the `.xz` data `compressed`.
+    fn uncompressed_block_sizes(compressed: &[u8]) -> Vec<u64> {
+        crate::file_info::extract_file_info(&mut Cursor::new(compressed), None)
+            .unwrap()
+            .blocks()
+            .iter()
+            .map(|block| block.uncompressed_size)
+            .collect()
+    }
+
+    /// Test that Blocks end where the Block size and list say, also when the input is read
+    /// in small chunks that don't line up with them.
+    #[test]
+    fn sync_block_size_and_list_set_block_boundaries() {
+        let data = pseudo_random_text(10_000);
+        let list = |sizes: &[u64]| -> Vec<NonZeroU64> {
+            sizes
+                .iter()
+                .map(|&size| NonZeroU64::new(size).unwrap())
+                .collect()
+        };
+        for (threads, block_size, block_list, expected) in [
+            (1, Some(3000), list(&[]), &[3000, 3000, 3000, 1000][..]),
+            (
+                1,
+                None,
+                list(&[1000, 2500]),
+                &[1000, 2500, 2500, 2500, 1500],
+            ),
+            (
+                1,
+                Some(2000),
+                list(&[1000, 4500]),
+                &[1000, 2000, 2000, 500, 2000, 2000, 500],
+            ),
+            (
+                2,
+                None,
+                list(&[1000, 2500]),
+                &[1000, 2500, 2500, 2500, 1500],
+            ),
+            (
+                2,
+                Some(2000),
+                list(&[5000]),
+                &[2000, 2000, 1000, 2000, 2000, 1000],
+            ),
+        ] {
+            let options = CompressionOptions::default()
+                .with_level(Compression::Level1)
+                .with_threads(Threading::Exact(threads))
+                .with_block_size(block_size.and_then(NonZeroU64::new))
+                .with_block_list(block_list);
+            for chunk in [data.len(), 777] {
+                let mut compressed = Vec::new();
+                let reader = SlowReader::new(&data, chunk);
+                let summary = compress(reader, &mut compressed, &options).unwrap();
+                assert_eq!(summary.bytes_read, data.len() as u64);
+                assert_eq!(
+                    uncompressed_block_sizes(&compressed),
+                    expected,
+                    "{threads} threads, {chunk}-byte reads"
+                );
+
+                let mut decompressed = Vec::new();
+                let options = DecompressionOptions::default();
+                decompress(compressed.as_slice(), &mut decompressed, &options).unwrap();
+                assert!(decompressed == data);
+            }
+        }
+    }
+
+    /// A reader of chunks of data, where `None` is a read that fails with `timeout_error`.
+    struct TimingOutReader<'a> {
+        chunks: std::collections::VecDeque<Option<&'a [u8]>>,
+        timeout_error: fn() -> io::Error,
+    }
+
+    impl Read for TimingOutReader<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            match self.chunks.pop_front() {
+                Some(Some(chunk)) => {
+                    buf[..chunk.len()].copy_from_slice(chunk);
+                    Ok(chunk.len())
+                }
+                Some(None) => Err((self.timeout_error)()),
+                None => Ok(0),
+            }
+        }
+    }
+
+    /// A writer that records how much had been written whenever it was flushed.
+    #[derive(Default)]
+    struct FlushRecorder {
+        data: Vec<u8>,
+        flushes: Vec<usize>,
+    }
+
+    impl Write for FlushRecorder {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.data.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.flushes.push(self.data.len());
+            Ok(())
+        }
+    }
+
+    /// Test that a read that times out flushes the encoder and the writer when enabled, so
+    /// that the input read before can be decompressed from the output written so far, even
+    /// if the multi-threaded encoder was asked for.
+    #[test]
+    fn sync_read_timeout_flushes_encoder() {
+        let first = &SAMPLE[..20];
+        let second = &SAMPLE[20..];
+        for threads in [1, 2] {
+            let options = CompressionOptions::default()
+                .with_level(Compression::Level1)
+                .with_threads(Threading::Exact(threads))
+                .with_flush_on_timeout(true);
+            let reader = TimingOutReader {
+                chunks: [Some(first), None, Some(second)].into(),
+                timeout_error: FlushTimeout::error,
+            };
+            let mut writer = FlushRecorder::default();
+            let summary = compress(reader, &mut writer, &options).unwrap();
+            assert_eq!(summary.bytes_read, SAMPLE.len() as u64);
+
+            // The output is flushed once after the timeout and once at the end.
+            assert_eq!(writer.flushes.len(), 2, "{threads} threads");
+            let flushed = &writer.data[..writer.flushes[0]];
+            let mut decoder = lzma_safe::Stream::default()
+                .decoder(u64::MAX, Flags::empty())
+                .unwrap();
+            let mut decoded = vec![0; SAMPLE.len()];
+            let (read, written) = decoder
+                .process(flushed, &mut decoded, lzma_safe::Action::Run)
+                .unwrap();
+            assert_eq!(read, flushed.len());
+            assert_eq!(&decoded[..written], first, "{threads} threads");
+
+            let mut decompressed = Vec::new();
+            let options = DecompressionOptions::default();
+            decompress(writer.data.as_slice(), &mut decompressed, &options).unwrap();
+            assert_eq!(decompressed, SAMPLE);
+        }
+    }
+
+    /// Test that a read that times out fails compression unless flushing is enabled, and
+    /// that a read error of kind [`io::ErrorKind::TimedOut`] other than [`FlushTimeout`],
+    /// such as one of the operating system, always does.
+    #[test]
+    fn sync_read_timeout_fails_without_flushing() {
+        let os_timeout = || io::Error::from(io::ErrorKind::TimedOut);
+        for (flush_on_timeout, timeout_error) in [
+            (false, FlushTimeout::error as fn() -> io::Error),
+            (true, os_timeout),
+        ] {
+            let reader = TimingOutReader {
+                chunks: [Some(SAMPLE), None].into(),
+                timeout_error,
+            };
+            let options = CompressionOptions::default().with_flush_on_timeout(flush_on_timeout);
+            let err = compress(reader, Vec::new(), &options).unwrap_err();
+            assert!(
+                matches!(&err, Error::Read(err) if err.kind() == io::ErrorKind::TimedOut),
+                "{err:?}"
+            );
+        }
     }
 
     /// Test with block size configuration

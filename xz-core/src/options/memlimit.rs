@@ -55,7 +55,9 @@ impl CompressionOptions {
     ///
     /// Returns [`Error::MemlimitTooLow`] if the limit cannot be met.
     ///
-    /// Returns other errors if the options are invalid, as building the encoder would.
+    /// Returns other errors if the options are invalid, as building the encoder would, such
+    /// as [`BackendError::OptionsError`] if the multi-threaded `.xz` encoder doesn't support
+    /// them.
     pub fn memlimit_adjustments(&self) -> Result<Vec<MemlimitAdjustment>> {
         match self.format {
             EncodeFormat::Xz => self.xz_setup().map(|setup| setup.adjustments),
@@ -73,14 +75,14 @@ impl CompressionOptions {
 
     /// Returns the settings of the `.xz` encoder fitted to the memory usage limit.
     ///
-    /// The multi-threaded encoder is used with more than one thread, if it is forced (see
-    /// [`Self::with_force_mt`]) or if a block size is set. A timeout alone doesn't select it,
-    /// as it only applies to it.
+    /// The multi-threaded encoder is used with more than one thread or if it is forced (see
+    /// [`Self::with_force_mt`]), unless the encoder must be able to flush (see
+    /// [`Self::with_flush_on_timeout`]). A Block size or timeout alone doesn't select it.
     pub(super) fn xz_setup(&self) -> Result<XzSetup> {
         let threads = self.thread_count()?;
         let mut adjustments = Vec::new();
 
-        if threads > 1 || self.force_mt || self.block_size.is_some() {
+        if (threads > 1 || self.force_mt) && !self.flush_on_timeout {
             match self.fit_threads_to_memlimit(threads)? {
                 Some(threads) => {
                     return Ok(XzSetup {
@@ -159,7 +161,8 @@ impl CompressionOptions {
     /// # Errors
     ///
     /// Returns [`Error::MemlimitTooLow`] if the limit cannot be met even with one thread and
-    /// auto-adjusting is disabled.
+    /// auto-adjusting is disabled, and [`BackendError::OptionsError`] if the memory usage of
+    /// the encoder can't be calculated because its options are unsupported.
     fn fit_threads_to_memlimit(&self, mut threads: u32) -> Result<Option<u32>> {
         // Without an explicit limit, the number of threads chosen automatically is limited
         // by a soft limit that never makes the encoder fail or change its output.
@@ -171,16 +174,17 @@ impl CompressionOptions {
             self.limit()
         };
 
-        // Invalid options are reported when the encoder is initialized.
-        let Some(mut memusage) = self.mt_options(threads).memusage() else {
-            return Ok(Some(threads));
+        // Like upstream, options whose memory usage can't be calculated, such as a Block size
+        // too large for the encoder, are unsupported.
+        let mt_memusage = |threads| {
+            self.mt_options(threads)
+                .memusage()
+                .ok_or(Error::Backend(BackendError::OptionsError))
         };
+        let mut memusage = mt_memusage(threads)?;
         while memusage > limit && threads > 1 {
             threads -= 1;
-            memusage = self
-                .mt_options(threads)
-                .memusage()
-                .ok_or(Error::Backend(BackendError::OptionsError))?;
+            memusage = mt_memusage(threads)?;
         }
 
         if memusage <= limit || soft_limit {
@@ -203,7 +207,7 @@ impl CompressionOptions {
 }
 
 /// Returns the filter chain of the given preset.
-fn preset_filters(level: Compression) -> Result<Vec<FilterConfig>> {
+pub(super) fn preset_filters(level: Compression) -> Result<Vec<FilterConfig>> {
     let options = lzma1::Lzma1Options::from_preset(level)?;
     Ok(vec![FilterConfig {
         filter_type: FilterType::Lzma2,
