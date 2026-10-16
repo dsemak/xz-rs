@@ -5,17 +5,14 @@
 
 use std::env;
 use std::ffi::{OsStr, OsString};
-use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::{self, Command, Stdio};
 
 use tempfile::NamedTempFile;
 
 use xz_cli::{
-    caught_signal, decompress_file, exit_if_signaled, exit_if_terminated_by_signal,
-    format_diagnostic_for_stderr, has_compression_extension, inherit_ignored_sigpipe,
-    install_signal_handlers, io_aborted, open_input, open_input_file, AbortOnSignal, CliConfig,
-    Diagnostic, OperationMode, Severity, DEFAULT_BUFFER_SIZE,
+    caught_signal, decompress_like_xz_cdfqq, exit_if_signaled, exit_if_terminated_by_signal,
+    has_compression_extension, inherit_ignored_sigpipe, install_signal_handlers,
 };
 
 const PROGRAM_NAME: &str = "xzless";
@@ -140,7 +137,7 @@ fn prepare_input_for_pager(file: &Path, temps: &mut Vec<NamedTempFile>) -> Resul
     }
 
     let tmp = NamedTempFile::new().map_err(|err| err.to_string())?;
-    if !decompress_builtin(file, tmp.as_file()) && !is_stdin {
+    if !decompress_like_xz_cdfqq(file, tmp.as_file()) && !is_stdin {
         let decompressed = tmp
             .as_file()
             .metadata()
@@ -154,52 +151,4 @@ fn prepare_input_for_pager(file: &Path, temps: &mut Vec<NamedTempFile>) -> Resul
     let out_path = tmp.path().to_path_buf();
     temps.push(tmp);
     Ok(out_path)
-}
-
-/// Decompresses `file` (`-` for stdin) into `output` like `xz --format=auto -cdfqQ` does,
-/// reporting errors like it.
-///
-/// Reading and writing give up once a signal has been caught.
-///
-/// Returns `true` if `xz` would exit successfully.
-fn decompress_builtin(file: &Path, output: impl Write) -> bool {
-    // Like `xz -cdfqQ` that upstream runs, there is no memory usage limit. `--stdout` with
-    // `--force` copies data in an unknown format unchanged, and `-qQ` hides warnings.
-    let config = CliConfig {
-        mode: OperationMode::Decompress,
-        stdout: true,
-        force: true,
-        quiet: 1,
-        no_warn: true,
-        ..CliConfig::default()
-    };
-
-    let is_stdin = file == Path::new("-");
-    let input = if is_stdin {
-        open_input(file)
-    } else {
-        open_input_file(file, &config).map(|input| {
-            Box::new(io::BufReader::with_capacity(
-                DEFAULT_BUFFER_SIZE,
-                AbortOnSignal::new(input),
-            )) as Box<dyn io::Read>
-        })
-    };
-    let result =
-        input.and_then(|input| decompress_file(input, AbortOnSignal::new(output), &config));
-
-    let cause = match result {
-        Ok(_) => return true,
-        // Reading or writing has given up because a signal has been caught. Like upstream
-        // `xz`, which is terminated by the signal, don't report the error that this causes.
-        Err(_) if io_aborted() => return false,
-        Err(cause) => cause,
-    };
-    let severity = cause.severity();
-    let diagnostic = Diagnostic::new(cause, "xz", (!is_stdin).then_some(file));
-    if let Some(message) = format_diagnostic_for_stderr(config.quiet, &diagnostic) {
-        eprintln!("{message}");
-    }
-    // `-Q` keeps warnings from affecting the exit status.
-    severity == Severity::Warning
 }

@@ -31,7 +31,9 @@ pub use io::{
     generate_output_filename, has_compression_extension, open_input, open_input_file, open_output,
     validate_suffix, write_stdout,
 };
-pub use operations::{check_compression_settings, compress_file, decompress_file};
+pub use operations::{
+    check_compression_settings, compress_file, decompress_file, decompress_like_xz_cdfqq,
+};
 pub use ordered_options::{parse_check, parse_format, OrderedOptions, ParsedOptions, PRESET_IDS};
 pub use process::{process_file, run_cli, run_cli_with_listed_files, ListedFiles};
 pub use signals::{

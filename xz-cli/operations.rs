@@ -19,9 +19,13 @@ use xz_core::{
     ratio, BackendError, Error as CoreError, UnknownInputPolicy, XZ_STREAM_HEADER_SIZE,
 };
 
-use crate::config::CliConfig;
-use crate::error::{DiagnosticCause, Error, IoErrorNoCode, Result, Warning};
+use crate::config::{CliConfig, OperationMode, DEFAULT_BUFFER_SIZE};
+use crate::error::{
+    format_diagnostic_for_stderr, Diagnostic, DiagnosticCause, Error, IoErrorNoCode, Result,
+    Severity, Warning,
+};
 use crate::format::list::{list_output, Lister};
+use crate::io::{open_input, open_input_file};
 use crate::signals;
 use crate::utils::bytes::round_up_to_mib;
 
@@ -709,6 +713,59 @@ pub fn decompress_file(
     let mut warnings = Vec::new();
     decompress_file_with_warnings(input, output, config, &mut warnings)?;
     Ok(warnings)
+}
+
+/// Decompresses `file` (`-` for stdin) into `output` like `xz --format=auto -cdfqQ` does,
+/// reporting errors like it, for the scripts that upstream implements with that command
+/// (`xzless`, `xzmore`).
+///
+/// Data in an unknown format is copied unchanged, and if decompression fails, the data
+/// decompressed before the error has been written. Reading and writing give up once a signal
+/// has been caught.
+///
+/// # Returns
+///
+/// Returns `true` if `xz` would exit successfully.
+pub fn decompress_like_xz_cdfqq(file: &Path, output: impl io::Write) -> bool {
+    // Like `xz -cdfqQ`, there is no memory usage limit. `--stdout` with `--force` copies
+    // data in an unknown format unchanged, and `-qQ` hides warnings.
+    let config = CliConfig {
+        mode: OperationMode::Decompress,
+        stdout: true,
+        force: true,
+        quiet: 1,
+        no_warn: true,
+        ..CliConfig::default()
+    };
+
+    let is_stdin = file == Path::new("-");
+    let input = if is_stdin {
+        open_input(file)
+    } else {
+        open_input_file(file, &config).map(|input| {
+            Box::new(io::BufReader::with_capacity(
+                DEFAULT_BUFFER_SIZE,
+                signals::AbortOnSignal::new(input),
+            )) as Box<dyn io::Read>
+        })
+    };
+    let result = input
+        .and_then(|input| decompress_file(input, signals::AbortOnSignal::new(output), &config));
+
+    let cause = match result {
+        Ok(_) => return true,
+        // Reading or writing has given up because a signal has been caught. Like upstream
+        // `xz`, which is terminated by the signal, don't report the error that this causes.
+        Err(_) if signals::io_aborted() => return false,
+        Err(cause) => cause,
+    };
+    let severity = cause.severity();
+    let diagnostic = Diagnostic::new(cause, "xz", (!is_stdin).then_some(file));
+    if let Some(message) = format_diagnostic_for_stderr(config.quiet, &diagnostic) {
+        eprintln!("{message}");
+    }
+    // `-Q` keeps warnings from affecting the exit status.
+    severity == Severity::Warning
 }
 
 /// Performs [`decompress_file`], adding the warnings to `warnings`.
