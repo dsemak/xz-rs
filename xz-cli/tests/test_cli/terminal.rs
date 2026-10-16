@@ -1,10 +1,11 @@
-//! Tests that compressed data is not written to a terminal or read from one, like upstream xz.
+//! Tests that compressed data is not written to a terminal or read from one, like upstream xz,
+//! and that xzmore asks before each next file on a terminal, like the upstream script.
 
 use std::fs::File;
-use std::io::Read;
-use std::os::fd::{FromRawFd, OwnedFd};
+use std::io::{Read, Seek, Write};
+use std::os::fd::{AsRawFd, FromRawFd};
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -15,8 +16,8 @@ const TIMEOUT: Duration = Duration::from_secs(60);
 
 /// A pseudo-terminal whose terminal side is given to the child as standard input or output.
 struct Pty {
-    /// Controller side, kept open so that the terminal stays usable
-    _controller: OwnedFd,
+    /// Controller side, which reads what is written to the terminal and writes what is typed
+    controller: File,
     /// Terminal side
     terminal: File,
 }
@@ -41,7 +42,7 @@ impl Pty {
         // SAFETY: openpty() succeeded, so both descriptors are open and owned by nobody else.
         unsafe {
             Self {
-                _controller: OwnedFd::from_raw_fd(controller),
+                controller: File::from_raw_fd(controller),
                 terminal: File::from_raw_fd(terminal),
             }
         }
@@ -50,6 +51,59 @@ impl Pty {
     /// Returns the terminal side for use as standard input or output of a child.
     fn stdio(&self) -> Stdio {
         Stdio::from(self.terminal.try_clone().unwrap())
+    }
+
+    /// Returns the attributes of the terminal.
+    fn attributes(&self) -> libc::termios {
+        let mut attributes = std::mem::MaybeUninit::<libc::termios>::uninit();
+        // SAFETY: `attributes` is a valid termios to store the attributes in.
+        let ret = unsafe { libc::tcgetattr(self.terminal.as_raw_fd(), attributes.as_mut_ptr()) };
+        assert_eq!(ret, 0, "tcgetattr: {}", std::io::Error::last_os_error());
+        // SAFETY: tcgetattr() initialized the attributes since it succeeded.
+        unsafe { attributes.assume_init() }
+    }
+
+    /// Reads what is written to the terminal and appends it to `output` until `output` ends
+    /// with `expected`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `expected` is not written in time.
+    fn read_until(&self, output: &mut Vec<u8>, expected: &[u8]) {
+        let deadline = Instant::now() + TIMEOUT;
+        while !output.ends_with(expected) {
+            assert!(
+                Instant::now() < deadline,
+                "{:?} does not end with {:?}",
+                String::from_utf8_lossy(output),
+                String::from_utf8_lossy(expected)
+            );
+            let mut pollfd = libc::pollfd {
+                fd: self.controller.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: `pollfd` is a valid array of one descriptor.
+            if unsafe { libc::poll(&mut pollfd, 1, 10) } > 0 {
+                let mut buf = [0u8; 1024];
+                let n = (&self.controller).read(&mut buf).unwrap();
+                output.extend_from_slice(&buf[..n]);
+            }
+        }
+    }
+
+    /// Types `keys` on the terminal once it is in non-canonical mode without echo.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the terminal is not put into that mode in time.
+    fn type_keys(&self, keys: &[u8]) {
+        let deadline = Instant::now() + TIMEOUT;
+        while self.attributes().c_lflag & (libc::ICANON | libc::ECHO) != 0 {
+            assert!(Instant::now() < deadline, "terminal mode was not changed");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        (&self.controller).write_all(keys).unwrap();
     }
 }
 
@@ -80,17 +134,7 @@ fn run(name: &str, args: &[&str], dir: &Path, stdin: Stdio, stdout: Option<Stdio
 
     let stdout_reader = child.stdout.take().map(drain);
     let stderr_reader = drain(child.stderr.take().unwrap());
-    let deadline = Instant::now() + TIMEOUT;
-    let status = loop {
-        if let Some(status) = child.try_wait().unwrap() {
-            break status;
-        }
-        if Instant::now() >= deadline {
-            kill(&mut child);
-            panic!("{name} {args:?} did not exit");
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    };
+    let status = wait(&mut child, &format!("{name} {args:?}"));
 
     assert_eq!(stdout_reader.is_some(), piped);
     Output {
@@ -107,6 +151,25 @@ fn drain(mut pipe: impl Read + Send + 'static) -> JoinHandle<Vec<u8>> {
         pipe.read_to_end(&mut buf).unwrap();
         buf
     })
+}
+
+/// Waits for `child`, described by `what`, to exit.
+///
+/// # Panics
+///
+/// Panics if the child does not exit in time, after killing it.
+fn wait(child: &mut Child, what: &str) -> ExitStatus {
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            return status;
+        }
+        if Instant::now() >= deadline {
+            kill(child);
+            panic!("{what} did not exit");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 /// Kills and reaps `child`.
@@ -327,4 +390,102 @@ fn listing_stdin_is_refused() {
             "{args:?}"
         );
     }
+}
+
+/// Creates `a.xz`, `b.xz` and `c.xz` in `dir`, holding "A\n", "B\n" and "C\n".
+fn create_pager_files(dir: &Path) {
+    for name in ["a", "b", "c"] {
+        std::fs::write(dir.join(name), format!("{}\n", name.to_uppercase())).unwrap();
+        let output = run("xz", &[name], dir, Stdio::null(), None);
+        assert_eq!(output.code, Some(0), "{}", output.stderr);
+    }
+}
+
+/// Returns a command that runs xzmore on `a.xz`, `b.xz` and `c.xz` in `dir` with `cat` as
+/// the pager.
+fn xzmore_command(dir: &Path) -> Command {
+    let mut command = Command::new(BinaryType::cargo("xzmore").get_path());
+    command
+        .args(["a.xz", "b.xz", "c.xz"])
+        .current_dir(dir)
+        .env("PAGER", "cat")
+        .stderr(Stdio::piped());
+    command
+}
+
+/// Like upstream, xzmore asks on a terminal before each file but the first whether to show
+/// it, reading the answer as a single key without echo: `s` skips the file, and `q` ends the
+/// program. The terminal mode is restored afterwards.
+#[test]
+fn xzmore_asks_before_each_next_file() {
+    let dir = tempfile::tempdir().unwrap();
+    create_pager_files(dir.path());
+    let pty = Pty::open();
+    let saved = pty.attributes();
+
+    let mut child = xzmore_command(dir.path())
+        .stdin(pty.stdio())
+        .stdout(pty.stdio())
+        .spawn()
+        .unwrap();
+    let stderr_reader = drain(child.stderr.take().unwrap());
+
+    let mut output = Vec::new();
+    pty.read_until(
+        &mut output,
+        b"------> a.xz <------\r\nA\r\n--More--(Next file: b.xz)",
+    );
+    pty.type_keys(b"s");
+    pty.read_until(&mut output, b" \r\n--More--(Next file: c.xz)");
+    pty.type_keys(b"q");
+    pty.read_until(&mut output, b" \r\n");
+    let status = wait(&mut child, "xzmore");
+    let stderr = String::from_utf8(stderr_reader.join().unwrap()).unwrap();
+
+    assert_eq!(status.code(), Some(0), "{stderr}");
+    assert_eq!(stderr, "");
+    assert_eq!(
+        String::from_utf8_lossy(&output),
+        "------> a.xz <------\r\nA\r\n\
+         --More--(Next file: b.xz) \r\n\
+         --More--(Next file: c.xz) \r\n"
+    );
+    // The kernel may set other flags, such as `PENDIN`, when the mode is changed.
+    let restored = pty.attributes();
+    let mode = libc::ICANON | libc::ECHO;
+    assert_eq!(restored.c_lflag & mode, saved.c_lflag & mode);
+    assert_eq!(restored.c_cc, saved.c_cc);
+}
+
+/// Like `dd bs=1 count=1` in upstream, xzmore reads nothing from standard input past each
+/// answer, so the rest is left to whoever reads it next.
+#[test]
+fn xzmore_reads_one_byte_per_answer() {
+    let dir = tempfile::tempdir().unwrap();
+    create_pager_files(dir.path());
+    let answers = dir.path().join("answers");
+    std::fs::write(&answers, b"sqrest").unwrap();
+    let mut stdin = File::open(&answers).unwrap();
+    let pty = Pty::open();
+
+    let mut child = xzmore_command(dir.path())
+        .stdin(Stdio::from(stdin.try_clone().unwrap()))
+        .stdout(pty.stdio())
+        .spawn()
+        .unwrap();
+    let stderr_reader = drain(child.stderr.take().unwrap());
+    let status = wait(&mut child, "xzmore");
+    let stderr = String::from_utf8(stderr_reader.join().unwrap()).unwrap();
+
+    assert_eq!(status.code(), Some(0), "{stderr}");
+    let mut output = Vec::new();
+    pty.read_until(&mut output, b"--More--(Next file: c.xz) \r\n");
+    assert_eq!(
+        String::from_utf8_lossy(&output),
+        "------> a.xz <------\r\nA\r\n\
+         --More--(Next file: b.xz) \r\n\
+         --More--(Next file: c.xz) \r\n"
+    );
+    // The standard input of xzmore shares the file offset with `stdin`.
+    assert_eq!(stdin.stream_position().unwrap(), 2);
 }

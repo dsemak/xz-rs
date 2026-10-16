@@ -1,7 +1,7 @@
 use crate::add_test;
 use crate::common::{BinaryType, Fixture};
 
-// Test that xzmore shows decompressed content for .xz files.
+// Test that xzmore shows decompressed content for .xz files after a header, like upstream.
 add_test!(shows_decompressed_content, async {
     const FILE: &str = "file.txt";
     let contents = b"line one\nline two\n";
@@ -17,7 +17,9 @@ add_test!(shows_decompressed_content, async {
         .await;
 
     assert!(out.status.success());
-    assert!(out.stdout_raw == contents);
+    let mut expected = format!("------> {file_xz} <------\n").into_bytes();
+    expected.extend_from_slice(contents);
+    assert!(out.stdout_raw == expected);
 });
 
 // Test that xzmore forwards pager options to the selected pager.

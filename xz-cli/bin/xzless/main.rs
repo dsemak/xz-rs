@@ -5,7 +5,7 @@
 
 use std::env;
 use std::ffi::{OsStr, OsString};
-use std::fs::File;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::{self, Command, Stdio};
 
@@ -13,8 +13,9 @@ use tempfile::NamedTempFile;
 
 use xz_cli::{
     caught_signal, decompress_file, exit_if_signaled, exit_if_terminated_by_signal,
-    has_compression_extension, inherit_ignored_sigpipe, install_signal_handlers, open_input,
-    CliConfig, OperationMode,
+    format_diagnostic_for_stderr, has_compression_extension, inherit_ignored_sigpipe,
+    install_signal_handlers, io_aborted, open_input, open_input_file, AbortOnSignal, CliConfig,
+    Diagnostic, OperationMode, Severity, DEFAULT_BUFFER_SIZE,
 };
 
 const PROGRAM_NAME: &str = "xzless";
@@ -80,24 +81,17 @@ fn run() -> Result<Option<i32>, String> {
         return Err("'-' can only be used as the sole input".to_string());
     }
 
-    let config = CliConfig {
-        mode: OperationMode::Decompress,
-        no_warn: false,
-        ..CliConfig::default()
-    };
-
     // Keep tempfiles alive while pager is running.
     let mut temps: Vec<NamedTempFile> = Vec::new();
     let mut pager_inputs: Vec<PathBuf> = Vec::new();
 
     for file in &files {
-        let path = prepare_input_for_pager(file, &config, &mut temps)?;
+        let path = prepare_input_for_pager(file, &mut temps)?;
+        // Don't start the pager if a signal was caught while decompressing.
+        if caught_signal().is_some() {
+            return Ok(None);
+        }
         pager_inputs.push(path);
-    }
-
-    // Don't start the pager if a signal was caught while decompressing.
-    if caught_signal().is_some() {
-        return Ok(None);
     }
 
     let mut cmd = Command::new(&parsed.pager_program);
@@ -133,36 +127,79 @@ fn print_version() {
 
 /// Prepare an input path suitable for the pager.
 ///
-/// Compressed files and stdin are decompressed into a temporary file (stdin uses
-/// `xz -cdf`-style passthrough for uncompressed data). Plain named files are
-/// returned unchanged.
-fn prepare_input_for_pager(
-    file: &Path,
-    config: &CliConfig,
-    temps: &mut Vec<NamedTempFile>,
-) -> Result<PathBuf, String> {
+/// Compressed files and stdin are decompressed into a temporary file like the `xz -cdfqQ`
+/// that upstream sets as the input preprocessor of `less` (`LESSOPEN`): data in an unknown
+/// format is copied unchanged, and if decompression fails, the error is reported and the data
+/// decompressed before it is shown. Like `less` does when its preprocessor fails without
+/// output, a named file of which nothing could be decompressed is shown as it is, so that the
+/// pager reports a file that cannot be opened. Plain named files are returned unchanged.
+fn prepare_input_for_pager(file: &Path, temps: &mut Vec<NamedTempFile>) -> Result<PathBuf, String> {
     let is_stdin = file == Path::new("-");
     if !is_stdin && !has_compression_extension(file) {
         return Ok(file.to_path_buf());
     }
 
-    let mut input = open_input(file).map_err(|err| err.to_string())?;
-
     let tmp = NamedTempFile::new().map_err(|err| err.to_string())?;
-    {
-        // `stdout` + `force` copies uncompressed stdin unchanged, matching upstream
-        // `xz -cdf`.
-        let mut decompress_config = config.clone();
-        if is_stdin {
-            decompress_config.stdout = true;
-            decompress_config.force = true;
+    if !decompress_builtin(file, tmp.as_file()) && !is_stdin {
+        let decompressed = tmp
+            .as_file()
+            .metadata()
+            .map_err(|err| err.to_string())?
+            .len();
+        if decompressed == 0 {
+            return Ok(file.to_path_buf());
         }
-
-        let mut out = File::create(tmp.path()).map_err(|err| err.to_string())?;
-        decompress_file(&mut input, &mut out, &decompress_config).map_err(|err| err.to_string())?;
     }
 
     let out_path = tmp.path().to_path_buf();
     temps.push(tmp);
     Ok(out_path)
+}
+
+/// Decompresses `file` (`-` for stdin) into `output` like `xz --format=auto -cdfqQ` does,
+/// reporting errors like it.
+///
+/// Reading and writing give up once a signal has been caught.
+///
+/// Returns `true` if `xz` would exit successfully.
+fn decompress_builtin(file: &Path, output: impl Write) -> bool {
+    // Like `xz -cdfqQ` that upstream runs, there is no memory usage limit. `--stdout` with
+    // `--force` copies data in an unknown format unchanged, and `-qQ` hides warnings.
+    let config = CliConfig {
+        mode: OperationMode::Decompress,
+        stdout: true,
+        force: true,
+        quiet: 1,
+        no_warn: true,
+        ..CliConfig::default()
+    };
+
+    let is_stdin = file == Path::new("-");
+    let input = if is_stdin {
+        open_input(file)
+    } else {
+        open_input_file(file, &config).map(|input| {
+            Box::new(io::BufReader::with_capacity(
+                DEFAULT_BUFFER_SIZE,
+                AbortOnSignal::new(input),
+            )) as Box<dyn io::Read>
+        })
+    };
+    let result =
+        input.and_then(|input| decompress_file(input, AbortOnSignal::new(output), &config));
+
+    let cause = match result {
+        Ok(_) => return true,
+        // Reading or writing has given up because a signal has been caught. Like upstream
+        // `xz`, which is terminated by the signal, don't report the error that this causes.
+        Err(_) if io_aborted() => return false,
+        Err(cause) => cause,
+    };
+    let severity = cause.severity();
+    let diagnostic = Diagnostic::new(cause, "xz", (!is_stdin).then_some(file));
+    if let Some(message) = format_diagnostic_for_stderr(config.quiet, &diagnostic) {
+        eprintln!("{message}");
+    }
+    // `-Q` keeps warnings from affecting the exit status.
+    severity == Severity::Warning
 }

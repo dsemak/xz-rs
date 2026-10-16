@@ -405,9 +405,9 @@ fn signal_while_decompressing_makes_xzdiff_and_xzcmp_exit_with_status_2() {
 }
 
 /// While the pager runs, a signal terminates xzless and xzmore once the pager has exited and
-/// the temporary files have been removed. SIGINT is left to the pager like upstream, which
-/// executes the pager in its place: it terminates xzless and xzmore only if it terminates
-/// the pager too.
+/// the temporary files have been removed. SIGINT is left to the pager like upstream, where
+/// xzless executes the pager in its place and xzmore handles signals once the pager has
+/// exited: it terminates xzless and xzmore only if it terminates the pager too.
 #[test]
 fn signal_removes_temporary_files_of_xzless_and_xzmore() {
     let fixture = HelperFixture::new();
@@ -707,8 +707,9 @@ fn closed_stdout_of_xzgrep_file_names() {
 
 /// Like the upstream scripts, the programs that xzgrep, xzdiff, xzcmp, xzless and xzmore run
 /// keep `SIGPIPE` ignored if the parent has left it ignored, and otherwise get its default
-/// action. Like upstream, which executes the pager in its place, xzless and xzmore are
-/// terminated by the signal that terminated the pager.
+/// action. Like upstream, which executes the pager in its place, xzless is terminated by the
+/// signal that terminated the pager, and so is xzmore, which otherwise exits successfully
+/// whatever the exit status of the pager, like upstream.
 #[test]
 fn wrapper_children_inherit_sigpipe_action() {
     let dir = tempfile::tempdir().unwrap();
@@ -739,7 +740,8 @@ fn wrapper_children_inherit_sigpipe_action() {
             let (status, stderr) = ChildGuard::spawn(&mut command).wait();
             let what = format!("{name}, ignored {}", action == libc::SIG_IGN);
             if action == libc::SIG_IGN {
-                assert_eq!(status.code(), Some(3), "{what}: {status:?}: {stderr}");
+                let code = if name == "xzmore" { 0 } else { 3 };
+                assert_eq!(status.code(), Some(code), "{what}: {status:?}: {stderr}");
             } else if name == "xzless" || name == "xzmore" {
                 assert_eq!(status.signal(), Some(libc::SIGPIPE), "{what}: {status:?}");
             } else {
