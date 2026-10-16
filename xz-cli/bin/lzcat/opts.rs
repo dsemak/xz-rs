@@ -43,7 +43,7 @@ pub struct LzCatOpts {
         value_name = "NUM",
         allow_hyphen_values = true
     )]
-    threads: Option<String>,
+    threads: Vec<String>,
 
     /// Memory usage limit for decompression
     #[arg(
@@ -53,7 +53,7 @@ pub struct LzCatOpts {
         value_name = "LIMIT",
         allow_hyphen_values = true
     )]
-    memory: Option<String>,
+    memory: Vec<String>,
 
     /// Decompress only the first stream, ignore remaining input
     #[arg(long = "single-stream")]
@@ -78,9 +78,8 @@ impl LzCatOpts {
     /// Returns an error if a memory usage limit or the number of threads is invalid.
     pub fn config(&self) -> Result<CliConfig, Error> {
         let limits = LimitArgs {
-            memlimit: self.memory.as_deref(),
-            threads: self.threads.as_deref(),
-            ..LimitArgs::default()
+            memlimit: &self.memory,
+            threads: &self.threads,
         }
         .parse()?;
 
@@ -137,8 +136,8 @@ mod tests {
             force: false,
             verbose: false,
             quiet: 0,
-            threads: Some("4".to_string()),
-            memory: Some("1024".to_string()),
+            threads: vec!["4".to_string()],
+            memory: vec!["1024".to_string()],
             single_stream: false,
             _no_sync: false,
         };

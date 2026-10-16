@@ -1137,3 +1137,69 @@ add_test!(no_sync_option_is_accepted, async {
     assert!(output.status.success(), "xz -dc failed: {}", output.stderr);
     assert_eq!(output.stdout_raw, data);
 });
+
+// Test that `-F`, `-C` and `-S` may be given more than once, the last one being used like
+// upstream, while every value must be valid.
+add_test!(last_format_check_and_suffix_win, async {
+    const FILE_NAME: &str = "repeated.txt";
+
+    let data = SAMPLE_TEXT.as_bytes();
+    let mut fixture = Fixture::with_file(FILE_NAME, data);
+    let file_path = fixture.path(FILE_NAME);
+
+    for (args, expected) in [
+        (&["-F", "lzma", "--format=xz"][..], &["-F", "xz"][..]),
+        (&["-C", "sha256", "--check=crc32"], &["-C", "crc32"]),
+        (
+            &["-F", "xz", "-C", "sha256", "-F", "raw", "-C", "none"],
+            &["-F", "raw"],
+        ),
+    ] {
+        let output = fixture
+            .run_cargo_like_upstream("xz", &[args, &["-c"]].concat(), data)
+            .await;
+        assert!(output.status.success(), "{args:?}: {}", output.stderr);
+        let last = fixture
+            .run_with_stdin_raw(BinaryType::cargo("xz"), &[expected, &["-c"]].concat(), data)
+            .await;
+        assert!(output.stdout_raw == last.stdout_raw, "{args:?}");
+    }
+
+    for binary in ["xz", "lzma"] {
+        let output = fixture
+            .run_cargo(
+                binary,
+                &["-k", "-S", ".first", "--suffix=.last", &file_path],
+            )
+            .await;
+        assert!(output.status.success(), "{binary}: {}", output.stderr);
+        assert!(
+            !fixture.file_exists(&format!("{FILE_NAME}.first")),
+            "{binary}"
+        );
+        let compressed = format!("{FILE_NAME}.last");
+        assert!(fixture.file_exists(&compressed), "{binary}");
+        std::fs::remove_file(fixture.path(&compressed)).unwrap();
+    }
+
+    for (args, error) in [
+        (
+            &["-F", "bar", "-F", "xz"][..],
+            "xz: bar: Unknown file format type\n",
+        ),
+        (
+            &["-C", "bar", "-C", "crc32"],
+            "xz: bar: Unsupported integrity check type\n",
+        ),
+        (
+            &["-S", "a/b", "-S", ".b"],
+            "xz: a/b: Invalid filename suffix\n",
+        ),
+    ] {
+        let output = fixture
+            .run_cargo_like_upstream("xz", &[args, &["-c"]].concat(), data)
+            .await;
+        assert_eq!(output.status.code(), Some(1), "{args:?}");
+        assert_eq!(output.stderr, error, "{args:?}");
+    }
+});

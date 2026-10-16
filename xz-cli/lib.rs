@@ -34,7 +34,7 @@ pub use io::{
     validate_suffix, write_stdout,
 };
 pub use operations::{check_compression_settings, compress_file, decompress_file};
-pub use ordered_options::{parse_check, parse_format, OrderedOptions, PRESET_IDS};
+pub use ordered_options::{parse_check, parse_format, OrderedOptions, ParsedOptions, PRESET_IDS};
 pub use process::{process_file, run_cli, run_cli_with_listed_files, ListedFiles};
 pub use signals::{
     caught_signal, exit_if_signaled, exit_if_terminated_by_signal, inherit_ignored_sigpipe,

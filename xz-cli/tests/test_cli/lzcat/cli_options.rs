@@ -22,7 +22,8 @@ add_test!(threads_ignored, async {
 });
 
 // Test that memory usage limits and numbers of threads are parsed like upstream, including
-// percentages and `max`, and that invalid values are reported like upstream.
+// percentages and `max`, that the last of options given more than once wins, and that
+// invalid values are reported like upstream.
 add_test!(limits_are_parsed_like_upstream, async {
     let data = generated_text();
     let mut fixture = Fixture::with_file("input", b"");
@@ -39,6 +40,7 @@ add_test!(limits_are_parsed_like_upstream, async {
         &["-M", "50%"][..],
         &["-M", "max", "-T", "max"],
         &["--memlimit=1Gi", "-T", "+2"],
+        &["-M", "1KiB", "--memlimit=0", "-T", "1", "-T", "2"],
     ] {
         let output = fixture
             .run_cargo_like_upstream("lzcat", &[args, &["-"]].concat(), &compressed)
@@ -50,6 +52,10 @@ add_test!(limits_are_parsed_like_upstream, async {
     for (args, expected) in [
         (
             &["-M", "bogus"][..],
+            "lzcat: bogus: Value is not a non-negative decimal integer\n",
+        ),
+        (
+            &["-M", "bogus", "-M", "1Gi"],
             "lzcat: bogus: Value is not a non-negative decimal integer\n",
         ),
         (

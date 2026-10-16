@@ -2,10 +2,11 @@
 //!
 //! Upstream parses the command line with `getopt_long()` and handles each option when it
 //! reads it (`args.c`): an invalid value is reported at once, so the first invalid option
-//! on the command line is the one reported, `--filters-help` shows the help at once, and the
-//! presets and the filter options build the filter chain in command line order. clap parses
-//! all of the command line first, so [`OrderedOptions`] keeps these options in command line
-//! order to handle them like upstream afterwards.
+//! on the command line is the one reported, and `--filters-help` shows the help at once. The
+//! presets and the filter options build the filter chain in command line order. Of the
+//! options that set the same memory usage limit or the number of threads, the last one wins.
+//! clap parses all of the command line first, so [`OrderedOptions`] keeps these options in
+//! command line order to handle them like upstream afterwards.
 //!
 //! The options are found in the clap matches by the IDs of the fields of the options of the
 //! `xz` binary, such as `memory` for `-M`/`--memory` and `level_9` for `-9`. A program that
@@ -17,7 +18,9 @@ use clap::ArgMatches;
 use xz_core::config::DecodeMode;
 use xz_core::options::{FilterType, IntegrityCheck};
 
-use crate::args::{parse_block_list, parse_block_size, parse_flush_timeout, LimitArgs};
+use crate::args::{
+    parse_block_list, parse_block_size, parse_flush_timeout, Limits, MemlimitOption,
+};
 use crate::filters::{filters_help, FilterChains};
 use crate::io::validate_suffix;
 
@@ -50,17 +53,17 @@ const BLOCK_FILTERS: [&str; 9] = [
     "filters9",
 ];
 
-/// IDs of the options other than the filter options whose values upstream checks as soon as
-/// it reads them, with the options.
-const CHECKED_OPTIONS: [(&str, CheckedOption); 11] = [
-    ("memory", CheckedOption::Memlimit),
-    ("memlimit_compress", CheckedOption::MemlimitCompress),
-    ("memlimit_decompress", CheckedOption::MemlimitDecompress),
-    (
-        "memlimit_mt_decompress",
-        CheckedOption::MemlimitMtDecompress,
-    ),
-    ("threads", CheckedOption::Threads),
+/// IDs of the options that set memory usage limits, with the options.
+const MEMLIMIT_OPTIONS: [(&str, MemlimitOption); 4] = [
+    ("memory", MemlimitOption::All),
+    ("memlimit_compress", MemlimitOption::Compress),
+    ("memlimit_decompress", MemlimitOption::Decompress),
+    ("memlimit_mt_decompress", MemlimitOption::MtDecompress),
+];
+
+/// IDs of the other options whose values upstream checks as soon as it reads them, with the
+/// options.
+const CHECKED_OPTIONS: [(&str, CheckedOption); 6] = [
     ("format", CheckedOption::Format),
     ("check", CheckedOption::Check),
     ("suffix", CheckedOption::Suffix),
@@ -106,6 +109,17 @@ impl OrderedOptions {
             let robot = flag_indices(matches, "robot").any(|robot| robot < index);
             events.push((index, OptionEvent::FiltersHelp { robot }));
         }
+        for (id, option) in MEMLIMIT_OPTIONS {
+            events.extend(
+                values_with_indices(matches, id).map(|(index, value)| {
+                    (index, OptionEvent::Memlimit(option, value.to_string()))
+                }),
+            );
+        }
+        events.extend(
+            values_with_indices(matches, "threads")
+                .map(|(index, value)| (index, OptionEvent::Threads(value.to_string()))),
+        );
         for (id, option) in CHECKED_OPTIONS {
             events
                 .extend(values_with_indices(matches, id).map(|(index, value)| {
@@ -135,9 +149,9 @@ impl OrderedOptions {
                     OptionEvent::FiltersHelp { robot } => Some((index, *robot)),
                     _ => None,
                 })?;
-        let mut chains = FilterChains::default();
+        let mut parsed = ParsedOptions::default();
         for event in &self.events[..help] {
-            if let Err(err) = event.apply(&mut chains) {
+            if let Err(err) = event.apply(&mut parsed) {
                 return Some(Err(err));
             }
         }
@@ -145,20 +159,32 @@ impl OrderedOptions {
     }
 
     /// Parses the options in command line order, and returns the filter chains that the
-    /// presets and the filter options set. `--filters-help` is ignored.
+    /// presets and the filter options set and the limits that the memory usage limit
+    /// options and `-T`/`--threads` set. `--filters-help` is ignored.
     ///
     /// # Errors
     ///
     /// Returns the error of the first invalid option, worded like upstream: the options of
     /// a filter or a filter chain string is invalid, the chain gets more than four filters,
     /// or the value of another option such as `--memlimit` is invalid.
-    pub fn parse(&self) -> Result<FilterChains, Box<dyn std::error::Error>> {
-        let mut chains = FilterChains::default();
+    pub fn parse(&self) -> Result<ParsedOptions, Box<dyn std::error::Error>> {
+        let mut parsed = ParsedOptions::default();
         for event in &self.events {
-            event.apply(&mut chains)?;
+            event.apply(&mut parsed)?;
         }
-        Ok(chains)
+        Ok(parsed)
     }
+}
+
+/// The settings of the options that upstream `xz` parses as soon as it reads them.
+#[derive(Debug, Default)]
+pub struct ParsedOptions {
+    /// The filter chains that the presets and the filter options set
+    pub chains: FilterChains,
+    /// The memory usage limits and the number of threads, where the last of the options
+    /// that set the same limit wins, so that `-M` replaces an earlier
+    /// `--memlimit-compress` and vice versa
+    pub limits: Limits,
 }
 
 /// An option that upstream `xz` parses as soon as it reads it.
@@ -180,19 +206,24 @@ enum OptionEvent {
         /// Whether `--robot` was given before `--filters-help`
         robot: bool,
     },
+    /// An option that sets memory usage limits, with its value
+    Memlimit(MemlimitOption, String),
+    /// `-T`/`--threads`, with its value
+    Threads(String),
     /// Another option whose value is checked as soon as it is read, with its value
     Checked(CheckedOption, String),
 }
 
 impl OptionEvent {
-    /// Applies the option to `chains` (see [`FilterChains`]), or checks its value if it
-    /// doesn't change them. `--filters-help` is ignored.
+    /// Applies the option to `parsed` (see [`ParsedOptions`]), or checks its value if it
+    /// doesn't change it. `--filters-help` is ignored.
     ///
     /// # Errors
     ///
     /// Returns an error worded like upstream if the value of the option is invalid, or a
     /// filter option would add a fifth filter to the chain.
-    fn apply(&self, chains: &mut FilterChains) -> Result<(), Box<dyn std::error::Error>> {
+    fn apply(&self, parsed: &mut ParsedOptions) -> Result<(), Box<dyn std::error::Error>> {
+        let chains = &mut parsed.chains;
         match self {
             Self::Preset(level) => chains.set_preset(*level),
             Self::Extreme => chains.set_extreme(),
@@ -202,26 +233,18 @@ impl OptionEvent {
             Self::Filters(filters) => chains.set_filters(filters)?,
             Self::BlockFilters(chain, filters) => chains.set_block_filters(*chain, filters)?,
             Self::FiltersHelp { .. } => {}
+            Self::Memlimit(option, value) => parsed.limits.set_memlimit(*option, value)?,
+            Self::Threads(value) => parsed.limits.set_threads(value)?,
             Self::Checked(option, value) => option.check(value)?,
         }
         Ok(())
     }
 }
 
-/// An option other than the filter options whose value upstream `xz` checks as soon as it
-/// reads it.
+/// An option other than the filter options, the memory usage limit options and
+/// `-T`/`--threads` whose value upstream `xz` checks as soon as it reads it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CheckedOption {
-    /// `-M`, `--memlimit` or `--memory`
-    Memlimit,
-    /// `--memlimit-compress`
-    MemlimitCompress,
-    /// `--memlimit-decompress`
-    MemlimitDecompress,
-    /// `--memlimit-mt-decompress`
-    MemlimitMtDecompress,
-    /// `-T`/`--threads`
-    Threads,
     /// `-F`/`--format`
     Format,
     /// `-C`/`--check`
@@ -243,32 +266,8 @@ impl CheckedOption {
     ///
     /// Returns an error worded like upstream if the value is invalid.
     fn check(self, value: &str) -> Result<(), Box<dyn std::error::Error>> {
-        let limits = |limits: LimitArgs| -> Result<(), Box<dyn std::error::Error>> {
-            Ok(limits.parse().map(drop)?)
-        };
-        let given = Some(value);
         match self {
-            Self::Memlimit => limits(LimitArgs {
-                memlimit: given,
-                ..LimitArgs::default()
-            }),
-            Self::MemlimitCompress => limits(LimitArgs {
-                memlimit_compress: given,
-                ..LimitArgs::default()
-            }),
-            Self::MemlimitDecompress => limits(LimitArgs {
-                memlimit_decompress: given,
-                ..LimitArgs::default()
-            }),
-            Self::MemlimitMtDecompress => limits(LimitArgs {
-                memlimit_mt_decompress: given,
-                ..LimitArgs::default()
-            }),
-            Self::Threads => limits(LimitArgs {
-                threads: given,
-                ..LimitArgs::default()
-            }),
-            Self::Format => parse_format(given).map(drop),
+            Self::Format => parse_format(Some(value)).map(drop),
             Self::Check => parse_check(value).map(drop),
             Self::Suffix => Ok(validate_suffix(value)?),
             Self::BlockSize => Ok(parse_block_size(value).map(drop)?),
@@ -368,7 +367,13 @@ mod tests {
                     .require_equals(true)
                     .default_missing_value(""),
             )
-            .arg(Arg::new("threads").short('T'));
+            .arg(Arg::new("threads").short('T').action(ArgAction::Append))
+            .arg(Arg::new("memory").short('M').action(ArgAction::Append))
+            .arg(
+                Arg::new("memlimit_compress")
+                    .long("memlimit-compress")
+                    .action(ArgAction::Append),
+            );
         let matches = command
             .try_get_matches_from([&["lzma"], args].concat())
             .unwrap();
@@ -379,17 +384,48 @@ mod tests {
     /// that the others are ignored.
     #[test]
     fn options_of_program_follow_command_line_order() {
-        let chains = ordered(&["-9", "--lzma1=preset=1"]).parse().unwrap();
+        let chains = ordered(&["-9", "--lzma1=preset=1"]).parse().unwrap().chains;
         assert_eq!((chains.level(), chains.extreme()), (None, false));
         let (filters, _) = chains.into_filters();
         assert_eq!(filters.len(), 1);
         assert_eq!(filters[0].filter_type, FilterType::Lzma1);
 
-        let chains = ordered(&["--lzma1=preset=1", "-1", "-e"]).parse().unwrap();
+        let chains = ordered(&["--lzma1=preset=1", "-1", "-e"])
+            .parse()
+            .unwrap()
+            .chains;
         assert_eq!((chains.level(), chains.extreme()), (Some(1), true));
         assert!(chains.into_filters().0.is_empty());
 
         assert!(ordered(&["-1"]).filters_help().is_none());
+    }
+
+    /// Test that the last of the options that set the same memory usage limit or the number
+    /// of threads wins, like upstream.
+    #[test]
+    fn last_limit_option_wins() {
+        const MIB: u64 = 1 << 20;
+        let limits = |args: &[&str]| ordered(args).parse().unwrap().limits;
+
+        let given = limits(&["--memlimit-compress=1MiB", "-M", "2MiB"]);
+        assert_eq!(
+            (given.compress, given.decompress, given.mt_decompress),
+            (Some(2 * MIB), Some(2 * MIB), Some(2 * MIB))
+        );
+        let given = limits(&["-M", "2MiB", "--memlimit-compress=1MiB"]);
+        assert_eq!(
+            (given.compress, given.decompress, given.mt_decompress),
+            (Some(MIB), Some(2 * MIB), Some(2 * MIB))
+        );
+        let given = limits(&["-M", "1MiB", "-M", "0"]);
+        assert_eq!(
+            (given.compress, given.decompress, given.mt_decompress),
+            (Some(0), Some(0), Some(0))
+        );
+        let given = limits(&["-T1", "-T+1"]);
+        assert_eq!((given.threads, given.force_mt), (Some(1), true));
+        let given = limits(&["-T+1", "-T2"]);
+        assert_eq!((given.threads, given.force_mt), (Some(2), false));
     }
 
     /// Test that the error of the first invalid option on the command line is reported.
@@ -402,6 +438,10 @@ mod tests {
             ),
             (
                 &["-T", "x", "--lzma1=foo"],
+                "x: Value is not a non-negative decimal integer",
+            ),
+            (
+                &["-M", "x", "-M", "1MiB", "-T", "y"],
                 "x: Value is not a non-negative decimal integer",
             ),
         ] {

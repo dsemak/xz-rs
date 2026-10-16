@@ -284,3 +284,40 @@ add_test!(first_invalid_option_is_reported, async {
         assert_eq!(output.stderr, message, "{args:?}");
     }
 });
+
+// Test that the last of the options that set the memory usage limit for compression wins,
+// and that `-M` and `-T` may be given more than once, like upstream.
+add_test!(last_memlimit_option_wins, async {
+    let data = generated_text();
+    let mut fixture = Fixture::with_file("input", b"");
+
+    for args in [
+        &["--memlimit-compress=1MiB", "-M", "50MiB"][..],
+        &["-M", "1MiB", "-M", "50MiB", "-T1", "-T2"],
+    ] {
+        let output = fixture
+            .run_cargo_like_upstream("lzma", &[&["-9", "-c"], args].concat(), &data)
+            .await;
+        assert!(output.status.success(), "{args:?}: {}", output.stderr);
+        assert_eq!(
+            output.stderr,
+            "lzma: Adjusted LZMA1 dictionary size from 64 MiB to 4 MiB to not exceed the \
+             memory usage limit of 50 MiB\n",
+            "{args:?}"
+        );
+    }
+
+    let output = fixture
+        .run_cargo_like_upstream(
+            "lzma",
+            &["-9", "-c", "-M", "50MiB", "--memlimit-compress=1MiB"],
+            &data,
+        )
+        .await;
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(
+        output.stderr,
+        "lzma: Memory usage limit is too low for the given filter setup.\n\
+         lzma: 13 MiB of memory is required. The limit is 1 MiB.\n"
+    );
+});

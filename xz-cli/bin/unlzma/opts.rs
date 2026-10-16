@@ -55,7 +55,7 @@ pub struct UnlzmaOpts {
         value_name = "NUM",
         allow_hyphen_values = true
     )]
-    threads: Option<String>,
+    threads: Vec<String>,
 
     /// Memory usage limit for decompression
     #[arg(
@@ -65,11 +65,11 @@ pub struct UnlzmaOpts {
         value_name = "LIMIT",
         allow_hyphen_values = true
     )]
-    memory: Option<String>,
+    memory: Vec<String>,
 
     /// Use custom suffix on compressed files
     #[arg(short = 'S', long = "suffix", value_name = "SUFFIX")]
-    suffix: Option<String>,
+    suffix: Vec<String>,
 
     /// Don't create sparse files when decompressing.
     #[arg(long = "no-sparse")]
@@ -94,12 +94,11 @@ impl UnlzmaOpts {
     /// invalid.
     pub fn config(&self) -> Result<CliConfig, Error> {
         let limits = LimitArgs {
-            memlimit: self.memory.as_deref(),
-            threads: self.threads.as_deref(),
-            ..LimitArgs::default()
+            memlimit: &self.memory,
+            threads: &self.threads,
         }
         .parse()?;
-        if let Some(suffix) = self.suffix.as_deref() {
+        for suffix in &self.suffix {
             validate_suffix(suffix)?;
         }
 
@@ -133,7 +132,7 @@ impl UnlzmaOpts {
             block_list: Vec::new(),
             flush_timeout: None,
             robot: false,
-            suffix: self.suffix.clone(),
+            suffix: self.suffix.last().cloned(),
             single_stream: false,
             ignore_check: false,
             no_adjust: false,

@@ -56,7 +56,7 @@ pub struct UnxzOpts {
         value_name = "NUM",
         allow_hyphen_values = true
     )]
-    threads: Option<String>,
+    threads: Vec<String>,
 
     /// Memory usage limit for decompression
     #[arg(
@@ -66,7 +66,7 @@ pub struct UnxzOpts {
         value_name = "LIMIT",
         allow_hyphen_values = true
     )]
-    memory: Option<String>,
+    memory: Vec<String>,
 
     /// Don't create sparse files when decompressing.
     ///
@@ -94,9 +94,8 @@ impl UnxzOpts {
     /// Returns an error if a memory usage limit or the number of threads is invalid.
     pub fn config(&self) -> Result<CliConfig, Error> {
         let limits = LimitArgs {
-            memlimit: self.memory.as_deref(),
-            threads: self.threads.as_deref(),
-            ..LimitArgs::default()
+            memlimit: &self.memory,
+            threads: &self.threads,
         }
         .parse()?;
 
@@ -161,8 +160,8 @@ mod tests {
             verbose: true,
             quiet: 0,
             test: true,
-            threads: Some("8".to_string()),
-            memory: Some("1024".to_string()),
+            threads: vec!["8".to_string()],
+            memory: vec!["1024".to_string()],
             no_sparse: false,
             no_sync: false,
         };
@@ -184,7 +183,7 @@ mod tests {
         assert!(opts.stdout);
         assert!(opts.keep);
         assert!(opts.verbose);
-        assert_eq!(opts.threads.as_deref(), Some("4"));
+        assert_eq!(opts.threads, ["4"]);
         assert_eq!(opts.config().unwrap().memory_limit, Some(1024 * 1024));
     }
 

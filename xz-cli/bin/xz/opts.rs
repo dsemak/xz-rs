@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 use clap::{Args, CommandFactory, FromArgMatches, Parser};
 
 use xz_cli::{
-    parse_block_list, parse_block_size, parse_check, parse_flush_timeout, parse_format,
-    validate_suffix, CliConfig, Error, LimitArgs, OperationMode, OrderedOptions, PRESET_IDS,
+    parse_block_list, parse_block_size, parse_check, parse_flush_timeout, parse_format, CliConfig,
+    Error, OperationMode, OrderedOptions, ParsedOptions, PRESET_IDS,
 };
 use xz_core::{config::DecodeMode, options::IntegrityCheck};
 
@@ -121,7 +121,7 @@ pub struct XzOpts {
         value_name = "NUM",
         allow_hyphen_values = true
     )]
-    pub threads: Option<String>,
+    pub threads: Vec<String>,
 
     /// Memory usage limit for compression
     #[arg(
@@ -129,7 +129,7 @@ pub struct XzOpts {
         value_name = "LIMIT",
         allow_hyphen_values = true
     )]
-    pub memlimit_compress: Option<String>,
+    pub memlimit_compress: Vec<String>,
 
     /// Memory usage limit for compression and decompression
     #[arg(
@@ -139,7 +139,7 @@ pub struct XzOpts {
         value_name = "LIMIT",
         allow_hyphen_values = true
     )]
-    pub memory: Option<String>,
+    pub memory: Vec<String>,
 
     /// Memory usage limit for decompression
     #[arg(
@@ -147,7 +147,7 @@ pub struct XzOpts {
         value_name = "LIMIT",
         allow_hyphen_values = true
     )]
-    pub memlimit_decompress: Option<String>,
+    pub memlimit_decompress: Vec<String>,
 
     /// Memory usage limit for multi-threaded decompression
     #[arg(
@@ -155,7 +155,7 @@ pub struct XzOpts {
         value_name = "LIMIT",
         allow_hyphen_values = true
     )]
-    pub memlimit_mt_decompress: Option<String>,
+    pub memlimit_mt_decompress: Vec<String>,
 
     /// Disable automatic memory limit adjustment
     #[arg(long = "no-adjust")]
@@ -167,11 +167,11 @@ pub struct XzOpts {
 
     /// File format to use
     #[arg(short = 'F', long = "format", value_name = "FORMAT")]
-    pub format: Option<String>,
+    pub format: Vec<String>,
 
     /// Integrity check type
     #[arg(short = 'C', long = "check", value_name = "TYPE")]
-    pub check: Option<String>,
+    pub check: Vec<String>,
 
     /// Options that set the filter chains
     #[command(flatten)]
@@ -219,7 +219,7 @@ pub struct XzOpts {
 
     /// Use custom suffix on compressed files
     #[arg(short = 'S', long = "suffix", value_name = "SUFFIX")]
-    pub suffix: Option<String>,
+    pub suffix: Vec<String>,
 
     /// Decompress only the first stream, ignore remaining input
     #[arg(long = "single-stream")]
@@ -399,7 +399,7 @@ impl XzOpts {
 
     /// Parse the file format from the format string
     pub fn file_format(&self) -> Result<DecodeMode, Box<dyn std::error::Error>> {
-        parse_format(self.format.as_deref())
+        parse_format(self.format.last().map(String::as_str))
     }
 
     /// Parse the check type from the check string
@@ -407,7 +407,7 @@ impl XzOpts {
         &self,
         format: DecodeMode,
     ) -> Result<IntegrityCheck, Box<dyn std::error::Error>> {
-        match (format, self.check.as_deref()) {
+        match (format, self.check.last().map(String::as_str)) {
             (DecodeMode::Lzma | DecodeMode::Raw, Some("none") | None) => Ok(IntegrityCheck::None),
             (DecodeMode::Lzma, Some(other)) => {
                 Err(format!("{other}: Integrity checks are not supported in .lzma format").into())
@@ -436,19 +436,8 @@ impl XzOpts {
     pub fn config(&self) -> Result<CliConfig, Box<dyn std::error::Error>> {
         // Like upstream, the error of the first invalid option on the command line is
         // reported. The values parsed in order are valid then.
-        let chains = self.ordered_options.parse()?;
-        let limits = LimitArgs {
-            memlimit: self.memory.as_deref(),
-            memlimit_compress: self.memlimit_compress.as_deref(),
-            memlimit_decompress: self.memlimit_decompress.as_deref(),
-            memlimit_mt_decompress: self.memlimit_mt_decompress.as_deref(),
-            threads: self.threads.as_deref(),
-        }
-        .parse()?;
+        let ParsedOptions { chains, limits } = self.ordered_options.parse()?;
         let format = self.file_format()?;
-        if let Some(suffix) = self.suffix.as_deref() {
-            validate_suffix(suffix)?;
-        }
         let block_size = parse_last(&self.block_size, parse_block_size)?;
         let block_list = parse_last(&self.block_list, parse_block_list)?;
         let flush_timeout = parse_last(&self.flush_timeout, parse_flush_timeout)?;
@@ -481,7 +470,7 @@ impl XzOpts {
             block_list,
             flush_timeout: flush_timeout.flatten(),
             robot: self.robot,
-            suffix: self.suffix.clone(),
+            suffix: self.suffix.last().cloned(),
             single_stream: self.single_stream,
             ignore_check: self.ignore_check,
             no_adjust: self.no_adjust,
@@ -605,15 +594,15 @@ mod tests {
             level_7: false,
             level_8: false,
             level_9: false,
-            threads: None,
-            memlimit_compress: None,
-            memory: None,
-            memlimit_decompress: None,
-            memlimit_mt_decompress: None,
+            threads: Vec::new(),
+            memlimit_compress: Vec::new(),
+            memory: Vec::new(),
+            memlimit_decompress: Vec::new(),
+            memlimit_mt_decompress: Vec::new(),
             no_adjust: false,
             extreme: false,
-            format: None,
-            check: None,
+            format: Vec::new(),
+            check: Vec::new(),
             filter_args: FilterArgs::default(),
             block_size: Vec::new(),
             block_list: Vec::new(),
@@ -621,7 +610,7 @@ mod tests {
             files_from_file: None,
             files0_from_file: None,
             robot: false,
-            suffix: None,
+            suffix: Vec::new(),
             single_stream: false,
             ignore_check: false,
             no_sparse: false,
@@ -879,7 +868,7 @@ mod tests {
         .unwrap_or_else(|e| panic!("failed to parse upstream memlimit flags: {e}"));
 
         assert!(opts.no_adjust);
-        assert_eq!(opts.threads.as_deref(), Some("1"));
+        assert_eq!(opts.threads, ["1"]);
 
         let config = opts
             .config()

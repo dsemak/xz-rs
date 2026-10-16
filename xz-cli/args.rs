@@ -21,24 +21,18 @@ const MAX_COMPRESS_LIMIT_32BIT: u64 = if cfg!(any(target_arch = "mips", target_a
     4020 << 20
 };
 
-/// Values of the memory usage limit options and of `-T`/`--threads` as given on the command
-/// line.
+/// Values of `-M`/`--memlimit`/`--memory` and of `-T`/`--threads` as given on the command
+/// line, for the programs that have no other options that set memory usage limits.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct LimitArgs<'a> {
-    /// Value of `-M`, `--memlimit` or `--memory`
-    pub memlimit: Option<&'a str>,
-    /// Value of `--memlimit-compress`
-    pub memlimit_compress: Option<&'a str>,
-    /// Value of `--memlimit-decompress`
-    pub memlimit_decompress: Option<&'a str>,
-    /// Value of `--memlimit-mt-decompress`
-    pub memlimit_mt_decompress: Option<&'a str>,
-    /// Value of `-T`/`--threads`
-    pub threads: Option<&'a str>,
+    /// Values of `-M`, `--memlimit` or `--memory`, in command line order
+    pub memlimit: &'a [String],
+    /// Values of `-T`/`--threads`, in command line order
+    pub threads: &'a [String],
 }
 
-/// Memory usage limits in bytes and number of threads parsed from [`LimitArgs`], each `None`
-/// if not given.
+/// Memory usage limits in bytes and number of threads parsed from [`LimitArgs`] or from the
+/// options in command line order, each `None` if not given.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct Limits {
     /// Memory usage limit for compression
@@ -57,37 +51,75 @@ impl LimitArgs<'_> {
     /// Parses the values like upstream `xz` (see [`parse_memory_limit`] and
     /// [`parse_threads`]).
     ///
-    /// A specific limit, such as `--memlimit-compress`, takes precedence over `--memlimit`.
-    /// Upstream instead applies the options in command line order, so that the last one
-    /// wins.
+    /// Like upstream, every value must be valid, but only the last one of each option is
+    /// used.
     ///
     /// # Errors
     ///
     /// Returns an error worded like upstream if a value is invalid.
     pub fn parse(&self) -> Result<Limits, Error> {
-        let parse = |option, value: Option<&str>| {
-            value
-                .map(|value| parse_memory_limit(option, value))
-                .transpose()
+        let mut limits = Limits::default();
+        for value in self.memlimit {
+            limits.set_memlimit(MemlimitOption::All, value)?;
+        }
+        for value in self.threads {
+            limits.set_threads(value)?;
+        }
+        Ok(limits)
+    }
+}
+
+impl Limits {
+    /// Sets the limits that `option` sets to its `value`, parsed like upstream `xz` (see
+    /// [`parse_memory_limit`]), replacing the values of the earlier options.
+    ///
+    /// Like upstream, the limit for compression is capped in 32-bit builds (see
+    /// [`cap_compress_limit`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error worded like upstream if the value is invalid.
+    pub(crate) fn set_memlimit(
+        &mut self,
+        option: MemlimitOption,
+        value: &str,
+    ) -> Result<(), Error> {
+        let limit = parse_memory_limit(option, value)?;
+        let (compress, decompress, mt_decompress) = match option {
+            MemlimitOption::All => (true, true, true),
+            MemlimitOption::Compress => (true, false, false),
+            MemlimitOption::Decompress => (false, true, false),
+            MemlimitOption::MtDecompress => (false, false, true),
         };
-        let memlimit = parse(MemlimitOption::All, self.memlimit)?;
-        let threads = self.threads.map(parse_threads).transpose()?;
-        Ok(Limits {
-            compress: parse(MemlimitOption::Compress, self.memlimit_compress)?
-                .or(memlimit)
-                .map(cap_compress_limit),
-            decompress: parse(MemlimitOption::Decompress, self.memlimit_decompress)?.or(memlimit),
-            mt_decompress: parse(MemlimitOption::MtDecompress, self.memlimit_mt_decompress)?
-                .or(memlimit),
-            threads: threads.map(|threads| threads.count),
-            force_mt: threads.is_some_and(|threads| threads.force_mt),
-        })
+        if compress {
+            self.compress = Some(cap_compress_limit(limit));
+        }
+        if decompress {
+            self.decompress = Some(limit);
+        }
+        if mt_decompress {
+            self.mt_decompress = Some(limit);
+        }
+        Ok(())
+    }
+
+    /// Sets the number of threads to the value of `-T`/`--threads`, parsed like upstream
+    /// `xz` (see [`parse_threads`]), replacing the value of the earlier options.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error worded like upstream if the value is invalid.
+    pub(crate) fn set_threads(&mut self, value: &str) -> Result<(), Error> {
+        let threads = parse_threads(value)?;
+        self.threads = Some(threads.count);
+        self.force_mt = threads.force_mt;
+        Ok(())
     }
 }
 
 /// A command line option that sets memory usage limits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum MemlimitOption {
+pub(crate) enum MemlimitOption {
     /// `-M`, `--memlimit` or `--memory`, which set all limits
     All,
     /// `--memlimit-compress`
@@ -575,13 +607,18 @@ mod tests {
         );
     }
 
-    /// Test that `--memlimit` sets all the limits and that the values are parsed.
+    /// Returns `values` as the values of an option given more than once.
+    fn values(values: &[&str]) -> Vec<String> {
+        values.iter().map(ToString::to_string).collect()
+    }
+
+    /// Test that `--memlimit` sets all the limits, that the values are parsed, and that the
+    /// last value of an option given more than once is used.
     #[test]
     fn limit_args_parse() {
         let limits = LimitArgs {
-            memlimit: Some("1MiB"),
-            threads: Some("+1"),
-            ..LimitArgs::default()
+            memlimit: &values(&["1MiB"]),
+            threads: &values(&["+1"]),
         }
         .parse()
         .unwrap();
@@ -597,26 +634,60 @@ mod tests {
         );
 
         let limits = LimitArgs {
-            memlimit_compress: Some("2MiB"),
-            memlimit_decompress: Some("3MiB"),
-            memlimit_mt_decompress: Some("4MiB"),
-            threads: Some("2"),
-            ..LimitArgs::default()
+            memlimit: &values(&["1MiB", "0"]),
+            threads: &values(&["+1", "2"]),
         }
         .parse()
         .unwrap();
         assert_eq!(
             limits,
             Limits {
-                compress: Some(2 * MIB),
-                decompress: Some(3 * MIB),
-                mt_decompress: Some(4 * MIB),
+                compress: Some(0),
+                decompress: Some(0),
+                mt_decompress: Some(0),
                 threads: Some(2),
                 force_mt: false,
             }
         );
 
+        let err = LimitArgs {
+            memlimit: &values(&["foo", "1MiB"]),
+            ..LimitArgs::default()
+        }
+        .parse()
+        .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "foo: Value is not a non-negative decimal integer"
+        );
+
         assert_eq!(LimitArgs::default().parse().unwrap(), Limits::default());
+    }
+
+    /// Test that a specific limit, such as `--memlimit-compress`, and `--memlimit` replace
+    /// the limits that the earlier options set, like upstream.
+    #[test]
+    fn later_memlimit_options_replace_earlier_ones() {
+        let mut limits = Limits::default();
+        limits
+            .set_memlimit(MemlimitOption::Compress, "2MiB")
+            .unwrap();
+        limits.set_memlimit(MemlimitOption::All, "1MiB").unwrap();
+        assert_eq!(
+            (limits.compress, limits.decompress, limits.mt_decompress),
+            (Some(MIB), Some(MIB), Some(MIB))
+        );
+
+        limits
+            .set_memlimit(MemlimitOption::Decompress, "3MiB")
+            .unwrap();
+        limits
+            .set_memlimit(MemlimitOption::MtDecompress, "4MiB")
+            .unwrap();
+        assert_eq!(
+            (limits.compress, limits.decompress, limits.mt_decompress),
+            (Some(MIB), Some(3 * MIB), Some(4 * MIB))
+        );
     }
 
     /// Test that only 32-bit builds cap the limit for compression, and never `max`.

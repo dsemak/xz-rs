@@ -47,7 +47,7 @@ pub struct XzDecOpts {
         value_name = "LIMIT",
         allow_hyphen_values = true
     )]
-    memory: Option<String>,
+    memory: Vec<String>,
 
     /// Suppress errors when specified twice
     #[arg(short = 'q', long = "quiet", action = clap::ArgAction::Count)]
@@ -71,7 +71,7 @@ impl XzDecOpts {
     /// Returns an error if the memory usage limit is invalid.
     pub fn config(&self) -> Result<CliConfig, Error> {
         let limits = LimitArgs {
-            memlimit: self.memory.as_deref(),
+            memlimit: &self.memory,
             ..LimitArgs::default()
         }
         .parse()?;
@@ -141,7 +141,7 @@ mod tests {
             decompress: false,
             keep: false,
             stdout: false,
-            memory: Some("1024".to_string()),
+            memory: vec!["1024".to_string()],
             quiet: 0,
             no_warn: false,
         };

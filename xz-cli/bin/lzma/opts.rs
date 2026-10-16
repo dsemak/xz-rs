@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use clap::{CommandFactory, FromArgMatches, Parser};
 
-use xz_cli::{validate_suffix, CliConfig, LimitArgs, OperationMode, OrderedOptions, PRESET_IDS};
+use xz_cli::{CliConfig, OperationMode, OrderedOptions, ParsedOptions, PRESET_IDS};
 
 /// LZMA compression utility.
 ///
@@ -117,7 +117,7 @@ pub struct LzmaOpts {
 
     /// Use custom suffix on compressed files
     #[arg(short = 'S', long = "suffix", value_name = "SUFFIX")]
-    pub suffix: Option<String>,
+    pub suffix: Vec<String>,
 
     /// Use at most this many threads (ignored for .lzma; kept for CLI compatibility)
     #[arg(
@@ -126,7 +126,7 @@ pub struct LzmaOpts {
         value_name = "NUM",
         allow_hyphen_values = true
     )]
-    pub threads: Option<String>,
+    pub threads: Vec<String>,
 
     /// Memory usage limit for compression
     #[arg(
@@ -134,7 +134,7 @@ pub struct LzmaOpts {
         value_name = "LIMIT",
         allow_hyphen_values = true
     )]
-    pub memlimit_compress: Option<String>,
+    pub memlimit_compress: Vec<String>,
 
     /// Memory usage limit for compression and decompression
     #[arg(
@@ -144,7 +144,7 @@ pub struct LzmaOpts {
         value_name = "LIMIT",
         allow_hyphen_values = true
     )]
-    pub memory: Option<String>,
+    pub memory: Vec<String>,
 
     /// Memory usage limit for decompression
     #[arg(
@@ -152,7 +152,7 @@ pub struct LzmaOpts {
         value_name = "LIMIT",
         allow_hyphen_values = true
     )]
-    pub memlimit_decompress: Option<String>,
+    pub memlimit_decompress: Vec<String>,
 
     /// Memory usage limit for multi-threaded decompression
     #[arg(
@@ -160,7 +160,7 @@ pub struct LzmaOpts {
         value_name = "LIMIT",
         allow_hyphen_values = true
     )]
-    pub memlimit_mt_decompress: Option<String>,
+    pub memlimit_mt_decompress: Vec<String>,
 
     /// Disable automatic memory limit adjustment
     #[arg(long = "no-adjust")]
@@ -216,18 +216,7 @@ impl LzmaOpts {
     pub fn config(&self) -> Result<CliConfig, Box<dyn std::error::Error>> {
         // Like upstream, the options apply in command line order, so that `--lzma1` resets
         // the preset to the default and a later preset or `-e` forgets the filter chain.
-        let chains = self.ordered_options.parse()?;
-        let limits = LimitArgs {
-            memlimit: self.memory.as_deref(),
-            memlimit_compress: self.memlimit_compress.as_deref(),
-            memlimit_decompress: self.memlimit_decompress.as_deref(),
-            memlimit_mt_decompress: self.memlimit_mt_decompress.as_deref(),
-            threads: self.threads.as_deref(),
-        }
-        .parse()?;
-        if let Some(suffix) = self.suffix.as_deref() {
-            validate_suffix(suffix)?;
-        }
+        let ParsedOptions { chains, limits } = self.ordered_options.parse()?;
         let (level, extreme) = (chains.level(), chains.extreme());
         let (filters, block_filters) = chains.into_filters();
 
@@ -255,7 +244,7 @@ impl LzmaOpts {
             block_list: Vec::new(),
             flush_timeout: None,
             robot: false,
-            suffix: self.suffix.clone(),
+            suffix: self.suffix.last().cloned(),
             single_stream: self.single_stream,
             ignore_check: self.ignore_check,
             no_adjust: self.no_adjust,

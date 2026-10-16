@@ -559,3 +559,127 @@ add_test!(threads_plus_one_uses_multithreaded_encoder, async {
     assert_eq!(output.status.code(), Some(1));
     assert!(output.stdout_raw.is_empty());
 });
+
+// Test that `--memlimit` and the options that set one memory usage limit are applied in
+// command line order, so that the last option that sets a limit wins, like upstream.
+add_test!(last_memlimit_option_wins, async {
+    let data = generated_text();
+    let mut fixture = Fixture::with_file("input", b"");
+
+    for args in [
+        &["--memlimit-compress=1MiB", "-M", "50MiB"][..],
+        &["-M", "1MiB", "--memlimit=50MiB"],
+        &["-M", "1MiB", "--memlimit-compress=50MiB"],
+    ] {
+        let output = fixture
+            .run_cargo_like_upstream("xz", &[&["-T1", "-9", "-c"], args].concat(), &data)
+            .await;
+        assert!(output.status.success(), "{args:?}: {}", output.stderr);
+        assert_eq!(output.stderr, ADJUSTED_LZMA2_50_MIB, "{args:?}");
+    }
+
+    for args in [
+        &["-M", "50MiB", "--memlimit-compress=1MiB"][..],
+        &["--memlimit=50MiB", "-M", "1MiB"],
+    ] {
+        let output = fixture
+            .run_cargo_like_upstream("xz", &[&["-T1", "-9", "-c"], args].concat(), &data)
+            .await;
+        assert_eq!(output.status.code(), Some(1), "{args:?}");
+        assert_eq!(
+            output.stderr,
+            "xz: Memory usage limit is too low for the given filter setup.\n\
+             xz: 13 MiB of memory is required. The limit is 1 MiB.\n",
+            "{args:?}"
+        );
+    }
+
+    // Zero restores the default limits.
+    for args in [
+        &["--memlimit-compress=1MiB", "-M", "0"][..],
+        &["-M", "1MiB", "-M", "0"],
+    ] {
+        let output = fixture
+            .run_cargo_like_upstream("xz", &[&["-T1", "-9", "-c"], args].concat(), b"data")
+            .await;
+        assert!(output.status.success(), "{args:?}: {}", output.stderr);
+        assert!(output.stderr.is_empty(), "{args:?}: {}", output.stderr);
+    }
+
+    let compressed = compress_with(&mut fixture, &["--format=lzma", "-9", "-c"], b"data").await;
+    for args in [
+        &["--memlimit-decompress=1KiB", "-M", "0"][..],
+        &["-M", "1KiB", "--memlimit-decompress=0"],
+        &["-M", "1KiB", "-M", "0"],
+    ] {
+        let output = fixture
+            .run_cargo_like_upstream("xz", &[&["-dc"], args].concat(), &compressed)
+            .await;
+        assert!(output.status.success(), "{args:?}: {}", output.stderr);
+        assert_eq!(output.stdout_raw, b"data", "{args:?}");
+    }
+    let output = fixture
+        .run_cargo_like_upstream(
+            "xz",
+            &["-dc", "-M", "0", "--memlimit-decompress=1KiB"],
+            &compressed,
+        )
+        .await;
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(
+        output.stderr,
+        "xz: (stdin): Memory usage limit reached\n\
+         xz: 65 MiB of memory is required. The limit is 1024 B.\n"
+    );
+});
+
+// Test that every value of a memory usage limit option given more than once must be valid,
+// like upstream.
+add_test!(repeated_memlimit_options_are_all_checked, async {
+    let mut fixture = Fixture::with_file("input", b"");
+
+    for args in [
+        &["-M", "foo", "-M", "1MiB"][..],
+        &["--memlimit-compress=foo", "--memlimit-compress=1MiB"],
+        &["-T", "foo", "-T", "1"],
+    ] {
+        let output = fixture
+            .run_cargo_like_upstream("xz", &[args, &["-c"]].concat(), b"data")
+            .await;
+        assert_eq!(output.status.code(), Some(1), "{args:?}");
+        assert_eq!(
+            output.stderr, "xz: foo: Value is not a non-negative decimal integer\n",
+            "{args:?}"
+        );
+    }
+});
+
+// Test that the last of more than one `-T` wins, like upstream, so that `-T+1` uses the
+// multi-threaded encoder only if no `-T` follows it.
+add_test!(last_threads_option_wins, async {
+    let data = generated_text();
+    let mut fixture = Fixture::with_file("input", b"");
+
+    let single = fixture
+        .run_cargo_like_upstream("xz", &["-T1", "-c"], &data)
+        .await;
+    assert!(single.status.success(), "{}", single.stderr);
+    let multi = fixture
+        .run_cargo_like_upstream("xz", &["-T+1", "-c"], &data)
+        .await;
+    assert!(multi.status.success(), "{}", multi.stderr);
+    assert!(single.stdout_raw != multi.stdout_raw);
+
+    for (args, expected) in [
+        (&["-T+1", "-T1"][..], &single),
+        (&["-T4", "--threads=1"], &single),
+        (&["-T1", "-T+1"], &multi),
+        (&["--threads=0", "-T+1"], &multi),
+    ] {
+        let output = fixture
+            .run_cargo_like_upstream("xz", &[args, &["-c"]].concat(), &data)
+            .await;
+        assert!(output.status.success(), "{args:?}: {}", output.stderr);
+        assert!(output.stdout_raw == expected.stdout_raw, "{args:?}");
+    }
+});
