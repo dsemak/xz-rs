@@ -642,3 +642,85 @@ add_test!(truncated_input_leaves_no_output, async {
         assert_eq!(std::fs::read(&compressed_path).unwrap(), truncated);
     }
 });
+
+// Test that the input is not removed if it is replaced while it is compressed, which is only a
+// warning, like upstream.
+#[cfg(unix)]
+add_test!(replaced_input_is_not_removed, async {
+    const FILE_NAME: &str = "replaced";
+
+    let mut fixture = Fixture::with_file(FILE_NAME, &generate_random_data(2 * MB));
+    let input = fixture.path(FILE_NAME);
+    let moved = fixture.path("moved");
+
+    // The output is created once the input has been opened. Compressing the input takes
+    // much longer than replacing it then; if xz ever finished first, renaming the removed
+    // input would fail, so the test cannot pass by accident.
+    let replacer = {
+        let input = input.clone();
+        let output = PathBuf::from(fixture.compressed_path(FILE_NAME));
+        std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + crate::MAX_DURATION;
+            while !output.exists() {
+                assert!(std::time::Instant::now() < deadline, "no output created");
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            std::fs::rename(&input, moved).unwrap();
+            std::fs::write(&input, b"new\n").unwrap();
+        })
+    };
+
+    let output = fixture.run_cargo("xz", &["-T1", "-6e", &input]).await;
+    replacer.join().unwrap();
+    assert_eq!(output.status.code(), Some(2), "stderr: {}", output.stderr);
+    assert_eq!(
+        output.stderr,
+        format!("xz: {input}: File seems to have been moved, not removing\n")
+    );
+    assert_eq!(std::fs::read(&input).unwrap(), b"new\n");
+    assert!(fixture.file_exists("moved"));
+    assert!(fixture.file_exists(&format!("{FILE_NAME}.xz")));
+});
+
+// Test that failing to remove the input is only a warning, like upstream.
+#[cfg(target_os = "macos")]
+add_test!(failure_to_remove_input_is_a_warning, async {
+    const FILE_NAME: &str = "immutable";
+
+    /// Sets the user immutable flag of a file while it is alive, so that the file can be
+    /// removed afterwards even if the test fails.
+    struct Immutable(std::ffi::CString);
+
+    impl Immutable {
+        fn set(path: &str) -> Self {
+            let path = std::ffi::CString::new(path).unwrap();
+            // SAFETY: `path` is a valid NUL-terminated string.
+            assert_eq!(
+                unsafe { libc::chflags(path.as_ptr(), libc::UF_IMMUTABLE) },
+                0
+            );
+            Self(path)
+        }
+    }
+
+    impl Drop for Immutable {
+        fn drop(&mut self) {
+            // SAFETY: `self.0` is a valid NUL-terminated string.
+            unsafe { libc::chflags(self.0.as_ptr(), 0) };
+        }
+    }
+
+    let mut fixture = Fixture::with_file(FILE_NAME, SAMPLE_TEXT.as_bytes());
+    let input = fixture.path(FILE_NAME);
+    let immutable = Immutable::set(&input);
+
+    let output = fixture.run_cargo("xz", &[&input]).await;
+    drop(immutable);
+    assert_eq!(output.status.code(), Some(2), "stderr: {}", output.stderr);
+    assert_eq!(
+        output.stderr,
+        format!("xz: {input}: Cannot remove: Operation not permitted\n")
+    );
+    assert!(fixture.file_exists(FILE_NAME));
+    assert!(fixture.file_exists(&format!("{FILE_NAME}.xz")));
+});

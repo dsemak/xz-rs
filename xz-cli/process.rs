@@ -10,7 +10,9 @@ use crate::error::{
     DiagnosticCause, Error, ExitStatus, FileFailure, IoErrorNoCode, Report, Result, Warning,
 };
 use crate::format::list::{print_list_totals, ListOutputContext, ListSummary};
-use crate::io::{generate_output_filename, open_input, open_input_file, open_output, OutputFile};
+use crate::io::{
+    generate_output_filename, open_input, open_input_file, open_output, FileIdentity, OutputFile,
+};
 use crate::operations::{compress_file, decompress_file, list_file, list_file_with_context};
 use crate::signals::{self, AbortOnSignal, BlockedSignals};
 use crate::terminal::check_stdin_processing;
@@ -18,45 +20,6 @@ use crate::terminal::check_stdin_processing;
 /// Returns `true` if the input path is stdin.
 fn is_stdin_path(input_path: &Path) -> bool {
     input_path.as_os_str().is_empty() || input_path == Path::new("-")
-}
-
-/// Removes the input file after successful processing.
-///
-/// Automatically determines whether to remove the input file based on the
-/// operation mode and configuration flags.
-///
-/// # Parameters
-///
-/// * `input_path` - Path to the input file to potentially remove (empty string for stdin)
-/// * `config` - CLI configuration controlling file retention behavior
-///
-/// # Returns
-///
-/// Returns `Ok(())` if the file was removed or if removal was not necessary.
-///
-/// # Errors
-///
-/// Returns an error if file removal fails.
-pub fn cleanup_input_file(input_path: &Path, config: &CliConfig) -> Result<()> {
-    // Never delete input file in Test mode
-    if config.mode == OperationMode::Test || config.mode == OperationMode::List {
-        return Ok(());
-    }
-
-    let is_stdin = is_stdin_path(input_path);
-
-    if !config.keep && !is_stdin && !config.stdout {
-        std::fs::remove_file(input_path).map_err(|source| {
-            DiagnosticCause::from(Error::RemoveFile {
-                source: IoErrorNoCode::new(source),
-            })
-        })?;
-
-        if config.verbose {
-            eprintln!("Removed input file: {}", input_path.display());
-        }
-    }
-    Ok(())
 }
 
 /// Processes a single file according to the CLI configuration.
@@ -70,7 +33,7 @@ pub fn cleanup_input_file(input_path: &Path, config: &CliConfig) -> Result<()> {
 /// 4. Performs the requested operation (compress/decompress/cat/test)
 /// 5. Copies the owner, permissions and timestamps of the input to the output file and,
 ///    unless `--keep` or `--no-sync` is used, synchronizes it to permanent storage
-/// 6. Cleans up the input file if configured to do so
+/// 6. Removes the input file unless `--keep` is used or the output is written to stdout
 ///
 /// # Parameters
 ///
@@ -101,7 +64,9 @@ pub fn cleanup_input_file(input_path: &Path, config: &CliConfig) -> Result<()> {
 /// - Output file exists and `force` flag is not set
 /// - Compression/decompression operation fails
 /// - Writing, synchronizing or closing the output file fails
-/// - Input file removal fails (when cleanup is enabled)
+///
+/// Like upstream, failing to remove the input, or not removing it because its name no longer
+/// refers to the file that was processed, is only a warning.
 ///
 /// If an output file was created, it is removed when processing fails. Warnings that were
 /// produced before the error, or about removing the output file, are not returned then;
@@ -231,21 +196,23 @@ fn process_file_with_warnings(
 ///
 /// Like upstream, the output file (if any) is completed (the attributes are copied and it is
 /// synchronized and closed) before the input is removed, and the input is kept if this
-/// fails. If the operation failed, the incomplete output is removed instead.
+/// fails. If the operation failed, the incomplete output is removed instead. The input is
+/// removed only if the output was written to a file, and only if its name still refers to
+/// the file that was opened.
 ///
 /// # Parameters
 ///
 /// * `result` - Result of the operation
-/// * `output_file` - The output file and the metadata of the input, unless the output is
-///   written to stdout
+/// * `output_file` - The output file and the metadata of the input, taken when it was
+///   opened, unless the output is written to stdout
 /// * `input_path` - Path to the input file, or empty string for stdin
 /// * `config` - CLI configuration
-/// * `warnings` - Receives warnings about attributes that could not be copied
+/// * `warnings` - Receives warnings about attributes that could not be copied and about
+///   removing the input
 ///
 /// # Errors
 ///
-/// Returns an error if the operation failed, if the output file cannot be completed or if
-/// the input cannot be removed.
+/// Returns an error if the operation failed or if the output file cannot be completed.
 fn complete_file(
     result: Result<()>,
     output_file: Option<(OutputFile, Metadata)>,
@@ -253,16 +220,22 @@ fn complete_file(
     config: &CliConfig,
     warnings: &mut Vec<Warning>,
 ) -> std::result::Result<(), FileFailure> {
-    match output_file {
-        Some((file, input_metadata)) => match result {
-            Ok(()) => file.finish(&input_metadata, warnings)?,
-            Err(error) => return Err(file.abort(error)),
-        },
-        None => result?,
+    let Some((file, input_metadata)) = output_file else {
+        return result.map_err(FileFailure::from);
+    };
+    match result {
+        Ok(()) => file.finish(&input_metadata, warnings)?,
+        Err(error) => return Err(file.abort(error)),
     }
 
-    // Remove input file if allowed
-    cleanup_input_file(input_path, config)?;
+    if !config.keep {
+        let removal_warnings =
+            FileIdentity::of_metadata(&input_metadata).remove(input_path, config.force);
+        if config.verbose && removal_warnings.is_empty() {
+            eprintln!("Removed input file: {}", input_path.display());
+        }
+        warnings.extend(removal_warnings);
+    }
 
     Ok(())
 }
@@ -619,10 +592,95 @@ mod tests {
     use std::io::Write;
 
     use crate::config::{CliConfig, OperationMode};
-    use crate::error::{DiagnosticCause, Error};
+    use crate::error::{DiagnosticCause, Error, Warning};
     use crate::io::OutputFile;
 
     use super::complete_file;
+
+    /// Like upstream, the input is not removed if its name no longer refers to the file that
+    /// was opened, which is only a warning.
+    #[cfg(unix)]
+    #[test]
+    fn replaced_input_is_not_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("input");
+        std::fs::write(&input, b"data").unwrap();
+        let metadata = std::fs::metadata(&input).unwrap();
+        let output = dir.path().join("input.xz");
+        let config = CliConfig {
+            mode: OperationMode::Compress,
+            ..CliConfig::default()
+        };
+
+        let mut file = OutputFile::create(&output, &config, false, false).unwrap();
+        file.write_all(b"compressed").unwrap();
+        std::fs::rename(&input, dir.path().join("moved")).unwrap();
+        std::fs::write(&input, b"new").unwrap();
+        let mut warnings = Vec::new();
+        complete_file(
+            Ok(()),
+            Some((file, metadata)),
+            &input,
+            &config,
+            &mut warnings,
+        )
+        .unwrap();
+
+        assert_eq!(
+            warnings,
+            [Warning::FileMoved {
+                path: input.clone()
+            }]
+        );
+        assert_eq!(std::fs::read(&input).unwrap(), b"new");
+        assert_eq!(std::fs::read(&output).unwrap(), b"compressed");
+    }
+
+    /// Like upstream, failing to remove the input is only a warning, and the output is kept.
+    #[cfg(unix)]
+    #[test]
+    fn failure_to_remove_input_is_a_warning() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // Root can remove files from read-only directories.
+        // SAFETY: geteuid() has no preconditions.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let input_dir = dir.path().join("read-only");
+        std::fs::create_dir(&input_dir).unwrap();
+        let input = input_dir.join("input");
+        std::fs::write(&input, b"data").unwrap();
+        let metadata = std::fs::metadata(&input).unwrap();
+        let output = dir.path().join("input.xz");
+        let config = CliConfig {
+            mode: OperationMode::Compress,
+            ..CliConfig::default()
+        };
+
+        let mut file = OutputFile::create(&output, &config, false, false).unwrap();
+        file.write_all(b"compressed").unwrap();
+        std::fs::set_permissions(&input_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let mut warnings = Vec::new();
+        let result = complete_file(
+            Ok(()),
+            Some((file, metadata)),
+            &input,
+            &config,
+            &mut warnings,
+        );
+        std::fs::set_permissions(&input_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert!(result.is_ok());
+        assert!(
+            matches!(&warnings[..], [Warning::CannotRemove { path, .. }] if *path == input),
+            "{warnings:?}"
+        );
+        assert!(input.exists());
+        assert_eq!(std::fs::read(&output).unwrap(), b"compressed");
+    }
 
     /// The input is removed only after the output file has been completed successfully, and
     /// it is kept if the operation or completing the output fails.

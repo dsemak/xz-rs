@@ -12,7 +12,7 @@ use crate::signals::AbortOnSignal;
 mod output_file;
 mod sparse_writer;
 
-pub(crate) use output_file::OutputFile;
+pub(crate) use output_file::{FileIdentity, OutputFile};
 pub(crate) use sparse_writer::SparseFileWriter;
 
 #[cfg(test)]

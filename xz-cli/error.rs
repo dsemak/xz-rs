@@ -297,18 +297,18 @@ pub enum Warning {
         reason: String,
     },
 
-    /// The incomplete output file was not removed because its name no longer refers to the
-    /// file that was created
+    /// The incomplete output file or the input file was not removed because its name no
+    /// longer refers to the file that was created or opened
     #[error("File seems to have been moved, not removing")]
-    OutputMoved {
-        /// Path to the output file
+    FileMoved {
+        /// Path to the file that was not removed
         path: PathBuf,
     },
 
-    /// The incomplete output file could not be removed
+    /// The incomplete output file or the input file could not be removed
     #[error("Cannot remove: {reason}")]
-    CannotRemoveOutput {
-        /// Path to the output file
+    CannotRemove {
+        /// Path to the file that could not be removed
         path: PathBuf,
         /// Description of the underlying I/O error
         reason: String,
@@ -316,15 +316,15 @@ pub enum Warning {
 }
 
 impl Warning {
-    /// Returns the output file this warning is about, if it concerns the output file rather
-    /// than the input.
+    /// Returns the file this warning names, if it is not necessarily the input: the output
+    /// file, or the file that was not removed, which may be either the input or the output.
     pub fn output_path(&self) -> Option<&Path> {
         match self {
             Warning::CannotSetOwner { path, .. }
             | Warning::CannotSetGroup { path, .. }
             | Warning::CannotSetPermissions { path, .. }
-            | Warning::OutputMoved { path }
-            | Warning::CannotRemoveOutput { path, .. } => Some(path),
+            | Warning::FileMoved { path }
+            | Warning::CannotRemove { path, .. } => Some(path),
             _ => None,
         }
     }
@@ -465,14 +465,6 @@ pub enum Error {
     InvalidThreadCount {
         /// The invalid thread count
         count: usize,
-    },
-
-    /// Failed to remove input file
-    #[error("Cannot remove: {source}")]
-    RemoveFile {
-        /// Underlying I/O error
-        #[source]
-        source: IoErrorNoCode,
     },
 
     /// Invalid memory limit format

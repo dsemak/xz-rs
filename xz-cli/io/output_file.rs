@@ -274,9 +274,9 @@ impl Drop for CreatedFile {
     }
 }
 
-/// Identifies the output file that was created, so that a file that has replaced it is not
-/// removed.
-struct FileIdentity {
+/// Identifies a file that was created or opened, so that a file that has replaced it under
+/// the same name is not removed.
+pub(crate) struct FileIdentity {
     /// Device and inode numbers, or `None` if they could not be determined
     #[cfg(unix)]
     dev_ino: Option<(u64, u64)>,
@@ -286,13 +286,17 @@ impl FileIdentity {
     /// Returns the identity of the open file `file`.
     #[cfg(unix)]
     fn of(file: &File) -> Self {
-        use std::os::unix::fs::MetadataExt;
-
         Self {
-            dev_ino: file
-                .metadata()
-                .ok()
-                .map(|metadata| (metadata.dev(), metadata.ino())),
+            dev_ino: file.metadata().ok().map(|metadata| dev_ino(&metadata)),
+        }
+    }
+
+    /// Returns the identity of the file whose metadata, taken from the open file, is
+    /// `metadata`.
+    #[cfg(unix)]
+    pub(crate) fn of_metadata(metadata: &Metadata) -> Self {
+        Self {
+            dev_ino: Some(dev_ino(metadata)),
         }
     }
 
@@ -302,28 +306,31 @@ impl FileIdentity {
         Self {}
     }
 
-    /// Removes the (closed) output file `path` if it still is the file that was created.
+    /// Files are not identified on non-Unix platforms, like upstream does on Windows.
+    #[cfg(not(unix))]
+    pub(crate) fn of_metadata(_metadata: &Metadata) -> Self {
+        Self {}
+    }
+
+    /// Removes the (closed) file `path` if it still is the file that was identified.
     ///
-    /// Mirrors `io_unlink()` from upstream xz, including following a symbolic link with
-    /// `--force`. Failures are only warnings.
+    /// Mirrors `io_unlink()` from upstream xz, which removes both the incomplete output file
+    /// and the input file, including following a symbolic link with `--force`. Failures are
+    /// only warnings.
     #[cfg_attr(not(unix), allow(unused_variables))]
-    fn remove(&self, path: &Path, force: bool) -> Vec<Warning> {
+    pub(crate) fn remove(&self, path: &Path, force: bool) -> Vec<Warning> {
         #[cfg(unix)]
         {
-            use std::os::unix::fs::MetadataExt;
-
             let current = if force {
                 std::fs::metadata(path)
             } else {
                 std::fs::symlink_metadata(path)
             };
-            let current = current
-                .ok()
-                .map(|metadata| (metadata.dev(), metadata.ino()));
-            // If the identity of the created file is unknown, it cannot be verified, so the
-            // file is not removed.
+            let current = current.ok().map(|metadata| dev_ino(&metadata));
+            // If the identity of the file is unknown, it cannot be verified, so the file is
+            // not removed.
             if current.is_none() || current != self.dev_ino {
-                return vec![Warning::OutputMoved {
+                return vec![Warning::FileMoved {
                     path: path.to_path_buf(),
                 }];
             }
@@ -333,12 +340,20 @@ impl FileIdentity {
         // it, but at least an attempt has been made to avoid removing the wrong file.
         match std::fs::remove_file(path) {
             Ok(()) => Vec::new(),
-            Err(source) => vec![Warning::CannotRemoveOutput {
+            Err(source) => vec![Warning::CannotRemove {
                 path: path.to_path_buf(),
                 reason: IoErrorNoCode::new(source).to_string(),
             }],
         }
     }
+}
+
+/// Returns the device and inode numbers of the file whose metadata is `metadata`.
+#[cfg(unix)]
+fn dev_ino(metadata: &Metadata) -> (u64, u64) {
+    use std::os::unix::fs::MetadataExt;
+
+    (metadata.dev(), metadata.ino())
 }
 
 /// Buffered writer for an output file that gives the file back once the output is complete.
@@ -742,7 +757,7 @@ mod tests {
         }));
         assert_eq!(
             failure.warnings,
-            [Warning::OutputMoved { path: path.clone() }]
+            [Warning::FileMoved { path: path.clone() }]
         );
         assert_eq!(std::fs::read(&path).unwrap(), b"other");
 
