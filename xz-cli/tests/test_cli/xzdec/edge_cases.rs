@@ -332,3 +332,125 @@ add_test!(unrecognized_stdin_like_upstream, async {
         "xzdec: (stdin): File format not recognized\n"
     );
 });
+
+/// Creates a fixture with the `.xz` file `a.xz` of `data`, its copy `b.xz` and the
+/// directory `dir`.
+async fn fixture_with_xz_files(data: &[u8]) -> Fixture {
+    let mut fixture = Fixture::with_file("a", data);
+    let a = fixture.path("a");
+    let output = fixture.run_cargo("xz", &["-k", &a]).await;
+    assert!(output.status.success(), "{}", output.stderr);
+    std::fs::copy(fixture.path("a.xz"), fixture.path("b.xz")).unwrap();
+    std::fs::create_dir(fixture.path("dir")).unwrap();
+    fixture
+}
+
+// Test that, like upstream, xzdec exits as soon as it has reported an error, without
+// decompressing the files after the one that failed.
+add_test!(stops_at_first_error, async {
+    let data = b"Hello\nWorld!\n".repeat(100);
+    let mut fixture = fixture_with_xz_files(&data).await;
+    let compressed = std::fs::read(fixture.path("a.xz")).unwrap();
+    std::fs::write(fixture.path("t.xz"), &compressed[..50]).unwrap();
+    let [a, b, dir, t, nope] = ["a.xz", "b.xz", "dir", "t.xz", "nope"].map(|f| fixture.path(f));
+
+    let cases = [
+        (
+            vec![dir.as_str(), &a],
+            &[][..],
+            "Error reading input file: Is a directory",
+        ),
+        (
+            vec![&a, &dir, &b],
+            &data[..],
+            "Error reading input file: Is a directory",
+        ),
+        (vec![&nope, &a], &[][..], "No such file or directory"),
+        (vec![&t, &a], &[][..], "Unexpected end of input"),
+    ];
+    for (args, expected_stdout, message) in cases {
+        let output = fixture.run_cargo_like_upstream("xzdec", &args, b"").await;
+        assert_eq!(output.status.code(), Some(1), "xzdec {args:?}");
+        let failed = args.iter().find(|&&arg| arg != a).unwrap();
+        assert_eq!(output.stderr, format!("xzdec: {failed}: {message}\n"));
+        if *failed == t {
+            // As much data as possible is decompressed from the truncated file.
+            assert!(data.starts_with(&output.stdout_raw), "xzdec {args:?}");
+        } else {
+            assert!(output.stdout_raw == expected_stdout, "xzdec {args:?}");
+        }
+    }
+
+    // Standard input is not decompressed after a file that failed either.
+    let output = fixture
+        .run_cargo_like_upstream("xzdec", &[&nope, "-"], &compressed)
+        .await;
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout_raw.is_empty());
+});
+
+// Test that, like upstream, xzdec reports corrupt data as "File is corrupt", both in the
+// headers and in the compressed data.
+add_test!(corrupt_data_like_upstream, async {
+    let data = generate_random_data(64 * 1024);
+    let mut fixture = fixture_with_xz_files(&data).await;
+    let compressed = std::fs::read(fixture.path("a.xz")).unwrap();
+
+    for offset in [8, compressed.len() / 2] {
+        let mut corrupt = compressed.clone();
+        corrupt[offset] ^= 0xFF;
+        std::fs::write(fixture.path("c.xz"), &corrupt).unwrap();
+        let c = fixture.path("c.xz");
+
+        let output = fixture
+            .run_cargo_like_upstream("xzdec", &[&c, &fixture.path("a.xz")], b"")
+            .await;
+        assert_eq!(output.status.code(), Some(1), "offset {offset}");
+        assert_eq!(output.stderr, format!("xzdec: {c}: File is corrupt\n"));
+        // The file after the corrupt one is not decompressed.
+        assert!(output.stdout_raw.len() <= data.len(), "offset {offset}");
+    }
+});
+
+// Test that, like upstream, xzdec reports unsupported options in the headers as
+// "Unsupported compression options".
+add_test!(unsupported_options_like_upstream, async {
+    for name in [
+        "unsupported-block_header.xz",
+        "unsupported-filter_flags-1.xz",
+    ] {
+        let vector = Vector::bundled(name);
+        let mut fixture = Fixture::with_vector(&vector);
+        let vector_path = fixture.path(vector.name());
+
+        let output = fixture
+            .run_cargo_like_upstream("xzdec", &[&vector_path], b"")
+            .await;
+        assert_eq!(output.status.code(), Some(1), "{name}");
+        assert!(output.stdout_raw.is_empty(), "{name}");
+        assert_eq!(
+            output.stderr,
+            format!("xzdec: {vector_path}: Unsupported compression options\n")
+        );
+    }
+});
+
+// Test that, like upstream, xzdec decompresses only the `.xz` format, so that `.lzma` input
+// is not recognized.
+add_test!(lzma_format_is_not_recognized, async {
+    let mut fixture = Fixture::with_file("a", b"data");
+    let a = fixture.path("a");
+    let output = fixture.run_cargo("xz", &["--format=lzma", &a]).await;
+    assert!(output.status.success(), "{}", output.stderr);
+    let lzma = fixture.lzma_path("a");
+
+    let output = fixture
+        .run_cargo_like_upstream("xzdec", &[&lzma], b"")
+        .await;
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout_raw.is_empty());
+    assert_eq!(
+        output.stderr,
+        format!("xzdec: {lzma}: File format not recognized\n")
+    );
+});

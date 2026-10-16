@@ -111,7 +111,8 @@ impl XzDecOpts {
             memory_limit: limits.decompress,
             mt_memory_limit: None,
             extreme: false,
-            format: xz_core::config::DecodeMode::Auto,
+            // Like upstream, only the `.xz` format is decompressed.
+            format: xz_core::config::DecodeMode::Xz,
             check: xz_core::options::IntegrityCheck::Crc64,
             filters: Vec::new(),
             block_filters: BTreeMap::new(),
@@ -164,6 +165,7 @@ mod tests {
         // Like upstream xzdec, compressed data is read from a terminal too.
         assert!(!config.refuse_terminal);
         assert!(config.report_short_input_truncated);
+        assert_eq!(config.format, xz_core::config::DecodeMode::Xz);
     }
 
     /// Test memory limit parsing
