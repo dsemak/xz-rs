@@ -77,7 +77,7 @@ add_test!(custom_suffix_option, async {
     assert!(fixture.file_exists("test.txt.foo"));
 });
 
-// Test `--suffix` option without leading dot.
+// Test that a `--suffix` without a leading dot is appended as it is, like upstream.
 add_test!(custom_suffix_without_dot, async {
     const FILE_NAME: &str = "test.txt";
 
@@ -90,7 +90,8 @@ add_test!(custom_suffix_without_dot, async {
         .run_cargo("lzma", &["--suffix=foo", "-k", &file_path])
         .await;
     assert!(out.status.success(), "lzma failed: {}", out.stderr);
-    assert!(fixture.file_exists("test.txt.foo"));
+    assert!(fixture.file_exists("test.txtfoo"));
+    assert!(!fixture.file_exists("test.txt.foo"));
 });
 
 // Test `lzma -dcf` copies input that isn't in the `.lzma` format verbatim, including `.xz`.

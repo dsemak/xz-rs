@@ -700,7 +700,8 @@ add_test!(custom_suffix_option, async {
 
     let mut fixture = Fixture::with_file(FILE_NAME, &data);
     let file_path = fixture.path(FILE_NAME);
-    let custom_compressed_name = format!("{FILE_NAME}.{CUSTOM_SUFFIX}");
+    // Like upstream, the suffix is appended as it is, without adding a dot.
+    let custom_compressed_name = format!("{FILE_NAME}{CUSTOM_SUFFIX}");
     let custom_compressed = fixture.path(&custom_compressed_name);
 
     // Compress with custom suffix
@@ -791,6 +792,116 @@ add_test!(custom_suffix_already_present, async {
         .stderr
         .contains("File already has '.xz' suffix, skipping"));
     assert!(!fixture.file_exists("already.xz.newxz"));
+});
+
+// Test that output file names are derived from input file names like upstream: `.txz` and
+// `.tlz` become `.tar`, `.lz` is recognized, `--suffix` is used as it is and in addition to
+// the built-in suffixes, and suffixes are compared case-sensitively.
+add_test!(suffixes_like_upstream, async {
+    /// Expected outcome of a case.
+    enum Outcome {
+        /// The input is replaced with the file of this name.
+        Output(&'static str),
+        /// The input is skipped with this reason.
+        Skipped(&'static str),
+    }
+    use Outcome::{Output, Skipped};
+
+    /// Program, its arguments, the name and contents of the input file, and the outcome.
+    type Case<'a> = (&'a str, &'a [&'a str], &'a str, &'a [u8], Outcome);
+
+    const UNKNOWN: &str = "Filename has an unknown suffix, skipping";
+
+    let data = SAMPLE_TEXT.as_bytes();
+    let mut fixture = Fixture::with_files(&[], &[]);
+    let xz = fixture
+        .run_with_stdin_raw(BinaryType::cargo("xz"), &["-c"], data)
+        .await
+        .stdout_raw;
+    let lzma = fixture
+        .run_with_stdin_raw(BinaryType::cargo("lzma"), &["-c"], data)
+        .await
+        .stdout_raw;
+
+    let cases: &[Case] = &[
+        ("unxz", &[], "d.txz", &xz, Output("d.tar")),
+        ("xz", &["-d"], "d.txz", &xz, Output("d.tar")),
+        ("unlzma", &[], "c.tlz", &lzma, Output("c.tar")),
+        ("unxz", &[], "c.tlz", &lzma, Output("c.tar")),
+        ("xz", &["-d"], "e.lz", &lzma, Output("e")),
+        ("unlzma", &[], "e.lz", &lzma, Output("e")),
+        (
+            "xz",
+            &["-d", "-S", ".foo"],
+            "b.txt.xz",
+            &xz,
+            Output("b.txt"),
+        ),
+        (
+            "xz",
+            &["-d", "-S", ".foo"],
+            "b.txt.foo",
+            &xz,
+            Output("b.txt"),
+        ),
+        (
+            "xz",
+            &["-d", "-S", "foo"],
+            "b.txt.foo",
+            &xz,
+            Output("b.txt."),
+        ),
+        ("xz", &["-d", "-S", "z"], "a.xz", &xz, Output("a")),
+        ("xz", &["-d"], ".xz", &xz, Skipped(UNKNOWN)),
+        ("xz", &["-d", "-S", "foo"], "foo", &xz, Skipped(UNKNOWN)),
+        #[cfg(not(windows))]
+        ("xz", &["-d"], "U.XZ", &xz, Skipped(UNKNOWN)),
+        ("xz", &["-S", "foo"], "q", data, Output("qfoo")),
+        ("xz", &["-S", ".foo"], "q.c", data, Output("q.c.foo")),
+        ("xz", &[], ".xz", data, Output(".xz.xz")),
+        (
+            "xz",
+            &["-S", "foo"],
+            "q.foo",
+            data,
+            Skipped("File already has 'foo' suffix, skipping"),
+        ),
+    ];
+
+    for (program, args, name, contents, outcome) in cases {
+        let mut fixture = Fixture::with_file(name, contents);
+        let path = fixture.path(name);
+        let mut all_args = args.to_vec();
+        all_args.push(&path);
+        let output = fixture.run_cargo(program, &all_args).await;
+        let context = format!("{program} {args:?} {name}");
+
+        match outcome {
+            Output(output_name) => {
+                assert!(output.status.success(), "{context}: {}", output.stderr);
+                assert!(!fixture.file_exists(name), "{context}");
+                // Decompressed files must contain the original data, and compressed ones
+                // must decompress back to it.
+                if *contents == data {
+                    let output_path = fixture.path(output_name);
+                    let decompressed = fixture.run_cargo("xz", &["-dc", &output_path]).await;
+                    assert!(decompressed.status.success(), "{context}");
+                    assert_eq!(decompressed.stdout_raw, data, "{context}");
+                } else {
+                    fixture.assert_files(&[output_name], &[data]);
+                }
+            }
+            Skipped(reason) => {
+                assert_eq!(output.status.code(), Some(2), "{context}");
+                assert!(
+                    output.stderr.contains(&format!("{name}: {reason}")),
+                    "{context}: unexpected stderr: {}",
+                    output.stderr
+                );
+                fixture.assert_files(&[name], &[contents]);
+            }
+        }
+    }
 });
 
 // Test --single-stream option decompresses only the first stream

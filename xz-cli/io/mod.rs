@@ -5,6 +5,8 @@ use std::fs::{File, FileTimes, Metadata, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
 
+use xz_core::config::DecodeMode;
+
 use crate::config::{CliConfig, OperationMode, DEFAULT_BUFFER_SIZE, LZMA_EXTENSION, XZ_EXTENSION};
 use crate::error::{DiagnosticCause, Error, IoErrorNoCode, Result, Warning};
 use crate::signals::AbortOnSignal;
@@ -20,7 +22,9 @@ mod tests;
 
 /// Checks if a file path has a recognized compression extension.
 ///
-/// Recognizes `.xz` and `.lzma` extensions (case-insensitive).
+/// Recognizes `.xz` and `.lzma` extensions (case-insensitive), like the `xzless` script.
+/// Output file names are derived by [`generate_output_filename`] instead, which follows the
+/// stricter suffix rules of upstream xz.
 ///
 /// # Parameters
 ///
@@ -39,15 +43,25 @@ pub fn has_compression_extension(path: &Path) -> bool {
     }
 }
 
-/// Returns the compression suffixes that are rejected when compressing a file.
-///
-/// Matches upstream xz: format-specific suffixes are always checked, even when
-/// a custom `--suffix` is specified.
-fn format_compression_suffixes(default_extension: &str) -> &'static [&'static str] {
-    if default_extension == LZMA_EXTENSION {
-        &[".lzma", ".tlz"]
-    } else {
-        &[".xz", ".txz"]
+/// Suffixes of compressed files and the suffixes that replace them in the names of the
+/// decompressed files, like in upstream xz.
+const DECOMPRESSION_SUFFIXES: [(&str, &str); 5] = [
+    (".xz", ""),
+    (".txz", ".tar"),
+    (".lzma", ""),
+    (".tlz", ".tar"),
+    (".lz", ""),
+];
+
+/// Returns the suffixes of files compressed into `format`, which are rejected when
+/// compressing. The first one is appended to the names of compressed files unless a custom
+/// suffix is given.
+fn compression_suffixes(format: DecodeMode) -> &'static [&'static str] {
+    match format {
+        DecodeMode::Auto | DecodeMode::Xz => &[".xz", ".txz"],
+        DecodeMode::Lzma => &[".lzma", ".tlz"],
+        // Raw data requires a custom suffix.
+        DecodeMode::Raw => &[],
     }
 }
 
@@ -73,11 +87,19 @@ pub fn validate_suffix(suffix: &str) -> std::result::Result<(), Error> {
 
 /// Generates an output filename based on input path and operation mode.
 ///
+/// Mirrors `suffix_get_dest_name()` from upstream xz. When compressing, the suffix of
+/// `format` or the custom `suffix` is appended to the name as it is (no dot is added).
+/// When decompressing, the suffixes of all formats (except for raw data) and then the custom
+/// `suffix` are recognized: `.txz` and `.tlz` are replaced with `.tar` and the other suffixes
+/// are removed. A name consisting of the suffix only has no suffix. Suffixes are compared
+/// case-sensitively, except on Windows.
+///
 /// # Parameters
 ///
 /// * `input` - The input file path
 /// * `mode` - The operation mode
-/// * `suffix` - Optional custom suffix for compression (e.g., ".myext")
+/// * `suffix` - Optional custom suffix (e.g., ".myext")
+/// * `format` - The file format selected with `--format`
 ///
 /// # Returns
 ///
@@ -87,100 +109,106 @@ pub fn validate_suffix(suffix: &str) -> std::result::Result<(), Error> {
 ///
 /// Returns an error in these cases:
 ///
-/// - Decompression mode: Input file lacks a recognized compression extension
-/// - Decompression mode: Cannot determine a valid file stem from the input path
+/// - Decompression mode: Input file lacks a recognized compression suffix
 /// - Compression mode: File already has a format-specific or custom suffix
+/// - Compression mode: Raw data is compressed without a custom suffix
+/// - Compression mode: The input path has no file name
 pub fn generate_output_filename(
     input: &Path,
     mode: OperationMode,
     suffix: Option<&str>,
-    default_extension: &str,
+    format: DecodeMode,
 ) -> Result<PathBuf> {
     match mode {
-        OperationMode::Compress => {
-            let mut output = input.to_path_buf();
-            // Strip leading dot from suffix if present
-            let extension = suffix.map_or(default_extension, |s| s.strip_prefix('.').unwrap_or(s));
-
-            // Refuse to compress files that already have a format-specific suffix,
-            // and (when --suffix is set) files that already have the custom suffix.
-            if let Some(file_name) = input.file_name().and_then(OsStr::to_str) {
-                for known_suffix in format_compression_suffixes(default_extension) {
-                    if file_name.ends_with(known_suffix) {
-                        return Err(DiagnosticCause::from(Warning::AlreadyHasSuffix {
-                            path: input.to_path_buf(),
-                            suffix: (*known_suffix).to_string(),
-                        }));
-                    }
-                }
-
-                if suffix.is_some() {
-                    let target_suffix = format!(".{extension}");
-                    if file_name.ends_with(&target_suffix) {
-                        return Err(DiagnosticCause::from(Warning::AlreadyHasSuffix {
-                            path: input.to_path_buf(),
-                            suffix: target_suffix,
-                        }));
-                    }
-                }
-            }
-
-            // If the file has an extension, append the compression extension after it
-            match input.extension().and_then(OsStr::to_str) {
-                Some(ext) => {
-                    let new_ext = format!("{ext}.{extension}");
-                    output.set_extension(new_ext);
-                }
-                None => {
-                    output.set_extension(extension);
-                }
-            }
-            Ok(output)
-        }
-        OperationMode::Decompress | OperationMode::Cat => {
-            // If suffix is specified, check for that suffix
-            if let Some(suf) = suffix {
-                let suf_with_dot = if suf.starts_with('.') {
-                    suf.to_string()
-                } else {
-                    format!(".{suf}")
-                };
-
-                if let Some(file_name) = input.file_name().and_then(OsStr::to_str) {
-                    if file_name.ends_with(&suf_with_dot) {
-                        let parent = input.parent().unwrap_or_else(|| Path::new("."));
-                        let new_name = &file_name[..file_name.len() - suf_with_dot.len()];
-                        return Ok(parent.join(new_name));
-                    }
-                }
-
-                return Err(DiagnosticCause::from(Warning::InvalidExtension {
-                    path: input.to_path_buf(),
-                }));
-            }
-
-            // Ensure the input file has a recognized compression extension
-            if !has_compression_extension(input) {
-                return Err(DiagnosticCause::from(Warning::InvalidExtension {
-                    path: input.to_path_buf(),
-                }));
-            }
-
-            // Get the file stem (filename without last extension)
-            let stem = input
-                .file_stem()
-                .ok_or_else(|| Error::InvalidOutputFilename {
+        OperationMode::Compress => compressed_name(input, suffix, format),
+        OperationMode::Decompress | OperationMode::Cat => uncompressed_name(input, suffix, format)
+            .ok_or_else(|| {
+                DiagnosticCause::from(Warning::InvalidExtension {
                     path: input.to_path_buf(),
                 })
-                .map_err(DiagnosticCause::from)?;
-
-            // Use the parent directory, or current directory if none
-            let parent = input.parent().unwrap_or_else(|| Path::new("."));
-            Ok(parent.join(stem))
-        }
+            }),
         // No output file for test mode or list mode
         OperationMode::Test | OperationMode::List => Ok(PathBuf::new()),
     }
+}
+
+/// Returns the name of the file into which `input` is compressed.
+///
+/// Like upstream, files that already have a suffix of `format` or the custom `suffix` are
+/// refused, even when the other one is appended.
+fn compressed_name(input: &Path, suffix: Option<&str>, format: DecodeMode) -> Result<PathBuf> {
+    let file_name = input.file_name().ok_or_else(|| {
+        DiagnosticCause::from(Error::InvalidOutputFilename {
+            path: input.to_path_buf(),
+        })
+    })?;
+
+    let format_suffixes = compression_suffixes(format);
+    if let Some(&existing) = format_suffixes
+        .iter()
+        .chain(suffix.as_slice())
+        .find(|known| strip_name_suffix(file_name, known).is_some())
+    {
+        return Err(DiagnosticCause::from(Warning::AlreadyHasSuffix {
+            path: input.to_path_buf(),
+            suffix: existing.to_string(),
+        }));
+    }
+
+    let new_suffix = suffix
+        .or_else(|| format_suffixes.first().copied())
+        .ok_or_else(|| DiagnosticCause::from(Error::RawFormatRequiresSuffix))?;
+    let mut new_name = file_name.to_os_string();
+    new_name.push(new_suffix);
+    Ok(input.with_file_name(new_name))
+}
+
+/// Returns the name of the file into which `input` is decompressed, or `None` if its suffix
+/// is unknown.
+fn uncompressed_name(input: &Path, suffix: Option<&str>, format: DecodeMode) -> Option<PathBuf> {
+    let file_name = input.file_name()?;
+
+    // Like upstream, the built-in suffixes aren't recognized for raw data.
+    let builtin = if format == DecodeMode::Raw {
+        None
+    } else {
+        DECOMPRESSION_SUFFIXES
+            .iter()
+            .find_map(|&(compressed, uncompressed)| {
+                strip_name_suffix(file_name, compressed).map(|stem| (stem, uncompressed))
+            })
+    };
+    let (stem, new_suffix) = builtin.or_else(|| {
+        suffix
+            .and_then(|suffix| strip_name_suffix(file_name, suffix))
+            .map(|stem| (stem, ""))
+    })?;
+
+    let mut new_name = stem.to_os_string();
+    new_name.push(new_suffix);
+    Some(input.with_file_name(new_name))
+}
+
+/// Returns `name` without `suffix` if it ends with `suffix` and is longer than it, like
+/// `test_suffix()` in upstream xz.
+///
+/// Like upstream, the comparison ignores the case of ASCII letters on Windows only.
+fn strip_name_suffix<'a>(name: &'a OsStr, suffix: &str) -> Option<&'a OsStr> {
+    let bytes = name.as_encoded_bytes();
+    let stem_len = bytes
+        .len()
+        .checked_sub(suffix.len())
+        .filter(|&len| len > 0)?;
+    let tail = &bytes[stem_len..];
+    let matches = if cfg!(windows) {
+        tail.eq_ignore_ascii_case(suffix.as_bytes())
+    } else {
+        tail == suffix.as_bytes()
+    };
+    // SAFETY: `tail` equals the valid UTF-8 `suffix`, except possibly for the case of ASCII
+    // letters, so `bytes` is split immediately before a valid UTF-8 substring (or at its end
+    // if `suffix` is empty), which `from_encoded_bytes_unchecked` permits.
+    matches.then(|| unsafe { OsStr::from_encoded_bytes_unchecked(&bytes[..stem_len]) })
 }
 
 /// Opens an input reader for the given path, or stdin if path is empty.

@@ -1,6 +1,7 @@
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 
+use xz_core::config::DecodeMode;
 use xz_core::options::CompressionOptions;
 use xz_core::pipeline::compress;
 
@@ -37,7 +38,7 @@ fn has_compression_extension_no_extension() {
 #[test]
 fn raw_format_requires_suffix_only_for_files() {
     let raw = CliConfig {
-        format: xz_core::config::DecodeMode::Raw,
+        format: DecodeMode::Raw,
         ..Default::default()
     };
     assert!(raw.raw_format_requires_suffix());
@@ -70,265 +71,219 @@ fn raw_format_requires_suffix_only_for_files() {
     }
 }
 
-/// Test compression output filename generation
-#[test]
-fn generate_output_filename_compress_basic() {
-    let input = Path::new("test.txt");
-    let output =
-        generate_output_filename(input, OperationMode::Compress, None, XZ_EXTENSION).unwrap();
-    assert_eq!(output, PathBuf::from("test.txt.xz"));
-
-    let input = Path::new("test");
-    let output =
-        generate_output_filename(input, OperationMode::Compress, None, XZ_EXTENSION).unwrap();
-    assert_eq!(output, PathBuf::from("test.xz"));
+/// Expected result of [`generate_output_filename`]
+#[derive(Debug, Clone, Copy)]
+enum OutputName {
+    /// The output file has this name.
+    Name(&'static str),
+    /// The input is skipped because it already has this suffix.
+    AlreadyHasSuffix(&'static str),
+    /// The input is skipped because its suffix is unknown.
+    UnknownSuffix,
 }
 
-/// Compression output generation preserves trailing dots like `xz` does.
-#[test]
-fn generate_output_filename_compress_trailing_dots() {
-    let input = Path::new("file.");
-    let output =
-        generate_output_filename(input, OperationMode::Compress, None, XZ_EXTENSION).unwrap();
-    assert_eq!(output, PathBuf::from("file..xz"));
-
-    let input = Path::new("file..");
-    let output =
-        generate_output_filename(input, OperationMode::Compress, None, XZ_EXTENSION).unwrap();
-    assert_eq!(output, PathBuf::from("file...xz"));
+/// Asserts that [`generate_output_filename`] produces the `expected` result.
+fn assert_output_name(
+    input: &str,
+    mode: OperationMode,
+    suffix: Option<&str>,
+    format: DecodeMode,
+    expected: OutputName,
+) {
+    let context = format!("{input} {mode:?} {suffix:?} {format:?}");
+    match (
+        generate_output_filename(Path::new(input), mode, suffix, format),
+        expected,
+    ) {
+        (Ok(path), OutputName::Name(name)) => assert_eq!(path, Path::new(name), "{context}"),
+        (
+            Err(DiagnosticCause::Warning(Warning::AlreadyHasSuffix { suffix, .. })),
+            OutputName::AlreadyHasSuffix(expected),
+        ) => assert_eq!(suffix, expected, "{context}"),
+        (
+            Err(DiagnosticCause::Warning(Warning::InvalidExtension { .. })),
+            OutputName::UnknownSuffix,
+        ) => {}
+        (result, expected) => panic!("{context}: expected {expected:?}, got {result:?}"),
+    }
 }
 
-/// Test compression with existing .xz extension
+/// Output file names when compressing match those of upstream xz: the suffix of the format or
+/// the custom suffix is appended as it is, and files that already have a suffix of the format
+/// or the custom suffix are refused.
 #[test]
-fn generate_output_filename_compress_double_extension() {
-    let input = Path::new("file.tar");
-    let output =
-        generate_output_filename(input, OperationMode::Compress, None, XZ_EXTENSION).unwrap();
-    assert_eq!(output, PathBuf::from("file.tar.xz"));
+fn generate_output_filename_compress_like_upstream() {
+    use DecodeMode::{Auto, Lzma, Raw, Xz};
+    use OutputName::{AlreadyHasSuffix, Name};
+
+    for (input, suffix, format, expected) in [
+        ("test.txt", None, Xz, Name("test.txt.xz")),
+        ("test", None, Auto, Name("test.xz")),
+        ("file.", None, Xz, Name("file..xz")),
+        ("file..", None, Xz, Name("file...xz")),
+        (".q", None, Xz, Name(".q.xz")),
+        ("file.tar", None, Xz, Name("file.tar.xz")),
+        ("file.tar", None, Lzma, Name("file.tar.lzma")),
+        ("/path/to/f.txt", None, Xz, Name("/path/to/f.txt.xz")),
+        ("q", Some("foo"), Xz, Name("qfoo")),
+        ("q.c", Some("foo"), Xz, Name("q.cfoo")),
+        ("q.c", Some(".foo"), Xz, Name("q.c.foo")),
+        ("foo", Some("foo"), Xz, Name("foofoo")),
+        ("q.foo", Some("foo"), Xz, AlreadyHasSuffix("foo")),
+        ("q.foo", Some(".foo"), Xz, AlreadyHasSuffix(".foo")),
+        // A name consisting of the suffix only has no suffix.
+        (".xz", None, Xz, Name(".xz.xz")),
+        ("d/.xz", None, Xz, Name("d/.xz.xz")),
+        ("q.xz", None, Xz, AlreadyHasSuffix(".xz")),
+        ("q.txz", None, Auto, AlreadyHasSuffix(".txz")),
+        ("q.xz", Some("newxz"), Xz, AlreadyHasSuffix(".xz")),
+        ("q.lzma", None, Lzma, AlreadyHasSuffix(".lzma")),
+        ("q.tlz", None, Lzma, AlreadyHasSuffix(".tlz")),
+        ("q.lzma", Some(".xz"), Lzma, AlreadyHasSuffix(".lzma")),
+        // Only the suffixes of the selected format are refused.
+        ("q.lzma", Some("newxz"), Xz, Name("q.lzmanewxz")),
+        ("q.tlz", None, Xz, Name("q.tlz.xz")),
+        ("q.txz", None, Lzma, Name("q.txz.lzma")),
+        ("q.xz", Some(".lzma"), Lzma, Name("q.xz.lzma")),
+        ("q.lz", None, Xz, Name("q.lz.xz")),
+        ("q.xz", Some(".r"), Raw, Name("q.xz.r")),
+        ("q.r", Some(".r"), Raw, AlreadyHasSuffix(".r")),
+        // Suffixes are compared case-sensitively except on Windows.
+        #[cfg(not(windows))]
+        ("q.XZ", None, Xz, Name("q.XZ.xz")),
+        #[cfg(windows)]
+        ("q.XZ", None, Xz, AlreadyHasSuffix(".xz")),
+    ] {
+        assert_output_name(input, OperationMode::Compress, suffix, format, expected);
+    }
 }
 
-/// Test compression with paths
+/// Raw data cannot be compressed into a file without a custom suffix.
 #[test]
-fn generate_output_filename_compress_with_path() {
-    let input = Path::new("/path/to/file.txt");
-    let output =
-        generate_output_filename(input, OperationMode::Compress, None, XZ_EXTENSION).unwrap();
-    assert_eq!(output, PathBuf::from("/path/to/file.txt.xz"));
-}
-
-/// Test decompression output filename generation
-#[test]
-fn generate_output_filename_decompress_basic() {
-    let input = Path::new("test.txt.xz");
-    let output =
-        generate_output_filename(input, OperationMode::Decompress, None, XZ_EXTENSION).unwrap();
-    assert_eq!(output, PathBuf::from("test.txt"));
-
-    let input = Path::new("test.lzma");
-    let output =
-        generate_output_filename(input, OperationMode::Decompress, None, XZ_EXTENSION).unwrap();
-    assert_eq!(output, PathBuf::from("test"));
-}
-
-/// Test decompression with paths
-#[test]
-fn generate_output_filename_decompress_with_path() {
-    let input = Path::new("/path/to/archive.xz");
-    let output =
-        generate_output_filename(input, OperationMode::Decompress, None, XZ_EXTENSION).unwrap();
-    assert_eq!(output, PathBuf::from("/path/to/archive"));
-}
-
-/// Test Cat mode output filename generation (same as decompress)
-#[test]
-fn generate_output_filename_cat_mode() {
-    let input = Path::new("test.txt.xz");
-    let output = generate_output_filename(input, OperationMode::Cat, None, XZ_EXTENSION).unwrap();
-    assert_eq!(output, PathBuf::from("test.txt"));
-}
-
-/// Test Test mode returns empty path
-#[test]
-fn generate_output_filename_test_mode() {
-    let input = Path::new("test.xz");
-    let output = generate_output_filename(input, OperationMode::Test, None, XZ_EXTENSION).unwrap();
-    assert_eq!(output, PathBuf::new());
-}
-
-/// Test decompression with invalid extension fails
-#[test]
-fn generate_output_filename_decompress_invalid_extension() {
-    let input = Path::new("test.txt");
-    let result = generate_output_filename(input, OperationMode::Decompress, None, XZ_EXTENSION);
-    assert!(result.is_err());
-    assert!(matches!(
-        result.unwrap_err(),
-        DiagnosticCause::Warning(Warning::InvalidExtension { .. })
-    ));
-}
-
-/// Test decompression with no extension fails
-#[test]
-fn generate_output_filename_decompress_no_extension() {
-    let input = Path::new("test");
-    let result = generate_output_filename(input, OperationMode::Decompress, None, XZ_EXTENSION);
-    assert!(result.is_err());
-}
-
-/// Test compression with custom suffix
-#[test]
-fn generate_output_filename_compress_custom_suffix() {
-    let input = Path::new("test.txt");
-    let output =
-        generate_output_filename(input, OperationMode::Compress, Some("myext"), XZ_EXTENSION)
-            .unwrap();
-    assert_eq!(output, PathBuf::from("test.txt.myext"));
-
-    let input = Path::new("file");
-    let output =
-        generate_output_filename(input, OperationMode::Compress, Some("gz"), XZ_EXTENSION).unwrap();
-    assert_eq!(output, PathBuf::from("file.gz"));
-}
-
-/// Test compression with custom suffix that includes dot
-#[test]
-fn generate_output_filename_compress_custom_suffix_with_dot() {
-    let input = Path::new("test.txt");
-    let output = generate_output_filename(
-        input,
-        OperationMode::Compress,
-        Some(".custom"),
-        XZ_EXTENSION,
-    )
-    .unwrap();
-    // Leading dot should be stripped, so we get .custom not ..custom
-    assert_eq!(output, PathBuf::from("test.txt.custom"));
-}
-
-/// Test decompression with custom suffix
-#[test]
-fn generate_output_filename_decompress_custom_suffix() {
-    let input = Path::new("test.txt.myext");
-    let output = generate_output_filename(
-        input,
-        OperationMode::Decompress,
-        Some("myext"),
-        XZ_EXTENSION,
-    )
-    .unwrap();
-    assert_eq!(output, PathBuf::from("test.txt"));
-
-    let input = Path::new("file.custom");
-    let output = generate_output_filename(
-        input,
-        OperationMode::Decompress,
-        Some(".custom"),
-        XZ_EXTENSION,
-    )
-    .unwrap();
-    assert_eq!(output, PathBuf::from("file"));
-}
-
-/// Test decompression with custom suffix fails on wrong extension
-#[test]
-fn generate_output_filename_decompress_custom_suffix_mismatch() {
-    let input = Path::new("test.txt.xz");
+fn generate_output_filename_compress_raw_requires_suffix() {
     let result = generate_output_filename(
-        input,
-        OperationMode::Decompress,
-        Some("myext"),
-        XZ_EXTENSION,
+        Path::new("test"),
+        OperationMode::Compress,
+        None,
+        DecodeMode::Raw,
     );
-    assert!(result.is_err());
     assert!(matches!(
         result,
-        Err(DiagnosticCause::Warning(Warning::InvalidExtension { .. }))
+        Err(DiagnosticCause::Error(Error::RawFormatRequiresSuffix))
     ));
 }
 
-/// Test compression fails when file already has the target suffix
+/// Output file names when decompressing match those of upstream xz: the suffixes of all
+/// formats are recognized whatever the format (except for raw data) before the custom suffix,
+/// `.txz` and `.tlz` are replaced with `.tar`, and the custom suffix is removed as it is.
 #[test]
-fn generate_output_filename_compress_already_has_suffix() {
-    let input = Path::new("test.txt.xz");
-    let result = generate_output_filename(input, OperationMode::Compress, None, XZ_EXTENSION);
-    assert!(result.is_err());
-    assert!(matches!(
-        result,
-        Err(DiagnosticCause::Warning(Warning::AlreadyHasSuffix { .. }))
-    ));
+fn generate_output_filename_decompress_like_upstream() {
+    use DecodeMode::{Auto, Lzma, Raw, Xz};
+    use OutputName::{Name, UnknownSuffix};
 
-    let input = Path::new("test.custom");
-    let result =
-        generate_output_filename(input, OperationMode::Compress, Some("custom"), XZ_EXTENSION);
-    assert!(result.is_err());
-    assert!(matches!(
-        result,
-        Err(DiagnosticCause::Warning(Warning::AlreadyHasSuffix { .. }))
-    ));
+    for (input, suffix, format, expected) in [
+        ("t.txt.xz", None, Auto, Name("t.txt")),
+        ("t.lzma", None, Auto, Name("t")),
+        ("/p/to/a.xz", None, Xz, Name("/p/to/a")),
+        ("d.txz", None, Auto, Name("d.tar")),
+        ("c.tlz", None, Lzma, Name("c.tar")),
+        ("c.tlz", None, Auto, Name("c.tar")),
+        ("e.lz", None, Auto, Name("e")),
+        ("e.lz", None, Lzma, Name("e")),
+        // The format of the file is checked when it is decompressed.
+        ("c.txz", None, Lzma, Name("c.tar")),
+        ("a.lzma", None, Xz, Name("a")),
+        ("t.txt", None, Auto, UnknownSuffix),
+        ("test", None, Auto, UnknownSuffix),
+        ("t.xz.txt", None, Auto, UnknownSuffix),
+        // A name consisting of the suffix only has no suffix.
+        (".xz", None, Auto, UnknownSuffix),
+        (".txz", None, Auto, UnknownSuffix),
+        ("d/.xz", None, Auto, UnknownSuffix),
+        ("foo", Some("foo"), Auto, UnknownSuffix),
+        // The custom suffix is recognized in addition to the built-in ones.
+        ("b.txt.xz", Some(".foo"), Auto, Name("b.txt")),
+        ("b.txt.foo", Some(".foo"), Auto, Name("b.txt")),
+        ("b.txt.foo", Some("foo"), Auto, Name("b.txt.")),
+        ("b.txtfoo", Some("foo"), Auto, Name("b.txt")),
+        ("a.xz", Some("z"), Auto, Name("a")),
+        ("b.myext.gz", Some("myext"), Auto, UnknownSuffix),
+        // Raw data has only the custom suffix.
+        ("a.r", Some(".r"), Raw, Name("a")),
+        ("a.xz", Some(".r"), Raw, UnknownSuffix),
+        ("a.xz", Some("xz"), Raw, Name("a.")),
+        ("a.txz", Some(".txz"), Raw, Name("a")),
+        // Suffixes are compared case-sensitively except on Windows.
+        #[cfg(not(windows))]
+        ("U.XZ", None, Auto, UnknownSuffix),
+        #[cfg(not(windows))]
+        ("U.Txz", None, Auto, UnknownSuffix),
+        #[cfg(windows)]
+        ("U.XZ", None, Auto, Name("U")),
+        #[cfg(windows)]
+        ("U.Txz", None, Auto, Name("U.tar")),
+    ] {
+        assert_output_name(input, OperationMode::Decompress, suffix, format, expected);
+        assert_output_name(input, OperationMode::Cat, suffix, format, expected);
+    }
+}
 
-    let input = Path::new("test.myext");
-    let result =
-        generate_output_filename(input, OperationMode::Compress, Some(".myext"), XZ_EXTENSION);
-    assert!(result.is_err());
+/// Non-UTF-8 names are handled byte by byte, like upstream.
+#[cfg(unix)]
+#[test]
+fn generate_output_filename_non_utf8_names() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let path = |bytes: &[u8]| Path::new(OsStr::from_bytes(bytes)).to_path_buf();
+
+    let output = generate_output_filename(
+        &path(b"n\xff.txz"),
+        OperationMode::Decompress,
+        None,
+        DecodeMode::Auto,
+    )
+    .unwrap();
+    assert_eq!(output, path(b"n\xff.tar"));
+
+    let output = generate_output_filename(
+        &path(b"n\xff.foo"),
+        OperationMode::Decompress,
+        Some(".foo"),
+        DecodeMode::Auto,
+    )
+    .unwrap();
+    assert_eq!(output, path(b"n\xff"));
+
+    let output = generate_output_filename(
+        &path(b"n\xff"),
+        OperationMode::Compress,
+        None,
+        DecodeMode::Auto,
+    )
+    .unwrap();
+    assert_eq!(output, path(b"n\xff.xz"));
+
+    let result = generate_output_filename(
+        &path(b"n\xff.xz"),
+        OperationMode::Compress,
+        None,
+        DecodeMode::Auto,
+    );
     assert!(matches!(
         result,
         Err(DiagnosticCause::Warning(Warning::AlreadyHasSuffix { .. }))
     ));
 }
 
-/// Test compression fails when file has format suffix but custom --suffix is set
+/// Test and list modes have no output file.
 #[test]
-fn generate_output_filename_compress_already_has_format_suffix_with_custom() {
-    let input = Path::new("test.txt.xz");
-    let result =
-        generate_output_filename(input, OperationMode::Compress, Some("newxz"), XZ_EXTENSION);
-    assert!(result.is_err());
-    assert!(matches!(
-        result,
-        Err(DiagnosticCause::Warning(Warning::AlreadyHasSuffix {
-            suffix,
-            ..
-        })) if suffix == ".xz"
-    ));
-
-    let input = Path::new("archive.txz");
-    let result = generate_output_filename(input, OperationMode::Compress, None, XZ_EXTENSION);
-    assert!(result.is_err());
-    assert!(matches!(
-        result,
-        Err(DiagnosticCause::Warning(Warning::AlreadyHasSuffix {
-            suffix,
-            ..
-        })) if suffix == ".txz"
-    ));
-
-    // .lzma is not a format suffix for xz; compressing with a custom suffix is allowed.
-    let input = Path::new("test.lzma");
-    let output =
-        generate_output_filename(input, OperationMode::Compress, Some("newxz"), XZ_EXTENSION)
-            .unwrap();
-    assert_eq!(output, PathBuf::from("test.lzma.newxz"));
-}
-
-/// Test compression suffix check is not bypassed by force
-#[test]
-fn generate_output_filename_compress_suffix_check_ignores_force() {
-    let input = Path::new("test.txt.xz");
-    let result = generate_output_filename(input, OperationMode::Compress, None, XZ_EXTENSION);
-    assert!(result.is_err());
-    assert!(matches!(
-        result,
-        Err(DiagnosticCause::Warning(Warning::AlreadyHasSuffix { .. }))
-    ));
-
-    let input = Path::new("test.custom");
-    let result =
-        generate_output_filename(input, OperationMode::Compress, Some("custom"), XZ_EXTENSION);
-    assert!(result.is_err());
-    assert!(matches!(
-        result,
-        Err(DiagnosticCause::Warning(Warning::AlreadyHasSuffix { .. }))
-    ));
+fn generate_output_filename_test_and_list_modes() {
+    for mode in [OperationMode::Test, OperationMode::List] {
+        let output =
+            generate_output_filename(Path::new("test.xz"), mode, None, DecodeMode::Auto).unwrap();
+        assert_eq!(output, PathBuf::new());
+    }
 }
 
 /// Test [`CliConfig`] default values

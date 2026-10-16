@@ -211,17 +211,11 @@ fn process_file_with_warnings(
     // Name and create the output file.
     let mut output_file = match input_metadata {
         Some(input_metadata) => {
-            let default_extension = match (config.mode, config.format) {
-                (OperationMode::Compress, xz_core::config::DecodeMode::Lzma) => {
-                    crate::config::LZMA_EXTENSION
-                }
-                _ => crate::config::XZ_EXTENSION,
-            };
             let path = generate_output_filename(
                 input_path,
                 config.mode,
                 config.suffix.as_deref(),
-                default_extension,
+                config.format,
             )?;
             // When decompressing to a file, attempt to create sparse output by seeking over
             // long zero runs.

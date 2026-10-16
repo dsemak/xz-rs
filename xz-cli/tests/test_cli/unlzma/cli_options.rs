@@ -90,7 +90,8 @@ add_test!(custom_suffix_option, async {
     fixture.assert_files(&[FILE_NAME], &[data]);
 });
 
-// Test `--suffix` option without leading dot.
+// Test that a `--suffix` without a leading dot is appended and removed as it is, like
+// upstream.
 add_test!(custom_suffix_without_dot, async {
     const FILE_NAME: &str = "suffix_no_dot.txt";
 
@@ -99,16 +100,15 @@ add_test!(custom_suffix_without_dot, async {
 
     let file_path = fixture.path(FILE_NAME);
 
-    // Create `.foo` using lzma without leading dot in suffix.
     let out = fixture
         .run_cargo("lzma", &["--suffix=foo", "-k", &file_path])
         .await;
     assert!(out.status.success(), "lzma failed: {}", out.stderr);
-    assert!(fixture.file_exists("suffix_no_dot.txt.foo"));
+    assert!(fixture.file_exists("suffix_no_dot.txtfoo"));
 
     fixture.remove_file(FILE_NAME);
 
-    let foo_path = format!("{}.foo", fixture.path(FILE_NAME));
+    let foo_path = format!("{}foo", fixture.path(FILE_NAME));
     let out = fixture
         .run_cargo("unlzma", &["--suffix=foo", &foo_path])
         .await;
