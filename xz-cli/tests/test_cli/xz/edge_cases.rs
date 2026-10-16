@@ -912,3 +912,22 @@ add_test!(failure_to_remove_input_is_a_warning, async {
     assert!(fixture.file_exists(FILE_NAME));
     assert!(fixture.file_exists(&format!("{FILE_NAME}.xz")));
 });
+
+// Test compressing stdin that is larger than the pipe buffers with one thread. The
+// single-threaded encoder writes compressed output while it is still reading its input, so
+// this deadlocks unless stdin is written while stdout is read.
+add_test!(single_threaded_stdin_larger_than_pipe_buffer, async {
+    let data = generate_random_data(4 * MB);
+    let mut fixture = Fixture::with_file("dummy", b"");
+
+    let compressed = fixture
+        .run_with_stdin_raw(BinaryType::cargo("xz"), &["-T1", "-c"], &data)
+        .await;
+    assert!(compressed.status.success(), "{}", compressed.stderr);
+
+    let decompressed = fixture
+        .run_with_stdin_raw(BinaryType::cargo("xz"), &["-dc"], &compressed.stdout_raw)
+        .await;
+    assert!(decompressed.status.success(), "{}", decompressed.stderr);
+    assert!(decompressed.stdout_raw == data);
+});

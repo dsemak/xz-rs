@@ -456,21 +456,16 @@ impl Fixture {
             .kill_on_drop(true);
         let mut child = command.spawn().unwrap();
 
-        if let Some(stdin_bytes) = stdin_bytes {
-            if let Some(ref mut stdin) = child.stdin {
-                stdin.write_all(&stdin_bytes).await.unwrap_or_else(|err| {
-                    // Some commands intentionally exit early (e.g. rejecting stdin).
-                    // In such cases, the child may close its stdin before we finish writing.
-                    if err.kind() == std::io::ErrorKind::BrokenPipe {
-                        return;
-                    }
-                    panic!("failed write to stdin ({} bytes): {err}", stdin_bytes.len());
-                });
-            }
-        }
-
-        // Drop stdin to send EOF to the child process
-        drop(child.stdin.take());
+        // Write stdin in a separate task while stdout and stderr are being read. A child
+        // that writes output while it is still reading its input (e.g. single-threaded
+        // `xz`) would otherwise block on a full stdout pipe while we block on a full stdin
+        // pipe. The task drops stdin once everything is written, which sends EOF to the
+        // child process. Without stdin bytes, stdin is dropped here right away.
+        let stdin = child.stdin.take();
+        let stdin_len = stdin_bytes.as_ref().map_or(0, Vec::len);
+        let stdin_writer = stdin_bytes.zip(stdin).map(|(stdin_bytes, mut stdin)| {
+            tokio::spawn(async move { stdin.write_all(&stdin_bytes).await })
+        });
 
         // Use wait_with_output directly to avoid deadlock with large outputs.
         // The pipe buffers can fill up if we wait() before reading stdout/stderr.
@@ -479,6 +474,25 @@ impl Fixture {
         tokio::select! {
             raw_output = wait_output => {
                 let raw_output = raw_output.unwrap();
+                if let Some(stdin_writer) = stdin_writer {
+                    // The child has exited, so a writer that is still running can only be
+                    // blocked on a pipe kept open by a process that never reads it.
+                    if !stdin_writer.is_finished() {
+                        stdin_writer.abort();
+                    }
+                    match stdin_writer.await {
+                        // Some commands intentionally exit early (e.g. rejecting stdin).
+                        // In such cases, the child may close its stdin before we finish
+                        // writing.
+                        Ok(Err(err)) if err.kind() == std::io::ErrorKind::BrokenPipe => {}
+                        Ok(Err(err)) => {
+                            panic!("failed write to stdin ({stdin_len} bytes): {err}")
+                        }
+                        Ok(Ok(())) => {}
+                        Err(err) if err.is_cancelled() => {}
+                        Err(err) => panic!("stdin writer task failed: {err}"),
+                    }
+                }
                 Output {
                     status: raw_output.status,
                     stdout_raw: raw_output.stdout.clone(),
@@ -487,6 +501,9 @@ impl Fixture {
                 }
             }
             msg = kill_receiver => {
+                if let Some(stdin_writer) = stdin_writer {
+                    stdin_writer.abort();
+                }
                 if msg.is_ok() {
                     // The test framework requested a kill, but we can't easily
                     // kill here since we've already started wait_with_output.
