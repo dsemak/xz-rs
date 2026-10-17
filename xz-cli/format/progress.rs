@@ -95,22 +95,10 @@ impl ProgressIndicator {
             compress: self.compress,
             expected_in_size: 0,
             start: None,
-            end: None,
+            failed: None,
         };
         (progress, header)
     }
-}
-
-/// The final statistics of processing a file, recorded by [`FileProgress::finish`].
-#[derive(Debug)]
-pub(crate) struct ProgressEnd {
-    /// The statistics to show.
-    pub(crate) message: String,
-    /// Whether processing has finished successfully. Otherwise, the statistics are shown
-    /// before the error that ended processing, if it is reported, and again after it.
-    pub(crate) finished: bool,
-    /// Number of warnings about the file that precede the statistics.
-    pub(crate) warnings_before: usize,
 }
 
 /// The progress of processing one file, started by [`ProgressIndicator::start_file`].
@@ -128,8 +116,8 @@ pub(crate) struct FileProgress {
     expected_in_size: u64,
     /// When processing the data started, or `None` if it hasn't started.
     start: Option<Instant>,
-    /// The final statistics, once processing has ended.
-    end: Option<ProgressEnd>,
+    /// The final statistics, once processing has failed.
+    failed: Option<String>,
 }
 
 impl FileProgress {
@@ -142,7 +130,7 @@ impl FileProgress {
             compress: false,
             expected_in_size: 0,
             start: None,
-            end: None,
+            failed: None,
         }
     }
 
@@ -154,29 +142,36 @@ impl FileProgress {
     }
 
     /// Records that processing the data has ended once `position` has been processed,
-    /// successfully if `finished`, after `warnings_before` warnings about the file, like
-    /// upstream `message_progress_end()`.
+    /// successfully if `finished`, like upstream `message_progress_end()`.
     ///
     /// `position` holds the input consumed by the coder and the output it produced. See
     /// [`Self::statistics`] for when nothing is shown.
-    pub(crate) fn finish(
-        &mut self,
-        position: StreamSummary,
-        finished: bool,
-        warnings_before: usize,
-    ) {
-        self.end = self
-            .statistics(position, finished)
-            .map(|message| ProgressEnd {
-                message,
-                finished,
-                warnings_before,
-            });
+    ///
+    /// # Returns
+    ///
+    /// The final statistics to show right away if processing has finished. Otherwise they
+    /// are kept for [`Self::take_failed`], as they are shown before the error that ended
+    /// processing, if it is reported, and again after it.
+    pub(crate) fn finish(&mut self, position: StreamSummary, finished: bool) -> Option<String> {
+        let statistics = self.statistics(position, finished);
+        if finished {
+            return statistics;
+        }
+        self.failed = statistics;
+        None
     }
 
-    /// Takes the final statistics recorded by [`Self::finish`], if any are shown.
-    pub(crate) fn take_end(&mut self) -> Option<ProgressEnd> {
-        self.end.take()
+    /// Returns the statistics once `position` has been processed that upstream shows before a
+    /// message while the data is processed, like `progress_flush(false)`, if any are shown
+    /// (see [`Self::statistics`]).
+    pub(crate) fn interim_statistics(&self, position: StreamSummary) -> Option<String> {
+        self.statistics(position, false)
+    }
+
+    /// Takes the final statistics of processing that has failed recorded by
+    /// [`Self::finish`], if any are shown.
+    pub(crate) fn take_failed(&mut self) -> Option<String> {
+        self.failed.take()
     }
 
     /// Returns the statistics of processing the data once `position` has been processed,
@@ -371,7 +366,7 @@ mod tests {
             compress,
             expected_in_size: 0,
             start: None,
-            end: None,
+            failed: None,
         };
         progress.start(in_size);
         progress
@@ -453,8 +448,8 @@ mod tests {
         assert_eq!(progress.statistics(position, true), None);
     }
 
-    /// Test that the final statistics are recorded once processing has ended, together with
-    /// whether it has finished and the number of warnings before them, and taken only once.
+    /// Test that the final statistics are returned once processing has finished, and kept
+    /// once it has failed, to be taken only once.
     #[test]
     fn final_statistics_are_recorded_at_the_end() {
         let mut progress = started("trunc.xz", false, false, 67);
@@ -462,17 +457,17 @@ mod tests {
             bytes_read: 67,
             bytes_written: 13,
         };
-        progress.finish(position, false, 1);
-        let end = progress.take_end().unwrap();
-        assert_eq!(end.message, "trunc.xz: 99.9 %, 67 B / 13 B = 5.154");
-        assert!(!end.finished);
-        assert_eq!(end.warnings_before, 1);
-        assert!(progress.take_end().is_none());
+        assert_eq!(progress.finish(position, false), None);
+        assert_eq!(
+            progress.take_failed().as_deref(),
+            Some("trunc.xz: 99.9 %, 67 B / 13 B = 5.154")
+        );
+        assert!(progress.take_failed().is_none());
 
-        progress.finish(StreamSummary::default(), false, 0);
-        assert!(progress.take_end().is_none());
-        progress.finish(StreamSummary::default(), true, 0);
-        assert!(progress.take_end().is_some_and(|end| end.finished));
+        assert_eq!(progress.finish(StreamSummary::default(), false), None);
+        assert!(progress.take_failed().is_none());
+        assert!(progress.finish(StreamSummary::default(), true).is_some());
+        assert!(progress.take_failed().is_none());
     }
 
     /// Test that the final statistics are shown in the columns of the progress indicator

@@ -11,7 +11,7 @@ use crate::error::{
 };
 use crate::io::write_stdout;
 use crate::operations::check_compression_settings;
-use crate::process::{run_cli_with_listed_files, ListedFiles};
+use crate::process::{run_cli_printing, ListedFiles};
 use crate::signals::{exit_if_signaled, install_signal_handlers, restore_default_sigpipe};
 use crate::terminal::check_compressed_output;
 use crate::utils::argfiles::{NameList, Names};
@@ -66,10 +66,8 @@ pub fn xz_main(invocation: Invocation) {
         process::exit(1);
     }
 
-    let report = run_cli_with_listed_files(&files, listed, &config, program);
-    for message in report.stderr_messages(config.quiet) {
-        eprintln!("{message}");
-    }
+    // Like upstream, the diagnostics are printed while the files are processed.
+    let report = run_cli_printing(&files, listed, &config, program);
     // If a signal aborted the operation, terminate with it now that the output file has been
     // removed and the diagnostics have been printed.
     exit_if_signaled();

@@ -63,7 +63,7 @@ mod tests {
     ) -> (DecompressionOptions, Arc<Mutex<Vec<u32>>>) {
         let check_ids = Arc::new(Mutex::new(Vec::new()));
         let recorded = Arc::clone(&check_ids);
-        let options = options.with_unsupported_check_handler(move |check_id| {
+        let options = options.with_unsupported_check_handler(move |check_id, _| {
             recorded.lock().unwrap().push(check_id);
         });
         (options, check_ids)

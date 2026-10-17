@@ -1,9 +1,10 @@
 //! Error types for XZ CLI operations.
 
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use thiserror::Error;
+use xz_core::config::StreamSummary;
 
 use crate::utils::bytes::round_up_to_mib;
 
@@ -109,19 +110,60 @@ pub struct Report {
     /// The messages of the progress indicator of `--verbose`, in order, each with the
     /// number of [`Self::diagnostics`] that precede it.
     pub progress: Vec<(usize, String)>,
+    /// Quiet level with which the diagnostics and the messages of the progress indicator
+    /// are printed to stderr as soon as they are recorded, if they are.
+    print_quiet: Option<u8>,
+    /// Whether printing a message to stderr has failed.
+    print_failed: bool,
 }
 
 impl Report {
+    /// Creates an empty report that prints each diagnostic and each message of the progress
+    /// indicator to stderr as soon as it is recorded, like upstream `xz` reports them while
+    /// it processes the files, leaving out the diagnostics that the quiet level `quiet`
+    /// suppresses (see [`format_diagnostic_for_stderr`]).
+    pub(crate) fn printing_to_stderr(quiet: u8) -> Self {
+        Self {
+            print_quiet: Some(quiet),
+            ..Self::default()
+        }
+    }
+
     /// Records a diagnostic and updates aggregated status.
     pub fn record(&mut self, cause: DiagnosticCause, program: &str, file: Option<&Path>) {
         self.status.observe_cli_error(&cause);
-        self.diagnostics.push(Diagnostic::new(cause, program, file));
+        let diagnostic = Diagnostic::new(cause, program, file);
+        if let Some(message) = self
+            .print_quiet
+            .and_then(|quiet| format_diagnostic_for_stderr(quiet, &diagnostic))
+        {
+            self.print(&message);
+        }
+        self.diagnostics.push(diagnostic);
     }
 
     /// Records a message of the progress indicator, which follows the diagnostics recorded
     /// so far.
     pub fn record_progress(&mut self, message: String) {
+        if self.print_quiet.is_some() {
+            self.print(&message);
+        }
         self.progress.push((self.diagnostics.len(), message));
+    }
+
+    /// Returns `true` if printing a message to stderr as soon as it was recorded has failed,
+    /// which like upstream `xz` makes the exit status an error once all files have been
+    /// processed.
+    pub(crate) fn printing_failed(&self) -> bool {
+        self.print_failed
+    }
+
+    /// Prints `message` to stderr, remembering a failure instead of stopping processing
+    /// like upstream `xz`.
+    fn print(&mut self, message: &str) {
+        if writeln!(io::stderr().lock(), "{message}").is_err() {
+            self.print_failed = true;
+        }
     }
 
     /// Returns the diagnostics and the messages of the progress indicator in the order in
@@ -916,6 +958,25 @@ fn filters_option_suffix(chain: u32) -> String {
 
 /// Specialized `Result` type for XZ CLI operations.
 pub type Result<T> = std::result::Result<T, DiagnosticCause>;
+
+/// Receives warnings as they are produced, so that they can be reported right away.
+pub(crate) trait WarningSink {
+    /// Receives `warning`.
+    fn warn(&mut self, warning: Warning);
+
+    /// Receives `warning`, produced while the data is processed once `position` has been
+    /// processed, before which upstream `xz` shows the statistics of its progress indicator
+    /// so far.
+    fn warn_while_processing(&mut self, warning: Warning, _position: StreamSummary) {
+        self.warn(warning);
+    }
+}
+
+impl WarningSink for Vec<Warning> {
+    fn warn(&mut self, warning: Warning) {
+        self.push(warning);
+    }
+}
 
 /// A failure to process a file, together with the warnings that upstream xz reports after
 /// the error, such as failing to remove the incomplete output file.

@@ -6,7 +6,9 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use crate::config::{CliConfig, DEFAULT_BUFFER_SIZE};
-use crate::error::{DiagnosticCause, Error, FileFailure, IoErrorNoCode, Result, Warning};
+use crate::error::{
+    DiagnosticCause, Error, FileFailure, IoErrorNoCode, Result, Warning, WarningSink,
+};
 
 use super::{copy_attributes, open_output_file, SparseFileWriter};
 
@@ -80,7 +82,8 @@ impl OutputFile {
     ///
     /// * `input_metadata` - Metadata of the input file, taken when it was opened
     /// * `warnings` - Receives warnings about attributes that could not be copied (see
-    ///   [`copy_attributes`]). Like upstream, they are reported even if a later step fails.
+    ///   [`copy_attributes`]) as they are produced. Like upstream, they are reported even if a
+    ///   later step fails.
     ///
     /// # Errors
     ///
@@ -89,7 +92,7 @@ impl OutputFile {
     pub(crate) fn finish(
         self,
         input_metadata: &Metadata,
-        warnings: &mut Vec<Warning>,
+        warnings: &mut dyn WarningSink,
     ) -> std::result::Result<(), FileFailure> {
         let Self {
             writer,
@@ -208,7 +211,7 @@ fn finish_file(
     path: &Path,
     directory: Option<OutputDirectory>,
     input_metadata: &Metadata,
-    warnings: &mut Vec<Warning>,
+    warnings: &mut dyn WarningSink,
 ) -> Result<()> {
     // Seeking or setting the length of a sparse file can fail here too. Unlike upstream,
     // which reports a failed seek as "Seeking failed when trying to create a sparse file",
@@ -221,7 +224,9 @@ fn finish_file(
         })
     })?;
 
-    warnings.extend(copy_attributes(input_metadata, &file, path));
+    for warning in copy_attributes(input_metadata, &file, path) {
+        warnings.warn(warning);
+    }
 
     if let Some(directory) = directory {
         directory.sync(&file, path)?;

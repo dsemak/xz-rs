@@ -1,4 +1,6 @@
 use crate::add_test;
+#[cfg(unix)]
+use crate::common::BinaryType;
 use crate::common::{Fixture, Vector};
 
 const HELLO_WORLD: &[u8] = b"Hello\nWorld!\n";
@@ -372,6 +374,105 @@ add_test!(unsupported_check_warning_precedes_later_error, async {
         let output = fixture.run_cargo_like_upstream("xz", args, &input).await;
         assert_eq!(output.status.code(), Some(1), "{args:?}: {}", output.stderr);
         assert_eq!(output.stderr, expected_stderr, "{args:?}");
+    }
+});
+
+// Test that the warning about a Stream whose integrity check isn't supported is printed as
+// soon as its Stream Header is reached, like upstream: after the data of the files before,
+// but before the data decompressed after it, with stdout and stderr going to the same pipe.
+// Like upstream, the data of the Streams before it in the same file, which is small enough,
+// is still buffered then.
+#[cfg(unix)]
+add_test!(unsupported_check_warning_precedes_later_output, async {
+    let supported = Vector::bundled("good-1-check-crc32.xz");
+    let unsupported = Vector::bundled("unsupported-check.xz");
+    let corrupt = Vector::bundled("bad-1-check-crc32.xz");
+    let mut fixture = Fixture::with_vectors(&[
+        Vector::bundled(supported.name()),
+        Vector::bundled(unsupported.name()),
+    ]);
+    let xz = BinaryType::cargo("xz").get_path();
+    let warning = format!("xz: {UNSUPPORTED_CHECK_WARNING}\n");
+    let hello = std::str::from_utf8(HELLO_WORLD).unwrap();
+    let cases = [
+        (
+            [supported.data(), unsupported.data()].concat(),
+            format!("{warning}{hello}{hello}"),
+        ),
+        (
+            [unsupported.data(), supported.data()].concat(),
+            format!("{warning}{hello}{hello}"),
+        ),
+        (
+            [unsupported.data(), corrupt.data()].concat(),
+            format!("{warning}{hello}{hello}xz: (stdin): Compressed data is corrupt\n"),
+        ),
+    ];
+
+    for (input, expected) in &cases {
+        for threads in ["-T1", "-T2"] {
+            let script = format!("exec \"$0\" -dc {threads} 2>&1");
+            let output = fixture
+                .run_with_stdin_raw(BinaryType::system("sh"), &["-c", &script, &xz], input)
+                .await;
+            assert_eq!(output.stdout, *expected, "{threads}");
+        }
+    }
+
+    let files = [
+        fixture.path(supported.name()),
+        fixture.path(unsupported.name()),
+    ];
+    let script = "exec \"$0\" -dc -T1 \"$@\" 2>&1";
+    let output = fixture
+        .run_with_stdin_raw(
+            BinaryType::system("sh"),
+            &["-c", script, &xz, &files[0], &files[1]],
+            b"",
+        )
+        .await;
+    assert_eq!(
+        output.stdout,
+        format!(
+            "{hello}xz: {}: Unsupported type of integrity check; not verifying file \
+             integrity\n{hello}",
+            files[1]
+        )
+    );
+});
+
+// Test that failing to print the warning about a Stream whose integrity check isn't
+// supported doesn't stop processing the files, but makes the exit status an error like
+// upstream. Writing to stderr fails because it is a file larger than the file size limit.
+#[cfg(unix)]
+add_test!(unsupported_check_warning_print_failure_is_an_error, async {
+    let supported = Vector::bundled("good-1-check-crc32.xz");
+    let unsupported = Vector::bundled("unsupported-check.xz");
+    let mut fixture = Fixture::with_vectors(&[
+        Vector::bundled(unsupported.name()),
+        Vector::bundled(supported.name()),
+    ]);
+    let stderr_path = fixture.path("stderr");
+    std::fs::write(&stderr_path, [0; 2048]).unwrap();
+    let xz = BinaryType::cargo("xz").get_path();
+    let script = "err=$1; shift; trap '' XFSZ; ulimit -f 1; exec \"$0\" -dk \"$@\" 2>>\"$err\"";
+
+    for no_warn in [None, Some("-Q")] {
+        let mut args = vec!["-c", script, &xz, &stderr_path];
+        args.extend(no_warn);
+        let files = [
+            fixture.path(unsupported.name()),
+            fixture.path(supported.name()),
+        ];
+        args.extend(files.iter().map(String::as_str));
+        let output = fixture
+            .run_with_stdin_raw(BinaryType::system("sh"), &args, b"")
+            .await;
+        assert_eq!(output.status.code(), Some(1), "{no_warn:?}");
+        for name in ["unsupported-check", "good-1-check-crc32"] {
+            assert!(fixture.file_exists(name), "{name} {no_warn:?}");
+            fixture.remove_file(name);
+        }
     }
 });
 

@@ -1,11 +1,12 @@
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 
-use xz_core::config::DecodeMode;
+use xz_core::config::{DecodeMode, StreamSummary};
 use xz_core::options::CompressionOptions;
 use xz_core::pipeline::compress;
 
 use super::*;
+use crate::error::WarningSink;
 
 /// Test recognition of valid compression extensions
 #[test]
@@ -688,9 +689,10 @@ const BAD_CRC32_CHECK_XZ: &[u8] =
     include_bytes!("../lzma-safe/liblzma-sys/xz/tests/files/bad-1-check-crc32.xz");
 
 /// Test that decompressing warns once per Stream whose integrity check isn't supported,
-/// except with `--ignore-check`, and only about the decoded Streams. Like upstream,
-/// `--no-warn` doesn't hide the warnings: it only keeps them from affecting the exit status,
-/// which `run_cli_with_listed_files` takes care of.
+/// except with `--ignore-check`, and only about the decoded Streams, also with the
+/// multi-threaded decoder. Like upstream, `--no-warn` doesn't hide the warnings: it only
+/// keeps them from affecting the exit status, which `run_cli_with_listed_files` takes care
+/// of.
 #[test]
 fn decompress_warns_once_per_unsupported_check_stream() {
     let input = [UNSUPPORTED_CHECK_XZ, UNSUPPORTED_CHECK_XZ].concat();
@@ -720,16 +722,107 @@ fn decompress_warns_once_per_unsupported_check_stream() {
     ];
 
     for (config, count) in cases {
-        let mut output = Vec::new();
-        let warnings = decompress_file(input.as_slice(), &mut output, &config).unwrap();
+        for threads in [1, 2] {
+            let config = CliConfig {
+                threads: Some(threads),
+                ..config.clone()
+            };
+            let mut output = Vec::new();
+            let warnings = decompress_file(input.as_slice(), &mut output, &config).unwrap();
 
-        assert_eq!(
-            warnings,
-            vec![Warning::UnsupportedCheck; count],
-            "{config:?}"
-        );
-        let streams = if config.single_stream { 1 } else { 2 };
-        assert_eq!(output, b"Hello\nWorld!\n".repeat(streams), "{config:?}");
+            assert_eq!(
+                warnings,
+                vec![Warning::UnsupportedCheck; count],
+                "{config:?}"
+            );
+            let streams = if config.single_stream { 1 } else { 2 };
+            assert_eq!(output, b"Hello\nWorld!\n".repeat(streams), "{config:?}");
+        }
+    }
+}
+
+/// What [`decompress_reports_unsupported_check_before_later_output`] records.
+#[derive(Debug, PartialEq)]
+enum DecompressionEvent {
+    /// Data written to the output
+    Output(Vec<u8>),
+    /// A warning, with the position passed with it if it is produced while the data is
+    /// processed
+    Warning(Warning, Option<StreamSummary>),
+}
+
+/// Records the warnings and the output of decompression in order.
+#[derive(Clone, Default)]
+struct DecompressionEvents(std::rc::Rc<std::cell::RefCell<Vec<DecompressionEvent>>>);
+
+impl WarningSink for DecompressionEvents {
+    fn warn(&mut self, warning: Warning) {
+        self.0
+            .borrow_mut()
+            .push(DecompressionEvent::Warning(warning, None));
+    }
+
+    fn warn_while_processing(&mut self, warning: Warning, position: StreamSummary) {
+        self.0
+            .borrow_mut()
+            .push(DecompressionEvent::Warning(warning, Some(position)));
+    }
+}
+
+impl std::io::Write for DecompressionEvents {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let mut events = self.0.borrow_mut();
+        match events.last_mut() {
+            Some(DecompressionEvent::Output(data)) => data.extend_from_slice(buf),
+            _ => events.push(DecompressionEvent::Output(buf.to_vec())),
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Test that, like upstream warns as soon as it reaches the Stream Header of a Stream whose
+/// integrity check isn't supported, the warning is passed on before the data decompressed
+/// after it is written, also with the multi-threaded decoder. The warning about the first
+/// Stream comes before the data is processed, and the later ones are passed with the input
+/// consumed up to the end of the Stream Header and the output produced before it. Like with
+/// upstream, the data that the decoder has produced in the step that reaches the Stream
+/// Header, here that of the first Stream, follows the warning.
+#[test]
+fn decompress_reports_unsupported_check_before_later_output() {
+    let input = [UNSUPPORTED_CHECK_XZ, UNSUPPORTED_CHECK_XZ].concat();
+    let hello = b"Hello\nWorld!\n";
+    let expected = [
+        DecompressionEvent::Warning(Warning::UnsupportedCheck, None),
+        DecompressionEvent::Warning(
+            Warning::UnsupportedCheck,
+            Some(StreamSummary {
+                bytes_read: (UNSUPPORTED_CHECK_XZ.len() + xz_core::XZ_STREAM_HEADER_SIZE) as u64,
+                bytes_written: hello.len() as u64,
+            }),
+        ),
+        DecompressionEvent::Output(hello.repeat(2)),
+    ];
+
+    for threads in [1, 2] {
+        let config = CliConfig {
+            threads: Some(threads),
+            ..CliConfig::default()
+        };
+        let events = DecompressionEvents::default();
+
+        operations::decompress_file_with_warnings(
+            input.as_slice(),
+            events.clone(),
+            &config,
+            &mut events.clone(),
+        )
+        .unwrap();
+
+        assert_eq!(*events.0.borrow(), expected, "{threads} threads");
     }
 }
 

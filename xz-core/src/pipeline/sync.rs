@@ -323,7 +323,7 @@ mod tests {
     use std::io::{self, Cursor};
     use std::num::{NonZeroU64, NonZeroUsize};
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
     use crate::config::{DecodeMode, DecompressionStatus, EncodeFormat, UnknownInputPolicy};
@@ -1615,6 +1615,48 @@ mod tests {
                     "{options:?}: {result:?}"
                 );
                 assert_eq!(*check_ids.lock().unwrap(), [2], "{options:?}");
+            }
+        }
+    }
+
+    /// Test that the unsupported integrity check of a Stream is reported with the input
+    /// consumed up to the end of its Stream Header and the output produced before it, like
+    /// the progress indicator of upstream `xz` shows them before the warning, whatever the
+    /// size of the reads and also with the multithreaded decoder.
+    #[test]
+    fn sync_reports_position_of_unsupported_check() {
+        let input = [CRC32_CHECK_XZ, UNSUPPORTED_CHECK_XZ, UNSUPPORTED_CHECK_XZ].concat();
+        let flags = Flags::CONCATENATED | Flags::UNSUPPORTED_CHECK;
+        let single_threaded = DecompressionOptions::default().with_flags(flags);
+        let multithreaded = single_threaded
+            .clone()
+            .with_mode(DecodeMode::Xz)
+            .with_threads(Threading::Exact(2));
+        let stream_size = CRC32_CHECK_XZ.len() as u64;
+        let header_size = crate::XZ_STREAM_HEADER_SIZE as u64;
+        let output_size = HELLO_WORLD.len() as u64;
+        let expected = [
+            StreamSummary::new(stream_size + header_size, output_size),
+            StreamSummary::new(2 * stream_size + header_size, 2 * output_size),
+        ];
+
+        for options in [single_threaded, multithreaded] {
+            for chunk_size in [1, 7, input.len()] {
+                let positions = Arc::new(Mutex::new(Vec::new()));
+                let recorded = Arc::clone(&positions);
+                let options = options
+                    .clone()
+                    .with_unsupported_check_handler(move |_, position| {
+                        recorded.lock().unwrap().push(position);
+                    });
+
+                decompress(SlowReader::new(&input, chunk_size), io::sink(), &options).unwrap();
+
+                assert_eq!(
+                    *positions.lock().unwrap(),
+                    expected,
+                    "{options:?}, chunk size {chunk_size}"
+                );
             }
         }
     }

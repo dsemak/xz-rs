@@ -25,7 +25,7 @@ pub mod lzma1 {
 }
 
 use crate::config::DecodeMode;
-use crate::config::{EncodeFormat, UnknownInputPolicy};
+use crate::config::{EncodeFormat, StreamSummary, UnknownInputPolicy};
 use crate::error::{BackendError, Error, Result};
 use crate::header::InputFormat;
 use crate::threading::{sanitize_threads, Threading};
@@ -120,12 +120,13 @@ impl fmt::Debug for AbortCheck {
 /// Callback set with [`DecompressionOptions::with_unsupported_check_handler`] that learns
 /// about the Streams whose integrity check isn't supported.
 #[derive(Clone)]
-pub(crate) struct UnsupportedCheckHandler(Arc<dyn Fn(u32) + Send + Sync>);
+pub(crate) struct UnsupportedCheckHandler(Arc<dyn Fn(u32, StreamSummary) + Send + Sync>);
 
 impl UnsupportedCheckHandler {
-    /// Reports a Stream whose integrity check with the Check ID `check_id` isn't supported.
-    pub(crate) fn report(&self, check_id: u32) {
-        (self.0)(check_id);
+    /// Reports a Stream whose integrity check with the Check ID `check_id` isn't supported,
+    /// reached at `position`.
+    pub(crate) fn report(&self, check_id: u32, position: StreamSummary) {
+        (self.0)(check_id, position);
     }
 }
 
@@ -933,10 +934,15 @@ impl DecompressionOptions {
     /// as soon as the decoder has read the Stream Header, so it also learns about the Streams
     /// met before decompression fails, which upstream `xz` warns about before reporting the
     /// error. Asynchronous decompression calls it on the thread of the decoder.
+    ///
+    /// The callback is also passed the position at which the Stream Header has been read:
+    /// the input the decoder has consumed so far, including the Stream Header, and the output
+    /// it has produced so far, like the progress indicator of upstream `xz` shows them before
+    /// the warning.
     #[must_use]
     pub fn with_unsupported_check_handler(
         mut self,
-        handler: impl Fn(u32) + Send + Sync + 'static,
+        handler: impl Fn(u32, StreamSummary) + Send + Sync + 'static,
     ) -> Self {
         self.unsupported_check_handler = Some(UnsupportedCheckHandler(Arc::new(handler)));
         self

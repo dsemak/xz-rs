@@ -558,12 +558,17 @@ impl DecoderSession {
     /// output bytes it produced.
     ///
     /// A Stream whose integrity check isn't supported is reported to the callback set with
-    /// [`DecompressionOptions::with_unsupported_check_handler`] right away.
+    /// [`DecompressionOptions::with_unsupported_check_handler`] right away, together with the
+    /// position after the step.
     fn record_progress(&self, progress: Progress) -> (usize, usize) {
         if let (Status::UnsupportedCheck { check_id }, Some(handler)) =
             (progress.status, &self.unsupported_check_handler)
         {
-            handler.report(check_id);
+            let position = StreamSummary::new(
+                self.total_in + progress.bytes_read as u64,
+                self.total_out + progress.bytes_written as u64,
+            );
+            handler.report(check_id, position);
         }
         (progress.bytes_read, progress.bytes_written)
     }

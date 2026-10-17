@@ -11,6 +11,7 @@ use xz_core::pipeline::PreparedCompression;
 use crate::config::{CliConfig, OperationMode};
 use crate::error::{
     DiagnosticCause, Error, ExitStatus, FileFailure, IoErrorNoCode, Report, Result, Warning,
+    WarningSink,
 };
 use crate::format::list::{list_output, Lister};
 use crate::format::progress::{FileProgress, ProgressIndicator};
@@ -145,17 +146,91 @@ pub fn process_file(input_path: &Path, config: &CliConfig) -> Result<Vec<Warning
         check_stdin_processing(config)?;
     }
 
-    let mut warnings = Vec::new();
-    let mut progress = FileProgress::disabled();
-    match process_file_with_warnings(input, config, &mut warnings, &mut progress) {
-        Ok(()) => Ok(warnings),
+    let mut warnings = CollectedWarnings {
+        warnings: Vec::new(),
+        progress: FileProgress::disabled(),
+    };
+    match process_file_with_warnings(input, config, &mut warnings) {
+        Ok(()) => Ok(warnings.warnings),
         Err(failure) => Err(failure.error),
     }
 }
 
+/// Receives what upstream `xz` reports about a file while it processes it, in that order and
+/// as soon as it is produced: the warnings, and the statistics of the progress indicator of
+/// the file.
+trait FileReport: WarningSink {
+    /// Returns the progress indicator of the file.
+    fn progress(&mut self) -> &mut FileProgress;
+
+    /// Receives the final statistics of the progress indicator once the data has been
+    /// processed successfully, which follow the warnings produced while processing it and
+    /// precede those about completing the output file.
+    fn statistics(&mut self, message: String);
+}
+
+/// The warnings of [`process_file`], which doesn't show the progress indicator.
+struct CollectedWarnings {
+    /// The warnings, in the order in which they are produced.
+    warnings: Vec<Warning>,
+    /// The progress indicator of the file, which is disabled.
+    progress: FileProgress,
+}
+
+impl WarningSink for CollectedWarnings {
+    fn warn(&mut self, warning: Warning) {
+        self.warnings.push(warning);
+    }
+}
+
+impl FileReport for CollectedWarnings {
+    fn progress(&mut self) -> &mut FileProgress {
+        &mut self.progress
+    }
+
+    fn statistics(&mut self, _message: String) {}
+}
+
+/// Records what is reported about a file in a [`Report`] as soon as it is produced.
+struct FileRecorder<'a> {
+    /// Report receiving the diagnostics and the messages of the progress indicator.
+    report: &'a mut Report,
+    /// Program name for the diagnostics.
+    program: &'a str,
+    /// Path of the file for the diagnostics, or `None` for stdin.
+    file: Option<&'a Path>,
+    /// The progress indicator of the file.
+    progress: FileProgress,
+}
+
+impl WarningSink for FileRecorder<'_> {
+    fn warn(&mut self, warning: Warning) {
+        self.report
+            .record(DiagnosticCause::from(warning), self.program, self.file);
+    }
+
+    fn warn_while_processing(&mut self, warning: Warning, position: StreamSummary) {
+        if let Some(statistics) = self.progress.interim_statistics(position) {
+            self.report.record_progress(statistics);
+        }
+        self.warn(warning);
+    }
+}
+
+impl FileReport for FileRecorder<'_> {
+    fn progress(&mut self) -> &mut FileProgress {
+        &mut self.progress
+    }
+
+    fn statistics(&mut self, message: String) {
+        self.report.record_progress(message);
+    }
+}
+
 /// Performs [`process_file`] after standard input has been checked by
-/// [`check_stdin_processing`], adding the warnings to `warnings` as they are produced and
-/// recording the final statistics of the progress indicator in `progress`.
+/// [`check_stdin_processing`], passing the warnings and the final statistics of the progress
+/// indicator to `report` as they are produced. The final statistics of processing that has
+/// failed are kept in the progress indicator of `report`.
 ///
 /// # Errors
 ///
@@ -164,8 +239,7 @@ pub fn process_file(input_path: &Path, config: &CliConfig) -> Result<Vec<Warning
 fn process_file_with_warnings(
     input: Input<'_>,
     config: &CliConfig,
-    warnings: &mut Vec<Warning>,
-    progress: &mut FileProgress,
+    report: &mut impl FileReport,
 ) -> std::result::Result<(), FileFailure> {
     let Input {
         path: input_path,
@@ -214,7 +288,7 @@ fn process_file_with_warnings(
     // Like upstream, the operation is started before the output file is named and created,
     // so that input that can't be processed is reported as such, and an existing output file
     // is left alone even with `--force`.
-    let operation = start_operation(input, config, warnings)?;
+    let operation = start_operation(input, config, report)?;
 
     // Name and create the output file.
     let mut output_file = match input_metadata.filter(|_| output_to_file) {
@@ -249,15 +323,13 @@ fn process_file_with_warnings(
         }
     };
 
-    progress.start(in_size);
-    let result = run_operation(
-        operation, output, input_path, is_stdin, config, warnings, progress,
-    );
+    report.progress().start(in_size);
+    let result = run_operation(operation, output, input_path, is_stdin, config, report);
 
     // Like upstream, completing the output and removing the input is not interrupted by
     // signals. A signal caught meanwhile is handled after this file.
     let _blocked = BlockedSignals::new();
-    complete_file(result, output_file, input_path, config, warnings)
+    complete_file(result, output_file, input_path, config, report)
 }
 
 /// Completes processing a file after the operation has finished with `result`.
@@ -276,7 +348,7 @@ fn process_file_with_warnings(
 /// * `input_path` - Path to the input file, or empty string for stdin
 /// * `config` - CLI configuration
 /// * `warnings` - Receives warnings about attributes that could not be copied and about
-///   removing the input
+///   removing the input as they are produced
 ///
 /// # Errors
 ///
@@ -286,7 +358,7 @@ fn complete_file(
     output_file: Option<(OutputFile, Metadata)>,
     input_path: &Path,
     config: &CliConfig,
-    warnings: &mut Vec<Warning>,
+    warnings: &mut dyn WarningSink,
 ) -> std::result::Result<(), FileFailure> {
     let Some((file, input_metadata)) = output_file else {
         return result.map_err(FileFailure::from);
@@ -297,8 +369,9 @@ fn complete_file(
     }
 
     if !config.keep {
-        warnings
-            .extend(FileIdentity::of_metadata(&input_metadata).remove(input_path, config.force));
+        for warning in FileIdentity::of_metadata(&input_metadata).remove(input_path, config.force) {
+            warnings.warn(warning);
+        }
     }
 
     Ok(())
@@ -315,7 +388,7 @@ enum Operation {
 }
 
 /// Starts the operation of `config.mode` on `input` for [`process_file`] without writing
-/// any output, adding warnings to `warnings`.
+/// any output, passing warnings to `warnings`.
 ///
 /// # Errors
 ///
@@ -323,7 +396,7 @@ enum Operation {
 fn start_operation(
     input: Box<dyn io::Read>,
     config: &CliConfig,
-    warnings: &mut Vec<Warning>,
+    warnings: &mut dyn WarningSink,
 ) -> Result<Operation> {
     Ok(match config.mode {
         OperationMode::Compress => Operation::Compress(Box::new(start_compression(input, config)?)),
@@ -334,9 +407,10 @@ fn start_operation(
     })
 }
 
-/// Performs the `operation` started by [`start_operation`] for [`process_file`], adding
-/// warnings to `warnings` and recording the final statistics of the progress indicator in
-/// `progress`, which has been started (see [`FileProgress::start`]).
+/// Performs the `operation` started by [`start_operation`] for [`process_file`], passing
+/// warnings and the final statistics of the progress indicator to `report`, or recording the
+/// statistics in its progress indicator if the operation fails. The progress indicator has
+/// been started (see [`FileProgress::start`]).
 ///
 /// # Errors
 ///
@@ -347,25 +421,24 @@ fn run_operation(
     input_path: &Path,
     is_stdin: bool,
     config: &CliConfig,
-    warnings: &mut Vec<Warning>,
-    progress: &mut FileProgress,
+    report: &mut impl FileReport,
 ) -> Result<()> {
     let mut position = StreamSummary::default();
     let result = match operation {
         Operation::Compress(compression) => finish_compression(*compression, output, &mut position),
         // In test mode, decompress but discard output
         Operation::Decompress(decompression) if config.mode == OperationMode::Test => {
-            decompression.finish(io::sink(), warnings, &mut position)
+            decompression.finish(io::sink(), report, &mut position)
         }
-        Operation::Decompress(decompression) => {
-            decompression.finish(output, warnings, &mut position)
-        }
+        Operation::Decompress(decompression) => decompression.finish(output, report, &mut position),
         Operation::List if is_stdin => {
             return Err(DiagnosticCause::from(Error::ListModeStdinUnsupported));
         }
         Operation::List => return list_file(input_path, config),
     };
-    progress.finish(position, result.is_ok(), warnings.len());
+    if let Some(statistics) = report.progress().finish(position, result.is_ok()) {
+        report.statistics(statistics);
+    }
     result
 }
 
@@ -381,6 +454,7 @@ fn run_operation(
 ///   the path of the list or `None` for stdin, which is reported after the inputs are listed
 /// * `config` - CLI configuration
 /// * `program` - Program name for error messages
+/// * `report` - Empty report receiving the diagnostics
 ///
 /// # Returns
 ///
@@ -396,8 +470,8 @@ fn process_list_files(
     list_error: Option<(Error, Option<&Path>)>,
     config: &CliConfig,
     program: &str,
+    mut report: Report,
 ) -> Report {
-    let mut report = Report::default();
     if let Err(err) = check_list_format(config) {
         report.record(err, program, None);
         return report;
@@ -477,6 +551,7 @@ fn process_list_files(
 ///   processed unless processing ends early
 /// * `config` - CLI configuration
 /// * `program` - Program name for error messages
+/// * `report` - Empty report receiving the diagnostics
 ///
 /// # Returns
 ///
@@ -488,8 +563,8 @@ fn process_files(
     list_error: Option<(Error, Option<&Path>)>,
     config: &CliConfig,
     program: &str,
+    mut report: Report,
 ) -> Report {
-    let mut report = Report::default();
     let mut indicator = ProgressIndicator::new(config, files_total);
     for &input in inputs {
         if signals::user_abort() {
@@ -555,30 +630,22 @@ fn process_and_record(
         }
     }
 
-    let (mut progress, header) = indicator.start_file(input.path, input.is_stdin);
+    let (progress, header) = indicator.start_file(input.path, input.is_stdin);
     if let Some(header) = header {
         report.record_progress(header);
     }
-    let mut warnings = Vec::new();
-    let result = process_file_with_warnings(input, config, &mut warnings, &mut progress);
-
-    // Like upstream, the final statistics follow the warnings produced while processing the
-    // data if processing has finished, and otherwise come before and after the error.
-    let (mut finished, failed) = match progress.take_end() {
-        Some(end) if end.finished => (Some(end), None),
-        end => (None, end),
+    let mut recorder = FileRecorder {
+        report: &mut *report,
+        program,
+        file,
+        progress,
     };
-    for (index, warning) in warnings.into_iter().enumerate() {
-        if let Some(end) = finished.take_if(|end| end.warnings_before <= index) {
-            report.record_progress(end.message);
-        }
-        report.record(DiagnosticCause::from(warning), program, file);
-    }
-    if let Some(end) = finished {
-        report.record_progress(end.message);
-    }
+    let result = process_file_with_warnings(input, config, &mut recorder);
 
+    // Like upstream, the final statistics of processing that has failed come before and
+    // after the error.
     if let Err(FileFailure { error, warnings }) = result {
+        let failed = recorder.progress.take_failed();
         let broken_pipe = is_broken_pipe(&error);
         if broken_pipe && !broken_pipe_is_reported() {
             // Like upstream on Windows, where there is no `SIGPIPE`, the exit status still
@@ -589,13 +656,13 @@ fn process_and_record(
         } else if !signals::io_aborted() {
             // Like upstream, failing because a signal aborted reading or writing is not
             // reported, but another error that occurred meanwhile is.
-            if let Some(end) = &failed {
-                report.record_progress(end.message.clone());
+            if let Some(statistics) = &failed {
+                report.record_progress(statistics.clone());
             }
             report.record(error, program, file);
         }
-        if let Some(end) = failed {
-            report.record_progress(end.message);
+        if let Some(statistics) = failed {
+            report.record_progress(statistics);
         }
         for warning in warnings {
             report.record(DiagnosticCause::from(warning), program, file);
@@ -645,6 +712,30 @@ pub fn run_cli_with_listed_files(
     config: &CliConfig,
     program: &str,
 ) -> Report {
+    run_cli_into(files, listed, config, program, Report::default())
+}
+
+/// Runs a CLI command like [`run_cli_with_listed_files`], printing each diagnostic and each
+/// message of the progress indicator to stderr as soon as it is produced, like upstream `xz`
+/// (see [`Report::printing_to_stderr`]).
+pub(crate) fn run_cli_printing(
+    files: &[PathBuf],
+    listed: Option<ListedFiles>,
+    config: &CliConfig,
+    program: &str,
+) -> Report {
+    let report = Report::printing_to_stderr(config.quiet);
+    run_cli_into(files, listed, config, program, report)
+}
+
+/// Performs [`run_cli_with_listed_files`], recording the diagnostics in `report`.
+fn run_cli_into(
+    files: &[PathBuf],
+    listed: Option<ListedFiles>,
+    config: &CliConfig,
+    program: &str,
+    report: Report,
+) -> Report {
     let has_list = listed.is_some();
     let (names, list_path, list_error) = match listed {
         Some(ListedFiles { names, path, error }) => (names, path, error),
@@ -668,6 +759,7 @@ pub fn run_cli_with_listed_files(
             list_error,
             config,
             program,
+            report,
         )
     } else {
         process_files(
@@ -677,6 +769,7 @@ pub fn run_cli_with_listed_files(
             list_error,
             config,
             program,
+            report,
         )
     };
 
@@ -684,6 +777,11 @@ pub fn run_cli_with_listed_files(
     // still reported.
     if config.no_warn && report.status == ExitStatus::Warning {
         report.status = ExitStatus::Ok;
+    }
+    // Like upstream, failing to print a message to stderr is an error, even with
+    // `--no-warn`.
+    if report.printing_failed() {
+        report.status = ExitStatus::Error;
     }
 
     report

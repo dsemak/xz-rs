@@ -3,8 +3,7 @@
 use std::io;
 use std::num::NonZeroU64;
 use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use xz_core::{
@@ -23,7 +22,7 @@ use xz_core::{
 use crate::config::{CliConfig, OperationMode, DEFAULT_BUFFER_SIZE};
 use crate::error::{
     format_diagnostic_for_stderr, memory_needed_message, Diagnostic, DiagnosticCause, Error,
-    IoErrorNoCode, Result, Severity, Warning,
+    IoErrorNoCode, Result, Severity, Warning, WarningSink,
 };
 use crate::format::list::{list_output, Lister};
 use crate::io::{open_input, open_input_file};
@@ -762,11 +761,54 @@ fn build_raw_decompression_options(config: &CliConfig) -> Result<DecompressionOp
     Ok(apply_memlimit(options, config))
 }
 
-/// Returns the warnings about the Streams whose integrity check isn't supported counted in
-/// `unsupported_checks`, one per Stream like upstream, and resets the count.
-fn unsupported_check_warnings(unsupported_checks: &AtomicUsize) -> Vec<Warning> {
-    let count = unsupported_checks.swap(0, Ordering::Relaxed);
-    vec![Warning::UnsupportedCheck; count]
+/// The positions at which the decoder has read the Stream Headers of the Streams whose
+/// integrity check isn't supported, since the warnings about them were last passed on.
+type UnsupportedChecks = Mutex<Vec<StreamSummary>>;
+
+/// Takes the positions recorded in `unsupported_checks`.
+fn take_unsupported_checks(unsupported_checks: &UnsupportedChecks) -> Vec<StreamSummary> {
+    // The positions are only ever pushed and taken, so they are consistent after a panic.
+    let mut positions = unsupported_checks
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    std::mem::take(&mut *positions)
+}
+
+/// Passes the warnings about the Streams whose integrity check isn't supported recorded in
+/// `unsupported_checks` to `warnings` as warnings produced while the data is processed
+/// (see [`WarningSink::warn_while_processing`]), one per Stream like upstream.
+fn report_unsupported_checks(
+    unsupported_checks: &UnsupportedChecks,
+    warnings: &mut dyn WarningSink,
+) {
+    for position in take_unsupported_checks(unsupported_checks) {
+        warnings.warn_while_processing(Warning::UnsupportedCheck, position);
+    }
+}
+
+/// Writer of the decompressed data that first passes the warnings about the Streams whose
+/// integrity check isn't supported that the decoder has reached to `warnings` (see
+/// [`report_unsupported_checks`]).
+///
+/// So like upstream, which warns as soon as it reaches the Stream Header, the warning
+/// precedes the data that is written after it. The data written before it is still
+/// buffered, so when stdout and stderr refer to the same file, the order of the data and the
+/// warning there matches upstream only while that data fits in upstream's smaller buffer.
+struct UnsupportedCheckReporter<'a, W> {
+    inner: W,
+    unsupported_checks: &'a UnsupportedChecks,
+    warnings: &'a mut dyn WarningSink,
+}
+
+impl<W: io::Write> io::Write for UnsupportedCheckReporter<'_, W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        report_unsupported_checks(self.unsupported_checks, self.warnings);
+        self.inner.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
 }
 
 /// Decompresses XZ or LZMA data from an input reader to an output writer.
@@ -786,9 +828,10 @@ fn unsupported_check_warnings(unsupported_checks: &AtomicUsize) -> Vec<Warning> 
 /// # Returns
 ///
 /// Returns the non-fatal warnings on successful decompression: one per `.xz` Stream whose
-/// integrity check isn't supported and so isn't verified, unless `--ignore-check` or
-/// `--no-warn` is used. If decompression fails, the warnings collected before the error
-/// are dropped; the command-line path ([`crate::run_cli`]) reports them.
+/// integrity check isn't supported and so isn't verified, unless `--ignore-check` is used.
+/// Like upstream, `--no-warn` doesn't hide them. If decompression fails, the warnings
+/// collected before the error are dropped; the command-line path ([`crate::run_cli`])
+/// reports them.
 ///
 /// # Errors
 ///
@@ -862,11 +905,12 @@ pub fn decompress_like_xz_cdfqq(file: &Path, output: impl io::Write) -> bool {
     severity == Severity::Warning
 }
 
-/// Performs [`decompress_file`], adding the warnings to `warnings`.
+/// Performs [`decompress_file`], passing the warnings to `warnings` as they are produced.
 ///
 /// Like upstream, which warns about each Stream whose integrity check isn't supported as
-/// soon as it reaches it, these warnings are added even if decompression fails afterwards,
-/// e.g. because a later Stream is corrupt.
+/// soon as it reaches it, these warnings precede the data decompressed after the Stream
+/// Header is reached, and they are passed even if decompression fails afterwards, e.g.
+/// because a later Stream is corrupt.
 ///
 /// # Errors
 ///
@@ -875,7 +919,7 @@ pub(crate) fn decompress_file_with_warnings(
     input: impl io::Read,
     output: impl io::Write,
     config: &CliConfig,
-    warnings: &mut Vec<Warning>,
+    warnings: &mut dyn WarningSink,
 ) -> Result<()> {
     start_decompression(input, config, warnings)?.finish(
         output,
@@ -887,9 +931,9 @@ pub(crate) fn decompress_file_with_warnings(
 /// Decompression of an input started by [`start_decompression`].
 pub(crate) struct StartedDecompression<R> {
     decompression: PreparedDecompression<R>,
-    /// Number of Streams whose integrity check isn't supported that the decoder has reported
-    /// since the warnings about them were last added.
-    unsupported_checks: Arc<AtomicUsize>,
+    /// The Streams whose integrity check isn't supported that the decoder has reported since
+    /// the warnings about them were last passed on.
+    unsupported_checks: Arc<UnsupportedChecks>,
 }
 
 /// Starts decompressing `input` without producing any output, like upstream `xz` detects
@@ -899,7 +943,7 @@ pub(crate) struct StartedDecompression<R> {
 /// headers are corrupt, or it needs more memory than allowed) is reported as such before
 /// the output file is named and created, and an existing output file is left alone even
 /// with `--force`. The warnings about the Streams whose integrity check isn't supported that
-/// have been reached are added to `warnings`, also if this fails.
+/// have been reached are passed to `warnings`, also if this fails.
 ///
 /// # Errors
 ///
@@ -907,13 +951,17 @@ pub(crate) struct StartedDecompression<R> {
 pub(crate) fn start_decompression<R: io::Read>(
     input: R,
     config: &CliConfig,
-    warnings: &mut Vec<Warning>,
+    warnings: &mut dyn WarningSink,
 ) -> Result<StartedDecompression<R>> {
-    let unsupported_checks = Arc::new(AtomicUsize::new(0));
+    let unsupported_checks = Arc::new(UnsupportedChecks::default());
     let options = build_decompression_options(config, &unsupported_checks)?;
 
     let result = prepare_decompress(input, &options);
-    warnings.extend(unsupported_check_warnings(&unsupported_checks));
+    // Like upstream, these warnings come before the data is processed, so the progress
+    // indicator shows nothing before them.
+    for _ in take_unsupported_checks(&unsupported_checks) {
+        warnings.warn(Warning::UnsupportedCheck);
+    }
     let decompression = result
         .map_err(|e| diagnostic_from_core_error(e, |message| Error::Decompression { message }))?;
 
@@ -928,8 +976,9 @@ impl<R: io::Read> StartedDecompression<R> {
     /// `progress` up to date with the amount of data the decoder has consumed and the
     /// amount written to `output` (see [`PreparedDecompression::run_tracked`]).
     ///
-    /// The warnings about the Streams whose integrity check isn't supported are added to
-    /// `warnings`, also if decompression fails.
+    /// The warnings about the Streams whose integrity check isn't supported are passed to
+    /// `warnings` before the data that is decompressed after their Stream Header has been
+    /// reached is written, and also if decompression fails.
     ///
     /// # Errors
     ///
@@ -937,11 +986,16 @@ impl<R: io::Read> StartedDecompression<R> {
     pub(crate) fn finish(
         self,
         output: impl io::Write,
-        warnings: &mut Vec<Warning>,
+        warnings: &mut dyn WarningSink,
         progress: &mut StreamSummary,
     ) -> Result<()> {
+        let output = UnsupportedCheckReporter {
+            inner: output,
+            unsupported_checks: &self.unsupported_checks,
+            warnings: &mut *warnings,
+        };
         let result = self.decompression.run_tracked(output, progress);
-        warnings.extend(unsupported_check_warnings(&self.unsupported_checks));
+        report_unsupported_checks(&self.unsupported_checks, warnings);
         result.map_err(|e| {
             diagnostic_from_core_error(e, |message| Error::Decompression { message })
         })?;
@@ -957,7 +1011,7 @@ impl<R: io::Read> StartedDecompression<R> {
 /// worker threads and while nothing is written, like with `--test`.
 fn build_decompression_options(
     config: &CliConfig,
-    unsupported_checks: &Arc<AtomicUsize>,
+    unsupported_checks: &Arc<UnsupportedChecks>,
 ) -> Result<DecompressionOptions> {
     if config.format == xz_core::config::DecodeMode::Raw {
         return build_raw_decompression_options(config);
@@ -989,8 +1043,11 @@ fn build_decompression_options(
     let options = apply_threads_for_decompression(options, config);
     let unsupported_checks = Arc::clone(unsupported_checks);
     Ok(
-        apply_memlimit(options, config).with_unsupported_check_handler(move |_| {
-            unsupported_checks.fetch_add(1, Ordering::Relaxed);
+        apply_memlimit(options, config).with_unsupported_check_handler(move |_, position| {
+            unsupported_checks
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(position);
         }),
     )
 }

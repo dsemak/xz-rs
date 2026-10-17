@@ -108,6 +108,38 @@ add_test!(verbose_test_shows_final_statistics, async {
     assert_eq!(stderr, "xz: bad.xz: File format not recognized\n");
 });
 
+// Like upstream, a warning about a Stream whose integrity check isn't supported that is
+// reached after data has been processed follows the statistics so far, which are shown
+// again once the file has been processed.
+add_test!(
+    verbose_shows_statistics_before_later_unsupported_check,
+    async {
+        let mut fixture = fixture();
+        let dir = fixture.root_dir_path();
+        let good = std::fs::read(dir.join("good-1-check-crc32.xz")).unwrap();
+        let unsupported = std::fs::read(dir.join("unsupported-check.xz")).unwrap();
+        std::fs::write(dir.join("later.xz"), [good, unsupported].concat()).unwrap();
+
+        let names = ["later.xz", "good-1-check-crc32.xz"];
+        for options in [&["-tv", "-T1"][..], &["-dcv", "-T1"], &["-tvQ", "-T1"]] {
+            let (code, stderr) = run_xz(&mut fixture, options, &names, b"").await;
+            let expected_code = if options[0] == "-tvQ" { 0 } else { 2 };
+            assert_eq!(code, Some(expected_code), "{options:?}");
+            assert_eq!(
+                stderr,
+                concat!(
+                    "later.xz: 58.8 %, 80 B / 13 B = 6.154\n",
+                    "xz: later.xz: Unsupported type of integrity check; not verifying file ",
+                    "integrity\n",
+                    "later.xz: 136 B / 26 B = 5.231\n",
+                    "good-1-check-crc32.xz: 68 B / 13 B = 5.231\n",
+                ),
+                "{options:?}"
+            );
+        }
+    }
+);
+
 // Like upstream, the statistics of data processed before an error are shown before the
 // error and again after it, with the completion percentage of the file, in the order of the
 // files.
