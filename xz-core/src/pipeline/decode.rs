@@ -150,20 +150,20 @@ impl DecompressionProbe {
     }
 }
 
-/// Copy already-read prefix and the remaining reader contents to the output unchanged.
+/// Copy already-read prefix and the remaining reader contents to the output unchanged,
+/// keeping `progress` up to date with the number of bytes copied so far.
 pub fn passthrough_sync<R: Read, W: io::Write>(
     prefix: &[u8],
     reader: &mut R,
     writer: &mut W,
+    progress: &mut StreamSummary,
 ) -> Result<StreamSummary> {
-    let mut bytes_read = 0_u64;
-    let mut bytes_written = 0_u64;
+    let mut copied = 0_u64;
 
     if !prefix.is_empty() {
         writer.write_all(prefix).map_err(Error::Write)?;
-        let prefix_len = prefix.len() as u64;
-        bytes_read += prefix_len;
-        bytes_written += prefix_len;
+        copied += prefix.len() as u64;
+        *progress = StreamSummary::new(copied, copied);
     }
 
     let mut buffer = [0_u8; IO_BUFFER_SIZE];
@@ -174,12 +174,12 @@ pub fn passthrough_sync<R: Read, W: io::Write>(
         }
 
         writer.write_all(&buffer[..read]).map_err(Error::Write)?;
-        bytes_read += read as u64;
-        bytes_written += read as u64;
+        copied += read as u64;
+        *progress = StreamSummary::new(copied, copied);
     }
 
     writer.flush().map_err(Error::Write)?;
-    Ok(StreamSummary::new(bytes_read, bytes_written))
+    Ok(StreamSummary::new(copied, copied))
 }
 
 #[cfg(feature = "async")]
@@ -392,7 +392,7 @@ impl DecoderSession {
             if self.stream_ended {
                 match self.stream_end_action(options) {
                     StreamEndAction::NextMember => self.rebuild_for_next_member(options)?,
-                    StreamEndAction::Stop => return Ok(self.stop(0)),
+                    StreamEndAction::Stop => return Ok(self.stop(0, options)),
                     StreamEndAction::TrailingData => return Err(trailing_data_error()),
                     StreamEndAction::NeedInput => {
                         self.prepare_append_window();
@@ -608,7 +608,7 @@ impl DecoderSession {
             }
             StreamEndAction::TrailingData => self.fail_after_output(written, trailing_data_error()),
             // More input is never needed once the input has ended.
-            StreamEndAction::Stop | StreamEndAction::NeedInput => Ok(self.stop(written)),
+            StreamEndAction::Stop | StreamEndAction::NeedInput => Ok(self.stop(written, options)),
         }
     }
 
@@ -691,7 +691,19 @@ impl DecoderSession {
     }
 
     /// Ends decoding, discarding any input that is still pending.
-    fn stop(&mut self, written: usize) -> RunOutcome {
+    ///
+    /// Like liblzma's lzip decoder in concatenated mode, which consumes the bytes after the
+    /// last member as long as they match the magic bytes, those bytes count as consumed.
+    fn stop(&mut self, written: usize, options: &DecompressionOptions) -> RunOutcome {
+        if self.format == InputFormat::Lzip && options.flags().is_concatenated() {
+            let trailing = &self.input[self.consumed..self.pending_len];
+            let magic_bytes = trailing
+                .iter()
+                .zip(&LZIP_HEADER_MAGIC)
+                .take_while(|(byte, magic)| byte == magic)
+                .count();
+            self.total_in += magic_bytes as u64;
+        }
         self.pending_len = 0;
         self.consumed = 0;
         RunOutcome::new(written, RunAction::Finished)
@@ -868,6 +880,16 @@ mod tests {
         input: &[u8],
         read_end: impl Fn(usize) -> usize,
     ) -> Result<Vec<u8>> {
+        decode_with_summary(options, input, read_end).map(|(decompressed, _)| decompressed)
+    }
+
+    /// Drives a session with `options` like [`decode_with_reads`], returning the output
+    /// together with the summary of the session.
+    fn decode_with_summary(
+        options: &DecompressionOptions,
+        input: &[u8],
+        read_end: impl Fn(usize) -> usize,
+    ) -> Result<(Vec<u8>, StreamSummary)> {
         let mut session = DecoderSession::new(options)?;
         let mut position = 0;
         let mut decompressed = Vec::new();
@@ -877,7 +899,7 @@ mod tests {
             decompressed.extend_from_slice(session.output_chunk(outcome.written));
             match outcome.action {
                 RunAction::Continue => {}
-                RunAction::Finished => return Ok(decompressed),
+                RunAction::Finished => return Ok((decompressed, session.summary())),
                 RunAction::Read(mode) => {
                     let buffer = session.read_buffer_mut(options, mode)?;
                     let end = read_end(position).min(input.len());
@@ -936,6 +958,39 @@ mod tests {
             let input = [TWO_LZIP_MEMBERS, partial_magic].concat();
             assert_decodes_with_any_reads(&input, HELLO_WORLD);
         }
+    }
+
+    /// Test that, like in liblzma, the bytes after the last lzip member that match the magic
+    /// bytes count as consumed input wherever the reads end, unless only the first member is
+    /// decoded.
+    #[test]
+    fn lzip_trailing_partial_magic_is_consumed() {
+        let garbage = [TWO_LZIP_MEMBERS, b"Trailing garbage\n"].concat();
+        let partial_magic = [TWO_LZIP_MEMBERS, b"LZ"].concat();
+        let cases = [
+            (&garbage[..], TWO_LZIP_MEMBERS.len()),
+            (
+                LZIP_TRAILING_PARTIAL_MAGIC,
+                LZIP_TRAILING_PARTIAL_MAGIC.len() - 17,
+            ),
+            (&partial_magic, partial_magic.len()),
+        ];
+        for (input, consumed) in cases {
+            for split in 1..=input.len() {
+                let read_end = |position| if position < split { split } else { input.len() };
+                let (_, summary) =
+                    decode_with_summary(&concatenated_options(), input, read_end).unwrap();
+                assert_eq!(summary.bytes_read, consumed as u64, "split at {split}");
+            }
+        }
+
+        let options = concatenated_options().with_flags(Flags::empty());
+        let (_, summary) =
+            decode_with_summary(&options, LZIP_TRAILING_PARTIAL_MAGIC, |_| usize::MAX).unwrap();
+        assert_eq!(
+            summary.bytes_read,
+            LZIP_TRAILING_PARTIAL_MAGIC.len() as u64 - 20
+        );
     }
 
     /// Test that complete lzip magic bytes after a member start a member that must be valid,

@@ -4,7 +4,7 @@
 //! thousands separators. If upstream `xz` is installed, the output is also compared with it.
 
 use crate::add_test;
-use crate::common::{Fixture, Vector};
+use crate::common::{Fixture, Vector, UPSTREAM_MIN_VERSION};
 
 /// Creates a fixture with the bundled test vectors `names`.
 fn fixture_with(names: &[&str]) -> Fixture {
@@ -20,6 +20,17 @@ async fn run_list(
     options: &[&str],
     names: &[&str],
 ) -> (Option<i32>, String, String) {
+    run_list_since(fixture, options, names, UPSTREAM_MIN_VERSION).await
+}
+
+/// Like [`run_list`], but compares with upstream only if release `min_version` or a later
+/// one is installed.
+async fn run_list_since(
+    fixture: &mut Fixture,
+    options: &[&str],
+    names: &[&str],
+    min_version: (u32, u32, u32),
+) -> (Option<i32>, String, String) {
     let paths: Vec<String> = names.iter().map(|name| fixture.path(name)).collect();
     let args: Vec<&str> = options
         .iter()
@@ -27,7 +38,7 @@ async fn run_list(
         .chain(paths.iter().map(String::as_str))
         .collect();
     let output = fixture
-        .run_cargo_like_upstream_with_env("xz", &args, b"", &[("LC_ALL", "C")])
+        .run_cargo_like_upstream_since("xz", &args, b"", &[("LC_ALL", "C")], min_version)
         .await;
     let dir = format!("{}/", fixture.root_dir_path().display());
     (
@@ -352,6 +363,111 @@ add_test!(list_robot_writes_totals_without_listed_files, async {
     );
 });
 
+// Without --robot, neither the headings nor the totals are written if no file could be
+// listed, and with --verbose only the names of the files are.
+add_test!(
+    list_writes_no_headings_or_totals_without_listed_files,
+    async {
+        let mut fixture = fixture_with(&["bad-1-block_header-1.xz"]);
+        std::fs::write(fixture.root_dir_path().join("short.xz"), [0xfd; 20]).unwrap();
+        let names = ["bad-1-block_header-1.xz", "short.xz", "missing.xz"];
+        let diagnostics = concat!(
+            "xz: bad-1-block_header-1.xz: Compressed data is corrupt\n",
+            "xz: short.xz: Too small to be a valid .xz file\n",
+            "xz: missing.xz: No such file or directory\n",
+        );
+
+        let (code, stdout, stderr) = run_list(&mut fixture, &["-l"], &names).await;
+        assert_eq!(code, Some(1));
+        assert_eq!(stdout, "");
+        assert_eq!(stderr, diagnostics);
+
+        for options in [&["-lv"][..], &["-lvv"]] {
+            let (code, stdout, stderr) = run_list(&mut fixture, options, &names).await;
+            assert_eq!(code, Some(1), "{options:?}");
+            assert_eq!(
+                stdout,
+                concat!(
+                    "bad-1-block_header-1.xz (1/3)\n",
+                    "\n",
+                    "short.xz (2/3)\n",
+                    "\n",
+                    "missing.xz (3/3)\n",
+                ),
+                "{options:?}"
+            );
+            assert_eq!(stderr, diagnostics, "{options:?}");
+        }
+    }
+);
+
+// A Stream whose Check ID liblzma doesn't support is listed in every mode without a warning,
+// as only the Indexes and Block Headers are decoded.
+add_test!(list_verbose_lists_unsupported_check, async {
+    let names = ["unsupported-check.xz"];
+    let mut fixture = fixture_with(&names);
+    let summary = concat!(
+        "unsupported-check.xz (1/1)\n",
+        "  Streams:           1\n",
+        "  Blocks:            1\n",
+        "  Compressed size:   68 B\n",
+        "  Uncompressed size: 13 B\n",
+        "  Ratio:             5.231\n",
+        "  Check:             Unknown-2\n",
+        "  Stream Padding:    0 B\n",
+        "  Streams:\n",
+        "    Stream    Blocks      CompOffset    UncompOffset        CompSize      UncompSize  Ratio  Check      Padding\n",
+        "         1         1               0               0              68              13  5.231  Unknown-2        0\n",
+        "  Blocks:\n",
+    );
+
+    let (code, stdout, stderr) = run_list(&mut fixture, &["-lv"], &names).await;
+    assert_eq!(code, Some(0));
+    assert_eq!(
+        stdout,
+        format!(
+            "{summary}{}",
+            concat!(
+                "    Stream     Block      CompOffset    UncompOffset       TotalSize      UncompSize  Ratio  Check\n",
+                "         1         1              12               0              36              13  2.769  Unknown-2\n",
+            )
+        )
+    );
+    assert_eq!(stderr, "");
+
+    let (code, stdout, stderr) = run_list(&mut fixture, &["-lvv"], &names).await;
+    assert_eq!(code, Some(0));
+    assert_eq!(
+        stdout,
+        format!(
+            "{summary}{}",
+            concat!(
+                "    Stream     Block      CompOffset    UncompOffset       TotalSize      UncompSize  Ratio  Check      CheckVal  Header  Flags        CompSize    MemUsage  Filters\n",
+                "         1         1              12               0              36              13  2.769  Unknown-2  15a2a343      12  --                 20       1 MiB  --lzma2=dict=64KiB\n",
+                "  Memory needed:     1 MiB\n",
+                "  Sizes in headers:  No\n",
+                "  Minimum XZ Utils version: 5.0.0\n",
+            )
+        )
+    );
+    assert_eq!(stderr, "");
+
+    let (code, stdout, stderr) = run_list(&mut fixture, &["--robot", "-lvv"], &names).await;
+    assert_eq!(code, Some(0));
+    assert_eq!(
+        stdout,
+        concat!(
+            "name\tunsupported-check.xz\n",
+            "file\t1\t1\t68\t13\t5.231\tUnknown-2\t0\n",
+            "stream\t1\t1\t0\t0\t68\t13\t5.231\tUnknown-2\t0\n",
+            "block\t1\t1\t1\t12\t0\t36\t13\t2.769\tUnknown-2\t15a2a343\t12\t--\t20\t131704\t--lzma2=dict=64KiB\n",
+            "summary\t131704\tno\t50000002\n",
+            "totals\t1\t1\t68\t13\t5.231\tUnknown-2\t0\t1\t131704\tno\t50000002\n",
+        )
+    );
+    assert_eq!(stderr, "");
+});
+
 // Files named in a list are not counted in advance, and the name of a file that can't be
 // opened is shown too.
 add_test!(list_verbose_numbers_files_from_list_without_total, async {
@@ -455,11 +571,11 @@ const MAX_UNCOMPRESSED_SIZE_XZ: [u8; 48] = [
     0x45, 0xd6, 0x1d, 0x49, 0x0d, 0xd3, 0x56, 0x37, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x59, 0x5a,
 ];
 
-// The sizes in the totals wrap around like upstream's unsigned integers, as the Indexes alone
-// can claim more than fits in 64 bits.
-add_test!(list_totals_wrap_around_like_upstream, async {
-    let names = ["a.xz", "b.xz", "c.xz"];
-    let mut fixture = Fixture::with_files(&names, &[&MAX_UNCOMPRESSED_SIZE_XZ[..]; 3]);
+// Totals that fit in 64 bits are shown even beyond `LZMA_VLI_MAX`, which the Index of each
+// file can claim as its uncompressed size without the data being read.
+add_test!(list_shows_totals_beyond_vli_max, async {
+    let names = ["a.xz", "b.xz"];
+    let mut fixture = Fixture::with_files(&names, &[&MAX_UNCOMPRESSED_SIZE_XZ[..]; 2]);
 
     let (code, stdout, stderr) = run_list(&mut fixture, &["--robot", "-l"], &names).await;
     assert_eq!(code, Some(0));
@@ -471,16 +587,63 @@ add_test!(list_totals_wrap_around_like_upstream, async {
             "file\t1\t1\t48\t9223372036854775807\t0.000\tNone\t0\n",
             "name\tb.xz\n",
             "file\t1\t1\t48\t9223372036854775807\t0.000\tNone\t0\n",
-            "name\tc.xz\n",
-            "file\t1\t1\t48\t9223372036854775807\t0.000\tNone\t0\n",
-            "totals\t3\t3\t144\t9223372036854775805\t0.000\tNone\t0\t3\n",
+            "totals\t2\t2\t96\t18446744073709551614\t0.000\tNone\t0\t2\n",
         )
     );
 
     let (code, stdout, _) = run_list(&mut fixture, &["-l"], &names).await;
     assert_eq!(code, Some(0));
     assert!(
-        stdout.ends_with("    3       3        144 B  8388608.0 TiB  0.000  None    3 files\n"),
+        stdout.ends_with("    2       2         96 B  16777216.0 TiB  0.000  None    2 files\n"),
         "{stdout}"
+    );
+});
+
+/// First upstream release in which a total that doesn't fit in 64 bits is an error, which
+/// earlier ones let wrap around.
+const TOTALS_OVERFLOW_VERSION: (u32, u32, u32) = (5, 8, 4);
+
+// Like upstream since 5.8.4, a total that doesn't fit in 64 bits is a fatal error after the
+// file that makes it overflow has been listed: no more files are listed, and no totals are
+// written.
+add_test!(list_fails_when_totals_overflow, async {
+    let names = ["a.xz", "b.xz", "c.xz", "d.xz"];
+    let mut fixture = Fixture::with_files(&names, &[&MAX_UNCOMPRESSED_SIZE_XZ[..]; 4]);
+    let diagnostics =
+        "xz: Error: The total compressed or uncompressed size of the files is too large\n";
+
+    let (code, stdout, stderr) = run_list_since(
+        &mut fixture,
+        &["--robot", "-l"],
+        &names,
+        TOTALS_OVERFLOW_VERSION,
+    )
+    .await;
+    assert_eq!(code, Some(1));
+    assert_eq!(stderr, diagnostics);
+    assert_eq!(
+        stdout,
+        concat!(
+            "name\ta.xz\n",
+            "file\t1\t1\t48\t9223372036854775807\t0.000\tNone\t0\n",
+            "name\tb.xz\n",
+            "file\t1\t1\t48\t9223372036854775807\t0.000\tNone\t0\n",
+            "name\tc.xz\n",
+            "file\t1\t1\t48\t9223372036854775807\t0.000\tNone\t0\n",
+        )
+    );
+
+    let (code, stdout, stderr) =
+        run_list_since(&mut fixture, &["-l"], &names, TOTALS_OVERFLOW_VERSION).await;
+    assert_eq!(code, Some(1));
+    assert_eq!(stderr, diagnostics);
+    assert_eq!(
+        stdout,
+        concat!(
+            "Strms  Blocks   Compressed Uncompressed  Ratio  Check   Filename\n",
+            "    1       1         48 B  8388608.0 TiB  0.000  None    a.xz\n",
+            "    1       1         48 B  8388608.0 TiB  0.000  None    b.xz\n",
+            "    1       1         48 B  8388608.0 TiB  0.000  None    c.xz\n",
+        )
     );
 });

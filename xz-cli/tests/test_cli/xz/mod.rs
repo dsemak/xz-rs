@@ -9,4 +9,5 @@ mod interop;
 mod list;
 mod memlimit;
 mod options;
+mod progress;
 mod vectors;

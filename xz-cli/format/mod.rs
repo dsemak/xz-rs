@@ -4,3 +4,4 @@
 //! printing routines) that are separate from the CLI orchestration logic.
 
 pub(crate) mod list;
+pub(crate) mod progress;

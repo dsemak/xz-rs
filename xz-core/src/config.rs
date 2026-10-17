@@ -80,7 +80,7 @@ pub enum EncodeFormat {
 }
 
 /// Statistical summary of completed stream processing operations.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct StreamSummary {
     /// Total number of bytes read from the input source.
     pub bytes_read: u64,

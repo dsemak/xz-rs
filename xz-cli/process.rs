@@ -5,6 +5,7 @@ use std::io;
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 
+use xz_core::config::StreamSummary;
 use xz_core::pipeline::PreparedCompression;
 
 use crate::config::{CliConfig, OperationMode};
@@ -12,6 +13,7 @@ use crate::error::{
     DiagnosticCause, Error, ExitStatus, FileFailure, IoErrorNoCode, Report, Result, Warning,
 };
 use crate::format::list::{list_output, Lister};
+use crate::format::progress::{FileProgress, ProgressIndicator};
 use crate::io::{
     generate_output_filename, input_reader, open_input_file, open_output, FileIdentity, OutputFile,
 };
@@ -137,14 +139,23 @@ pub struct ListedFiles {
 /// produced before the error, or about removing the output file, are not returned then;
 /// [`run_cli`] reports them too.
 pub fn process_file(input_path: &Path, config: &CliConfig) -> Result<Vec<Warning>> {
+    let input = Input::operand(input_path);
+    // Like upstream, this is checked before anything else when processing standard input.
+    if input.is_stdin {
+        check_stdin_processing(config)?;
+    }
+
     let mut warnings = Vec::new();
-    match process_file_with_warnings(Input::operand(input_path), config, &mut warnings) {
+    let mut progress = FileProgress::disabled();
+    match process_file_with_warnings(input, config, &mut warnings, &mut progress) {
         Ok(()) => Ok(warnings),
         Err(failure) => Err(failure.error),
     }
 }
 
-/// Performs [`process_file`], adding the warnings to `warnings` as they are produced.
+/// Performs [`process_file`] after standard input has been checked by
+/// [`check_stdin_processing`], adding the warnings to `warnings` as they are produced and
+/// recording the final statistics of the progress indicator in `progress`.
 ///
 /// # Errors
 ///
@@ -154,16 +165,12 @@ fn process_file_with_warnings(
     input: Input<'_>,
     config: &CliConfig,
     warnings: &mut Vec<Warning>,
+    progress: &mut FileProgress,
 ) -> std::result::Result<(), FileFailure> {
     let Input {
         path: input_path,
         is_stdin,
     } = input;
-
-    // Like upstream, this is checked before anything else when processing standard input.
-    if is_stdin {
-        check_stdin_processing(config)?;
-    }
 
     // `xz` refuses this configuration before processing any file, like upstream does. This
     // only keeps library callers that don't from deriving the output name of raw data, and
@@ -189,16 +196,18 @@ fn process_file_with_warnings(
             OperationMode::Compress | OperationMode::Decompress
         );
 
-    // When writing to a file, keep the metadata the input had before it was read, so that
-    // the attributes can be copied once the output is complete.
+    // Keep the metadata the input had before it was read: its size for the progress
+    // indicator, which is unknown for stdin, and when writing to a file, the attributes to
+    // copy once the output is complete.
     let input_metadata = match &input_file {
-        Some(input_file) if output_to_file => Some(input_file.metadata().map_err(|source| {
+        Some(input_file) => Some(input_file.metadata().map_err(|source| {
             DiagnosticCause::from(Error::OpenInput {
                 source: IoErrorNoCode::new(source),
             })
         })?),
-        _ => None,
+        None => None,
     };
+    let in_size = input_metadata.as_ref().map_or(0, Metadata::len);
 
     let input = input_reader(input_file, config)?;
 
@@ -208,7 +217,7 @@ fn process_file_with_warnings(
     let operation = start_operation(input, config, warnings)?;
 
     // Name and create the output file.
-    let mut output_file = match input_metadata {
+    let mut output_file = match input_metadata.filter(|_| output_to_file) {
         Some(input_metadata) => {
             let path = generate_output_filename(
                 input_path,
@@ -240,7 +249,10 @@ fn process_file_with_warnings(
         }
     };
 
-    let result = run_operation(operation, output, input_path, is_stdin, config, warnings);
+    progress.start(in_size);
+    let result = run_operation(
+        operation, output, input_path, is_stdin, config, warnings, progress,
+    );
 
     // Like upstream, completing the output and removing the input is not interrupted by
     // signals. A signal caught meanwhile is handled after this file.
@@ -285,12 +297,8 @@ fn complete_file(
     }
 
     if !config.keep {
-        let removal_warnings =
-            FileIdentity::of_metadata(&input_metadata).remove(input_path, config.force);
-        if config.verbose && removal_warnings.is_empty() {
-            eprintln!("Removed input file: {}", input_path.display());
-        }
-        warnings.extend(removal_warnings);
+        warnings
+            .extend(FileIdentity::of_metadata(&input_metadata).remove(input_path, config.force));
     }
 
     Ok(())
@@ -327,7 +335,8 @@ fn start_operation(
 }
 
 /// Performs the `operation` started by [`start_operation`] for [`process_file`], adding
-/// warnings to `warnings`.
+/// warnings to `warnings` and recording the final statistics of the progress indicator in
+/// `progress`, which has been started (see [`FileProgress::start`]).
 ///
 /// # Errors
 ///
@@ -339,37 +348,25 @@ fn run_operation(
     is_stdin: bool,
     config: &CliConfig,
     warnings: &mut Vec<Warning>,
+    progress: &mut FileProgress,
 ) -> Result<()> {
-    match operation {
-        Operation::Compress(compression) => {
-            finish_compression(*compression, output, config)?;
-        }
+    let mut position = StreamSummary::default();
+    let result = match operation {
+        Operation::Compress(compression) => finish_compression(*compression, output, &mut position),
+        // In test mode, decompress but discard output
         Operation::Decompress(decompression) if config.mode == OperationMode::Test => {
-            // In test mode, decompress but discard output
-            decompression.finish(io::sink(), config, warnings)?;
-
-            if config.verbose || config.robot {
-                if config.robot {
-                    let display = input_path.display();
-                    eprintln!("OK {display}");
-                } else {
-                    let display = input_path.display();
-                    eprintln!("Test successful: {display}");
-                }
-            }
+            decompression.finish(io::sink(), warnings, &mut position)
         }
         Operation::Decompress(decompression) => {
-            decompression.finish(output, config, warnings)?;
+            decompression.finish(output, warnings, &mut position)
         }
         Operation::List if is_stdin => {
             return Err(DiagnosticCause::from(Error::ListModeStdinUnsupported));
         }
-        Operation::List => {
-            list_file(input_path, config)?;
-        }
-    }
-
-    Ok(())
+        Operation::List => return list_file(input_path, config),
+    };
+    progress.finish(position, result.is_ok(), warnings.len());
+    result
 }
 
 /// Processes multiple files in list mode, accumulating totals and handling multi-file output.
@@ -416,6 +413,7 @@ fn process_list_files(
         }
     };
 
+    let mut aborted = false;
     for input in inputs {
         if let Err(err) = lister.start_file(input.file()) {
             record(err, input.file());
@@ -432,14 +430,25 @@ fn process_list_files(
             list_file_with(input.path, config, &mut lister)
         };
         if let Err(err) = result {
+            // Like upstream, totals too large to be shown are a fatal error that ends the
+            // listing at once.
+            aborted = matches!(err, DiagnosticCause::Error(Error::ListTotalsTooLarge));
             record(err, input.file());
+            if aborted {
+                break;
+            }
         }
     }
-    if let Some((err, list_path)) = list_error {
-        record(DiagnosticCause::Error(err), list_path);
-    }
 
-    if let Err(err) = lister.finish() {
+    let end = if aborted {
+        lister.abort()
+    } else {
+        if let Some((err, list_path)) = list_error {
+            record(DiagnosticCause::Error(err), list_path);
+        }
+        lister.finish()
+    };
+    if let Err(err) = end {
         record(err, None);
     }
 
@@ -459,6 +468,8 @@ fn process_list_files(
 /// # Parameters
 ///
 /// * `inputs` - Inputs to process
+/// * `files_total` - Number of files to process, or `None` if some are named in a list given
+///   with `--files` or `--files0`, which the progress indicator of `--verbose` shows
 /// * `names_from_stdin` - Whether the names of input files are read from stdin, which is then
 ///   refused as an input (see [`refuse_stdin`])
 /// * `list_error` - The error that ended the list of input file names early, if any, with
@@ -472,12 +483,14 @@ fn process_list_files(
 /// Returns the [`Report`] of processing the files.
 fn process_files(
     inputs: &[Input<'_>],
+    files_total: Option<usize>,
     names_from_stdin: bool,
     list_error: Option<(Error, Option<&Path>)>,
     config: &CliConfig,
     program: &str,
 ) -> Report {
     let mut report = Report::default();
+    let mut indicator = ProgressIndicator::new(config, files_total);
     for &input in inputs {
         if signals::user_abort() {
             return report;
@@ -487,7 +500,7 @@ fn process_files(
             report.record(cause, program, None);
             continue;
         }
-        if process_and_record(input, config, program, &mut report).is_break() {
+        if process_and_record(input, config, program, &mut indicator, &mut report).is_break() {
             return report;
         }
     }
@@ -507,14 +520,15 @@ fn refuse_stdin(config: &CliConfig, error: Error) -> DiagnosticCause {
         .unwrap_or_else(|| DiagnosticCause::from(error))
 }
 
-/// Processes one file with [`process_file`] and records its diagnostics in `report` in the
-/// order upstream `xz` reports them.
+/// Processes one file with [`process_file`] and records its diagnostics and the messages of
+/// the progress indicator about it in `report` in the order upstream `xz` reports them.
 ///
 /// # Parameters
 ///
 /// * `input` - Input to process
 /// * `config` - CLI configuration
 /// * `program` - Program name for error messages
+/// * `indicator` - Progress indicator of `--verbose`
 /// * `report` - Report receiving the diagnostics
 ///
 /// # Returns
@@ -528,14 +542,40 @@ fn process_and_record(
     input: Input<'_>,
     config: &CliConfig,
     program: &str,
+    indicator: &mut ProgressIndicator,
     report: &mut Report,
 ) -> ControlFlow<()> {
     let file = input.file();
-    let mut warnings = Vec::new();
-    let result = process_file_with_warnings(input, config, &mut warnings);
+    // Like upstream, this is checked before anything else when processing standard input,
+    // and a refused input isn't counted by the progress indicator.
+    if input.is_stdin {
+        if let Err(err) = check_stdin_processing(config) {
+            report.record(err, program, file);
+            return ControlFlow::Continue(());
+        }
+    }
 
-    for warning in warnings {
+    let (mut progress, header) = indicator.start_file(input.path, input.is_stdin);
+    if let Some(header) = header {
+        report.record_progress(header);
+    }
+    let mut warnings = Vec::new();
+    let result = process_file_with_warnings(input, config, &mut warnings, &mut progress);
+
+    // Like upstream, the final statistics follow the warnings produced while processing the
+    // data if processing has finished, and otherwise come before and after the error.
+    let (mut finished, failed) = match progress.take_end() {
+        Some(end) if end.finished => (Some(end), None),
+        end => (None, end),
+    };
+    for (index, warning) in warnings.into_iter().enumerate() {
+        if let Some(end) = finished.take_if(|end| end.warnings_before <= index) {
+            report.record_progress(end.message);
+        }
         report.record(DiagnosticCause::from(warning), program, file);
+    }
+    if let Some(end) = finished {
+        report.record_progress(end.message);
     }
 
     if let Err(FileFailure { error, warnings }) = result {
@@ -549,7 +589,13 @@ fn process_and_record(
         } else if !signals::io_aborted() {
             // Like upstream, failing because a signal aborted reading or writing is not
             // reported, but another error that occurred meanwhile is.
+            if let Some(end) = &failed {
+                report.record_progress(end.message.clone());
+            }
             report.record(error, program, file);
+        }
+        if let Some(end) = failed {
+            report.record_progress(end.message);
         }
         for warning in warnings {
             report.record(DiagnosticCause::from(warning), program, file);
@@ -612,9 +658,9 @@ pub fn run_cli_with_listed_files(
         inputs.push(Input::stdin());
     }
 
+    // Like upstream, the files are not counted in advance if a list is given.
+    let files_total = (!has_list).then_some(inputs.len());
     let mut report = if config.mode == OperationMode::List {
-        // Like upstream, the files are not counted in advance if a list is given.
-        let files_total = (!has_list).then_some(inputs.len());
         process_list_files(
             &inputs,
             files_total,
@@ -624,7 +670,14 @@ pub fn run_cli_with_listed_files(
             program,
         )
     } else {
-        process_files(&inputs, names_from_stdin, list_error, config, program)
+        process_files(
+            &inputs,
+            files_total,
+            names_from_stdin,
+            list_error,
+            config,
+            program,
+        )
     };
 
     // Like upstream, `--no-warn` keeps warnings from affecting the exit status, but they are

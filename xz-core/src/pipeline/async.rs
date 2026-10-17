@@ -154,7 +154,13 @@ fn decompression_coder(
     move |input, output| {
         let mut session = DecoderSession::new(&options)?;
         format?;
-        decompress_stream(&mut session, input, output, &options)
+        decompress_stream(
+            &mut session,
+            input,
+            output,
+            &options,
+            &mut StreamSummary::default(),
+        )
     }
 }
 

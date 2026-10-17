@@ -38,6 +38,11 @@ pub fn xz_main(invocation: Invocation) {
         exit_with_error(&config, &Diagnostic::new(err, program, None));
     }
 
+    if config.robot && config.mode != OperationMode::List {
+        let err = DiagnosticCause::from(Error::RobotModeUnsupported);
+        exit_with_error(&config, &Diagnostic::new(err, program, None));
+    }
+
     // Like upstream, this is checked before reading any name from the list, which may be
     // typed on the terminal.
     if let Err(err) = check_compressed_output(&config, &files, file_list.is_some()) {
@@ -62,10 +67,8 @@ pub fn xz_main(invocation: Invocation) {
     }
 
     let report = run_cli_with_listed_files(&files, listed, &config, program);
-    for diagnostic in &report.diagnostics {
-        if let Some(msg) = format_diagnostic_for_stderr(config.quiet, diagnostic) {
-            eprintln!("{msg}");
-        }
+    for message in report.stderr_messages(config.quiet) {
+        eprintln!("{message}");
     }
     // If a signal aborted the operation, terminate with it now that the output file has been
     // removed and the diagnostics have been printed.

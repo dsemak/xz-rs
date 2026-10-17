@@ -245,13 +245,14 @@ fn find_system_binary(name: &str) -> Option<String> {
 }
 
 /// Oldest upstream XZ Utils release whose behaviour the upstream comparisons expect.
-const UPSTREAM_MIN_VERSION: (u32, u32) = (5, 8);
+pub const UPSTREAM_MIN_VERSION: (u32, u32, u32) = (5, 8, 0);
 
-/// Returns the `(major, minor)` XZ Utils version of the binary at `path`.
+/// Returns the `(major, minor, patch)` XZ Utils version of the binary at `path`, where the
+/// patch number is zero if it isn't a number.
 ///
 /// Returns `None` if the binary cannot be run or is not XZ Utils, such as a BusyBox applet or
 /// one of our own installed binaries.
-async fn xz_utils_version(path: &str) -> Option<(u32, u32)> {
+async fn xz_utils_version(path: &str) -> Option<(u32, u32, u32)> {
     let output = tokio::process::Command::new(path)
         .arg("--version")
         .stdin(Stdio::null())
@@ -263,15 +264,25 @@ async fn xz_utils_version(path: &str) -> Option<(u32, u32)> {
     let mut numbers = version.split('.').map(str::parse::<u32>);
     let major = numbers.next()?.ok()?;
     let minor = numbers.next()?.ok()?;
-    Some((major, minor))
+    let patch = numbers.next().and_then(Result::ok).unwrap_or(0);
+    Some((major, minor, patch))
 }
 
 /// Finds the upstream XZ Utils binary `name` if a release recent enough to compare
 /// diagnostics with is installed.
 pub async fn find_upstream_binary(name: &str) -> Option<String> {
+    find_upstream_binary_since(name, UPSTREAM_MIN_VERSION).await
+}
+
+/// Finds the upstream XZ Utils binary `name` if release `min_version` or a later one is
+/// installed, for behaviour that changed after the oldest release compared with.
+pub async fn find_upstream_binary_since(
+    name: &str,
+    min_version: (u32, u32, u32),
+) -> Option<String> {
     let path = find_system_binary(name)?;
     let version = xz_utils_version(&path).await?;
-    (version >= UPSTREAM_MIN_VERSION).then_some(path)
+    (version >= min_version.max(UPSTREAM_MIN_VERSION)).then_some(path)
 }
 
 /// Removes the `program: ` prefix from each line of `stderr`, where `program` is one of
@@ -631,11 +642,30 @@ impl Fixture {
         stdin: &[u8],
         env_vars: &[(&str, &str)],
     ) -> Output {
+        self.run_cargo_like_upstream_since(name, args, stdin, env_vars, UPSTREAM_MIN_VERSION)
+            .await
+    }
+
+    /// Like [`Fixture::run_cargo_like_upstream_with_env`], but compares with upstream only
+    /// if release `min_version` or a later one is installed.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a binary cannot be run, or if the exit status, standard output or
+    /// diagnostics of our binary differ from upstream.
+    pub async fn run_cargo_like_upstream_since(
+        &mut self,
+        name: &str,
+        args: &[&str],
+        stdin: &[u8],
+        env_vars: &[(&str, &str)],
+        min_version: (u32, u32, u32),
+    ) -> Output {
         let ours = self
             .run_with_stdin_raw_env(BinaryType::cargo(name), args, stdin, env_vars)
             .await;
 
-        if let Some(upstream_path) = find_upstream_binary(name).await {
+        if let Some(upstream_path) = find_upstream_binary_since(name, min_version).await {
             let upstream = self
                 .run_with_stdin_raw_env(BinaryType::system(name), args, stdin, env_vars)
                 .await;

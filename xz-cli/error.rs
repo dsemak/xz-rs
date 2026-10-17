@@ -106,6 +106,9 @@ pub struct Report {
     pub status: ExitStatus,
     /// All per-file and invocation-level diagnostics encountered.
     pub diagnostics: Vec<Diagnostic>,
+    /// The messages of the progress indicator of `--verbose`, in order, each with the
+    /// number of [`Self::diagnostics`] that precede it.
+    pub progress: Vec<(usize, String)>,
 }
 
 impl Report {
@@ -113,6 +116,28 @@ impl Report {
     pub fn record(&mut self, cause: DiagnosticCause, program: &str, file: Option<&Path>) {
         self.status.observe_cli_error(&cause);
         self.diagnostics.push(Diagnostic::new(cause, program, file));
+    }
+
+    /// Records a message of the progress indicator, which follows the diagnostics recorded
+    /// so far.
+    pub fn record_progress(&mut self, message: String) {
+        self.progress.push((self.diagnostics.len(), message));
+    }
+
+    /// Returns the diagnostics and the messages of the progress indicator in the order in
+    /// which they are printed to stderr, formatting the diagnostics with
+    /// [`format_diagnostic_for_stderr`] and leaving out those that `quiet` suppresses.
+    pub fn stderr_messages(&self, quiet: u8) -> Vec<String> {
+        let mut progress = self.progress.iter().peekable();
+        let mut messages = Vec::with_capacity(self.diagnostics.len() + self.progress.len());
+        for (index, diagnostic) in self.diagnostics.iter().enumerate() {
+            while let Some((_, message)) = progress.next_if(|(before, _)| *before <= index) {
+                messages.push(message.clone());
+            }
+            messages.extend(format_diagnostic_for_stderr(quiet, diagnostic));
+        }
+        messages.extend(progress.map(|(_, message)| message.clone()));
+        messages
     }
 }
 
@@ -646,6 +671,15 @@ pub enum Error {
     #[error("Too small to be a valid .xz file")]
     ListFileTooSmall,
 
+    /// A total of the files listed with `--list` would not fit in 64 bits, which ends the
+    /// listing before the totals are written.
+    #[error("Error: The total compressed or uncompressed size of the files is too large")]
+    ListTotalsTooLarge,
+
+    /// `--robot` is used in a mode other than `--list`.
+    #[error("Compression and decompression with --robot are not supported yet.")]
+    RobotModeUnsupported,
+
     /// `--format=raw` is used to compress or decompress files without `--suffix`, while
     /// the output is not written to stdout.
     #[error("With --format=raw, --suffix=.SUF is required unless writing to stdout")]
@@ -787,6 +821,8 @@ impl Error {
             self,
             Error::ListModeStdinUnsupported
                 | Error::ListFormatUnsupported { .. }
+                | Error::ListTotalsTooLarge
+                | Error::RobotModeUnsupported
                 | Error::StdinUsedForFileList
                 | Error::MultipleFileLists
                 | Error::OpenFileList { .. }
@@ -945,5 +981,55 @@ impl DiagnosticCause {
             DiagnosticCause::Warning(_) => None,
             DiagnosticCause::Error(e) => Some(e),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::{DiagnosticCause, Error, Report, Warning};
+
+    /// Test that the messages of the progress indicator are printed between the diagnostics
+    /// in the order in which they were recorded, also when `-q` suppresses the warnings.
+    #[test]
+    fn progress_is_printed_between_diagnostics() {
+        let mut report = Report::default();
+        report.record_progress("a (1/3)".into());
+        report.record(
+            DiagnosticCause::from(Warning::UnsupportedCheck),
+            "xz",
+            Some(Path::new("a")),
+        );
+        report.record_progress("a: 1 B / 1 B = 1.000".into());
+        report.record_progress("b: 1 B / 1 B = 1.000".into());
+        report.record(
+            DiagnosticCause::from(Error::ListFileEmpty),
+            "xz",
+            Some(Path::new("b")),
+        );
+        report.record_progress("b: 1 B / 1 B = 1.000".into());
+
+        assert_eq!(
+            report.stderr_messages(0),
+            [
+                "a (1/3)",
+                "xz: a: Unsupported type of integrity check; not verifying file integrity",
+                "a: 1 B / 1 B = 1.000",
+                "b: 1 B / 1 B = 1.000",
+                "xz: b: File is empty",
+                "b: 1 B / 1 B = 1.000",
+            ]
+        );
+        assert_eq!(
+            report.stderr_messages(1),
+            [
+                "a (1/3)",
+                "a: 1 B / 1 B = 1.000",
+                "b: 1 B / 1 B = 1.000",
+                "xz: b: File is empty",
+                "b: 1 B / 1 B = 1.000",
+            ]
+        );
     }
 }

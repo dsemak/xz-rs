@@ -77,15 +77,33 @@ impl<R: Read> PreparedCompression<R> {
     /// # Errors
     ///
     /// Returns the errors of [`compress`] that occur while compressing.
-    pub fn run<W: Write>(mut self, mut writer: W) -> Result<StreamSummary> {
+    pub fn run<W: Write>(self, writer: W) -> Result<StreamSummary> {
+        self.run_tracked(writer, &mut StreamSummary::default())
+    }
+
+    /// Compresses the data of the reader into `writer` like [`Self::run`], keeping
+    /// `progress` up to date with the number of bytes the encoder has consumed and the
+    /// number of bytes written to `writer` so far, also when compression fails.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`compress`] that occur while compressing.
+    pub fn run_tracked<W: Write>(
+        mut self,
+        mut writer: W,
+        progress: &mut StreamSummary,
+    ) -> Result<StreamSummary> {
         let session = &mut self.session;
         loop {
-            let outcome = session.run()?;
+            let outcome = session.run();
+            *progress = session.summary();
+            let outcome = outcome?;
             if outcome.written > 0 {
                 writer
                     .write_all(session.output_chunk(outcome.written))
                     .map_err(Error::Write)?;
                 session.record_output(outcome.written);
+                *progress = session.summary();
             }
 
             match outcome.action {
@@ -198,12 +216,33 @@ impl<R: Read> PreparedDecompression<R> {
     /// # Errors
     ///
     /// Returns the errors of [`decompress`] that occur while decompressing.
-    pub fn run<W: Write>(mut self, mut writer: W) -> Result<DecompressionOutcome> {
+    pub fn run<W: Write>(self, writer: W) -> Result<DecompressionOutcome> {
+        self.run_tracked(writer, &mut StreamSummary::default())
+    }
+
+    /// Decompresses the data of the reader into `writer` like [`Self::run`], keeping
+    /// `progress` up to date with the number of bytes the decoder has consumed (including
+    /// the headers decoded by [`prepare_decompress`]) and the number of bytes written to
+    /// `writer` so far, also when decompression fails. Input passed through unchanged
+    /// counts as consumed once it has been written.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`decompress`] that occur while decompressing.
+    pub fn run_tracked<W: Write>(
+        mut self,
+        mut writer: W,
+        progress: &mut StreamSummary,
+    ) -> Result<DecompressionOutcome> {
         let summary = match self.session.as_mut() {
-            Some(session) => {
-                decompress_stream(session, &mut self.reader, &mut writer, &self.options)?
-            }
-            None => passthrough_sync(&[], &mut self.reader, &mut writer)?,
+            Some(session) => decompress_stream(
+                session,
+                &mut self.reader,
+                &mut writer,
+                &self.options,
+                progress,
+            )?,
+            None => passthrough_sync(&[], &mut self.reader, &mut writer, progress)?,
         };
         Ok(self.probe.build_outcome(summary))
     }
@@ -233,7 +272,8 @@ fn read_first_chunk<R: Read>(
 }
 
 /// Drives `session` over the input of `reader` until the end of the decoded data, writing
-/// the decoded output to `writer`.
+/// the decoded output to `writer` and keeping `progress` up to date with the summary of
+/// `session`.
 ///
 /// # Errors
 ///
@@ -243,18 +283,22 @@ pub(super) fn decompress_stream<R, W>(
     mut reader: R,
     mut writer: W,
     options: &DecompressionOptions,
+    progress: &mut StreamSummary,
 ) -> Result<StreamSummary>
 where
     R: Read,
     W: Write,
 {
     loop {
-        let outcome = session.run(options)?;
+        let outcome = session.run(options);
+        *progress = session.summary();
+        let outcome = outcome?;
         if outcome.written > 0 {
             writer
                 .write_all(session.output_chunk(outcome.written))
                 .map_err(Error::Write)?;
             session.record_output(outcome.written);
+            *progress = session.summary();
         }
 
         match outcome.action {
@@ -1598,6 +1642,58 @@ mod tests {
 
     /// Compresses [`SAMPLE`] to `format` with the default integrity check, using a raw
     /// LZMA1 stream for [`EncodeFormat::Raw`].
+    /// Test that the progress of compression and decompression is kept up to date, also
+    /// when they fail: the input the coder has consumed and the output written.
+    #[test]
+    fn progress_is_tracked_until_failure() {
+        let options = CompressionOptions::default().with_threads(Threading::Exact(1));
+        let mut progress = StreamSummary::default();
+        let mut compressed = Vec::new();
+        let summary = prepare_compress(SAMPLE, &options)
+            .unwrap()
+            .run_tracked(&mut compressed, &mut progress)
+            .unwrap();
+        assert_eq!(progress, summary);
+        assert_eq!(progress.bytes_read, SAMPLE.len() as u64);
+        assert_eq!(progress.bytes_written, compressed.len() as u64);
+
+        let options = DecompressionOptions::default().with_threads(Threading::Exact(1));
+        let truncated = &compressed[..compressed.len() - 1];
+        let mut progress = StreamSummary::default();
+        let mut decompressed = Vec::new();
+        let result = prepare_decompress(truncated, &options)
+            .unwrap()
+            .run_tracked(&mut decompressed, &mut progress);
+        assert!(
+            matches!(result, Err(Error::Backend(BackendError::BufError))),
+            "{:?}",
+            result.err()
+        );
+        assert_eq!(decompressed, SAMPLE);
+        assert_eq!(progress.bytes_read, truncated.len() as u64);
+        assert_eq!(progress.bytes_written, SAMPLE.len() as u64);
+
+        // Input passed through unchanged counts as consumed once it has been written.
+        let options = DecompressionOptions::default()
+            .with_unknown_input_policy(UnknownInputPolicy::Passthrough);
+        let mut progress = StreamSummary::default();
+        let result = prepare_decompress(SAMPLE, &options)
+            .unwrap()
+            .run_tracked(FailingWriter::new(0), &mut progress);
+        assert!(matches!(result, Err(Error::Write(_))), "{:?}", result.err());
+        assert_eq!(progress, StreamSummary::default());
+        let mut copied = Vec::new();
+        prepare_decompress(SAMPLE, &options)
+            .unwrap()
+            .run_tracked(&mut copied, &mut progress)
+            .unwrap();
+        assert_eq!(copied, SAMPLE);
+        assert_eq!(
+            progress,
+            StreamSummary::new(copied.len() as u64, copied.len() as u64)
+        );
+    }
+
     fn compress_sample(format: EncodeFormat) -> Vec<u8> {
         let lzma1 = (format == EncodeFormat::Raw)
             .then(|| Lzma1Options::from_preset(Compression::Level6).unwrap());

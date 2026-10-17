@@ -123,7 +123,7 @@ fn format_check_value(check: &[u8]) -> String {
 ///
 /// Control characters are non-printable, and so is each byte of an invalid UTF-8 sequence,
 /// except that an incomplete sequence at the end is masked as one character.
-fn mask_nonprint(name: &Path) -> String {
+pub(crate) fn mask_nonprint(name: &Path) -> String {
     #[cfg(unix)]
     let bytes = std::os::unix::ffi::OsStrExt::as_bytes(name.as_os_str());
     #[cfg(not(unix))]
@@ -246,21 +246,26 @@ impl Default for Totals {
 impl Totals {
     /// Adds the information about `file` to the totals.
     ///
-    /// The sizes wrap around like the unsigned integers of upstream: the Index of each file
-    /// can claim an uncompressed size of up to `LZMA_VLI_MAX` without the data being read.
-    fn add(&mut self, file: &ListedFile<'_>) {
-        self.files += 1;
-        self.streams = self.streams.wrapping_add(file.info.stream_count());
-        self.blocks = self.blocks.wrapping_add(file.info.block_count());
-        self.compressed_size = self.compressed_size.wrapping_add(file.info.file_size());
-        self.uncompressed_size = self
-            .uncompressed_size
-            .wrapping_add(file.info.uncompressed_size());
-        self.stream_padding = self.stream_padding.wrapping_add(file.stream_padding);
-        self.memusage_max = self.memusage_max.max(file.memusage_max);
-        self.checks |= file.info.checks();
-        self.min_version = self.min_version.max(file.min_version);
-        self.all_have_sizes &= file.all_have_sizes;
+    /// Returns `None`, leaving the totals unchanged, if a count or a size would not fit in
+    /// 64 bits, which upstream refuses since XZ Utils 5.8.4 (`update_totals()` checks each of
+    /// these totals): the Index of each file can claim an uncompressed size of up to
+    /// `LZMA_VLI_MAX` without the data being read.
+    fn add(&mut self, file: &ListedFile<'_>) -> Option<()> {
+        *self = Self {
+            files: self.files.checked_add(1)?,
+            streams: self.streams.checked_add(file.info.stream_count())?,
+            blocks: self.blocks.checked_add(file.info.block_count())?,
+            compressed_size: self.compressed_size.checked_add(file.info.file_size())?,
+            uncompressed_size: self
+                .uncompressed_size
+                .checked_add(file.info.uncompressed_size())?,
+            stream_padding: self.stream_padding.checked_add(file.stream_padding)?,
+            memusage_max: self.memusage_max.max(file.memusage_max),
+            checks: self.checks | file.info.checks(),
+            min_version: self.min_version.max(file.min_version),
+            all_have_sizes: self.all_have_sizes && file.all_have_sizes,
+        };
+        Some(())
     }
 }
 
@@ -359,7 +364,10 @@ impl<W: Write> Lister<W> {
     /// # Errors
     ///
     /// Returns an error if reading the details of a block fails, in which case the output
-    /// about the file may be incomplete, or if writing to the output fails.
+    /// about the file may be incomplete, or if writing to the output fails. Returns
+    /// [`Error::ListTotalsTooLarge`] after writing the information if the totals would not
+    /// fit in 64 bits, in which case, like upstream, nothing more should be listed and the
+    /// listing should end with [`Self::abort`].
     pub(crate) fn list_file(
         &mut self,
         name: &Path,
@@ -375,8 +383,9 @@ impl<W: Write> Lister<W> {
         } else {
             self.write_verbose(&mut file, block_details)?;
         }
-        self.totals.add(&file);
-        Ok(())
+        self.totals
+            .add(&file)
+            .ok_or_else(|| DiagnosticCause::from(Error::ListTotalsTooLarge))
     }
 
     /// Writes the line of a file without `--verbose`, like upstream `print_info_basic()`.
@@ -669,6 +678,16 @@ impl<W: Write> Lister<W> {
     /// Returns an error if writing to the output fails.
     pub(crate) fn finish(&mut self) -> Result<()> {
         self.write_totals()?;
+        self.out.flush().map_err(write_error)
+    }
+
+    /// Ends the listing without the totals, like upstream does after a fatal error, and
+    /// flushes the output.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if writing to the output fails.
+    pub(crate) fn abort(&mut self) -> Result<()> {
         self.out.flush().map_err(write_error)
     }
 

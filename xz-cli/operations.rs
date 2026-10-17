@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use xz_core::{
-    config::EncodeFormat,
+    config::{EncodeFormat, StreamSummary},
     file_info,
     options::lzma1::Lzma1Options,
     options::{
@@ -17,7 +17,7 @@ use xz_core::{
         FilterType, Flags, LzmaOptions, MemlimitAdjustment,
     },
     pipeline::{prepare_compress, prepare_decompress, PreparedCompression, PreparedDecompression},
-    ratio, BackendError, Error as CoreError, UnknownInputPolicy, XZ_STREAM_HEADER_SIZE,
+    BackendError, Error as CoreError, UnknownInputPolicy, XZ_STREAM_HEADER_SIZE,
 };
 
 use crate::config::{CliConfig, OperationMode, DEFAULT_BUFFER_SIZE};
@@ -579,25 +579,10 @@ fn memlimit_adjustment_message(adjustment: MemlimitAdjustment, limit: u64) -> St
     }
 }
 
-/// Emit verbose/robot output for a completed compression operation.
-fn emit_compress_summary(config: &CliConfig, bytes_read: u64, bytes_written: u64) {
-    if !(config.verbose || config.robot) {
-        return;
-    }
-
-    let ratio = ratio(bytes_written, bytes_read);
-    if config.robot {
-        eprintln!("{bytes_read} {bytes_written} {ratio:.1}");
-    } else {
-        eprintln!("Compressed {bytes_read} bytes to {bytes_written} bytes ({ratio:.1}% ratio)");
-    }
-}
-
 /// Compresses data from an input reader to an output writer.
 ///
 /// Uses the XZ compression format with settings specified in [`CliConfig`].
-/// Supports configurable compression levels (0-9), multi-threading, and
-/// verbose progress reporting.
+/// Supports configurable compression levels (0-9) and multi-threading.
 ///
 /// # Parameters
 ///
@@ -627,7 +612,11 @@ pub fn compress_file(
     output: impl io::Write,
     config: &CliConfig,
 ) -> Result<()> {
-    finish_compression(start_compression(input, config)?, output, config)
+    finish_compression(
+        start_compression(input, config)?,
+        output,
+        &mut StreamSummary::default(),
+    )
 }
 
 /// Starts compressing `input` without reading or writing anything, like upstream `xz`
@@ -649,7 +638,8 @@ pub(crate) fn start_compression<R: io::Read>(
 }
 
 /// Finishes the compression started by [`start_compression`], writing the compressed data
-/// to `output`.
+/// to `output` and keeping `progress` up to date with the amount of data the encoder has
+/// consumed and the amount written to `output` (see [`PreparedCompression::run_tracked`]).
 ///
 /// # Errors
 ///
@@ -657,31 +647,12 @@ pub(crate) fn start_compression<R: io::Read>(
 pub(crate) fn finish_compression<R: io::Read>(
     compression: PreparedCompression<R>,
     output: impl io::Write,
-    config: &CliConfig,
+    progress: &mut StreamSummary,
 ) -> Result<()> {
-    let summary = compression
-        .run(output)
+    compression
+        .run_tracked(output, progress)
         .map_err(|e| diagnostic_from_core_error(e, |message| Error::Compression { message }))?;
-
-    emit_compress_summary(config, summary.bytes_read, summary.bytes_written);
-
     Ok(())
-}
-
-/// Emit verbose/robot output for a completed decompression operation.
-fn emit_decompress_summary(config: &CliConfig, bytes_read: u64, bytes_written: u64) {
-    if !(config.verbose || config.robot) {
-        return;
-    }
-
-    let ratio = ratio(bytes_written, bytes_read);
-    if config.robot {
-        eprintln!("{bytes_read} {bytes_written} {ratio:.1}");
-    } else {
-        eprintln!(
-            "Decompressed {bytes_read} bytes to {bytes_written} bytes ({ratio:.1}% expansion)"
-        );
-    }
 }
 
 /// Returns the soft and hard memory usage limits of decompression like upstream `xz` uses
@@ -906,7 +877,11 @@ pub(crate) fn decompress_file_with_warnings(
     config: &CliConfig,
     warnings: &mut Vec<Warning>,
 ) -> Result<()> {
-    start_decompression(input, config, warnings)?.finish(output, config, warnings)
+    start_decompression(input, config, warnings)?.finish(
+        output,
+        warnings,
+        &mut StreamSummary::default(),
+    )
 }
 
 /// Decompression of an input started by [`start_decompression`].
@@ -949,7 +924,9 @@ pub(crate) fn start_decompression<R: io::Read>(
 }
 
 impl<R: io::Read> StartedDecompression<R> {
-    /// Finishes the decompression, writing the decompressed data to `output`.
+    /// Finishes the decompression, writing the decompressed data to `output` and keeping
+    /// `progress` up to date with the amount of data the decoder has consumed and the
+    /// amount written to `output` (see [`PreparedDecompression::run_tracked`]).
     ///
     /// The warnings about the Streams whose integrity check isn't supported are added to
     /// `warnings`, also if decompression fails.
@@ -960,16 +937,14 @@ impl<R: io::Read> StartedDecompression<R> {
     pub(crate) fn finish(
         self,
         output: impl io::Write,
-        config: &CliConfig,
         warnings: &mut Vec<Warning>,
+        progress: &mut StreamSummary,
     ) -> Result<()> {
-        let result = self.decompression.run(output);
+        let result = self.decompression.run_tracked(output, progress);
         warnings.extend(unsupported_check_warnings(&self.unsupported_checks));
-        let outcome = result.map_err(|e| {
+        result.map_err(|e| {
             diagnostic_from_core_error(e, |message| Error::Decompression { message })
         })?;
-
-        emit_decompress_summary(config, outcome.bytes_read, outcome.bytes_written);
         Ok(())
     }
 }
