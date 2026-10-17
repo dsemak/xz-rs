@@ -126,6 +126,8 @@ impl<R: Read> PreparedCompression<R> {
 /// - The compressed data is corrupted or invalid
 /// - Memory limits are exceeded during decompression
 /// - Threading is requested for unsupported decode modes
+/// - The abort check set with [`DecompressionOptions::with_abort_check`] asks to stop, in
+///   which case [`crate::Error::Aborted`] is returned
 pub fn decompress<R, W>(
     reader: R,
     writer: W,
@@ -626,6 +628,56 @@ mod tests {
         let mut compressed = Vec::new();
         let _ = compress(SAMPLE, &mut compressed, &options).unwrap();
         assert_eq!(compressed, expected);
+    }
+
+    /// Test that the abort check stops decompression before the decoder is advanced.
+    #[test]
+    fn sync_abort_check_stops_decompression() {
+        let mut compressed = Vec::new();
+        let _ = compress(SAMPLE, &mut compressed, &CompressionOptions::default()).unwrap();
+
+        let options = DecompressionOptions::default().with_abort_check(|| true);
+        let mut decompressed = Vec::new();
+        let err = decompress(compressed.as_slice(), &mut decompressed, &options).unwrap_err();
+        assert!(matches!(err, Error::Aborted), "{err:?}");
+        assert!(decompressed.is_empty());
+    }
+
+    /// Test that the abort check stops the multithreaded decoder while it waits for its worker
+    /// thread to decode a block, when a call without progress is retried, instead of once
+    /// the decoder has produced output.
+    #[test]
+    fn sync_abort_check_stops_mt_decoder_waiting_for_block() {
+        // The block compresses to less than the input buffer and than the chunks that the
+        // worker thread decodes at once, so all of it is passed to the worker thread right
+        // away, and the decoder has no output until the worker has decoded all of it. Only the
+        // multithreaded encoder stores the sizes in the Block Header, without which the
+        // decoder would decode the block itself instead of in a worker thread. The test
+        // assumes that decoding the block takes far longer than the 1 ms timeout.
+        let data = vec![0; 64 * 1024 * 1024];
+        let options = CompressionOptions::default()
+            .with_level(Compression::Level1)
+            .with_threads(Threading::Exact(1))
+            .with_force_mt(true)
+            .with_block_size(NonZeroU64::new(data.len() as u64));
+        let mut compressed = Vec::new();
+        let _ = compress(data.as_slice(), &mut compressed, &options).unwrap();
+
+        // Stop once the decoder has been advanced once.
+        let checks = AtomicUsize::new(0);
+        let options = DecompressionOptions::default()
+            .with_mode(DecodeMode::Xz)
+            .with_threads(Threading::Exact(1))
+            .with_timeout(Some(Duration::from_millis(1)))
+            .with_abort_check(move || checks.fetch_add(1, Ordering::Relaxed) > 0);
+        let mut decompressed = Vec::new();
+        let err = decompress(compressed.as_slice(), &mut decompressed, &options).unwrap_err();
+        assert!(matches!(err, Error::Aborted), "{err:?}");
+        assert!(
+            decompressed.is_empty(),
+            "{} bytes written",
+            decompressed.len()
+        );
     }
 
     /// Test that the multithreaded decoder isn't starved of input when its timeout expires.

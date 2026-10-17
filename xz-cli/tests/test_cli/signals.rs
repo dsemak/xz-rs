@@ -108,13 +108,14 @@ fn entry_count(dir: &Path) -> usize {
 
 /// Compresses `data` to `path` with our xz.
 fn write_xz(path: &Path, data: &[u8]) {
-    write_compressed("xz", path, data);
+    write_compressed("xz", &[], path, data);
 }
 
-/// Compresses `data` to `path` with our `program` (`xz` or `lzma`).
-fn write_compressed(program: &str, path: &Path, data: &[u8]) {
+/// Compresses `data` to `path` with our `program` (`xz` or `lzma`) and the options `args`.
+fn write_compressed(program: &str, args: &[&str], path: &Path, data: &[u8]) {
     let mut child = Command::new(BinaryType::cargo(program).get_path())
         .arg("-c")
+        .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
@@ -197,6 +198,70 @@ fn signal_during_multi_threaded_compression_stops_promptly() {
         assert_eq!(stderr, "", "signal {sig}");
         assert!(!output.exists(), "signal {sig}: the output was not removed");
         assert!(input.exists(), "signal {sig}: the input was removed");
+    }
+}
+
+/// Like upstream, a signal stops multi-threaded decompression promptly also while xz neither
+/// reads nor writes, instead of once all of the input has been decompressed.
+#[test]
+fn signal_during_multi_threaded_decompression_stops_promptly() {
+    /// Upstream exits about 0.1 seconds after the signal. The bound is far below the time
+    /// needed to decompress the input, so decompressing all of it fails the test also on
+    /// fast machines.
+    const MAX_DELAY: Duration = Duration::from_secs(2);
+    /// Number of copies of the compressed Stream that the input consists of.
+    const STREAMS: usize = 128;
+
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("input.xz");
+    let output = dir.path().join("input");
+    // Zeros compress so well that the 2 GiB of the concatenated Streams of 8 Blocks each
+    // take only a few hundred KiB, which xz reads long before it has decoded them. With
+    // `--test`, it then decodes them without reading or writing anything.
+    write_compressed(
+        "xz",
+        &["-1", "-T2", "--block-size=2MiB"],
+        &input,
+        &vec![0; 16 * MB],
+    );
+    let stream = std::fs::read(&input).unwrap();
+    std::fs::write(&input, stream.repeat(STREAMS)).unwrap();
+
+    // Unlike upstream, xz uses the multi-threaded decoder only with `--format=xz`. `-t`
+    // covers the case without any I/O after the input has been read, and `-dk` checks that
+    // the partial output is removed.
+    for operation in ["-t", "-dk"] {
+        let mut child = ChildGuard::spawn(&mut ChildGuard::command(
+            "xz",
+            &[
+                Path::new(operation),
+                Path::new("--format=xz"),
+                Path::new("-T2"),
+                &input,
+            ],
+            &[],
+            libc::SIGTERM,
+            libc::SIG_DFL,
+        ));
+        if operation == "-dk" {
+            wait_until("the output to be created", || output.exists());
+        }
+        // Give xz time to read all of the input.
+        std::thread::sleep(Duration::from_millis(500));
+        child.kill(libc::SIGTERM, false);
+        let signaled = Instant::now();
+
+        let (status, stderr) = child.wait();
+        let delay = signaled.elapsed();
+        assert!(delay < MAX_DELAY, "{operation}: exited after {delay:?}");
+        assert_eq!(
+            status.signal(),
+            Some(libc::SIGTERM),
+            "{operation}: {status:?}"
+        );
+        assert_eq!(stderr, "", "{operation}");
+        assert!(!output.exists(), "{operation}: the output was not removed");
+        assert!(input.exists(), "{operation}: the input was removed");
     }
 }
 
@@ -533,7 +598,7 @@ impl BrokenPipeFixture {
         std::fs::write(dir.path().join("plain"), b"plain\n").unwrap();
         write_xz(&dir.path().join("a.xz"), b"a\n");
         write_xz(&dir.path().join("b.xz"), b"b\n");
-        write_compressed("lzma", &dir.path().join("a.lzma"), b"a\n");
+        write_compressed("lzma", &[], &dir.path().join("a.lzma"), b"a\n");
         Self { dir }
     }
 

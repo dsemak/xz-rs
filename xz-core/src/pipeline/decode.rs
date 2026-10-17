@@ -17,7 +17,9 @@ use crate::header::{
 use crate::io::read_retrying;
 #[cfg(feature = "async")]
 use crate::io::read_retrying_async;
-use crate::options::{BuiltDecoder, DecompressionOptions, Flags, UnsupportedCheckHandler};
+use crate::options::{
+    AbortCheck, BuiltDecoder, DecompressionOptions, Flags, UnsupportedCheckHandler,
+};
 
 /// Size of the I/O buffer used by the decoder during passthrough.
 const IO_BUFFER_SIZE: usize = 8192;
@@ -316,6 +318,8 @@ pub struct DecoderSession {
     /// The decoder has reached the end of a stream or member, and the input that follows
     /// hasn't been classified yet.
     stream_ended: bool,
+    /// Callback that tells whether to stop before each step of the decoder.
+    abort_check: Option<AbortCheck>,
     /// Callback that learns about the Streams whose integrity check the decoder reports as
     /// unsupported.
     unsupported_check_handler: Option<UnsupportedCheckHandler>,
@@ -340,6 +344,7 @@ impl DecoderSession {
             bootstrapped: false,
             finishing: false,
             stream_ended: false,
+            abort_check: options.abort_check(),
             unsupported_check_handler: options.unsupported_check_handler(),
             pending_error: None,
         })
@@ -365,6 +370,15 @@ impl DecoderSession {
     /// Like upstream `xz`, a step that fails after producing output (e.g. the data before
     /// corrupt input, or a complete stream followed by invalid data) returns that output
     /// first, and the error is returned by the next call.
+    ///
+    /// The abort check of the options is called before each step of the decoder, also when
+    /// a call without progress is retried, so that waiting for the multithreaded decoder
+    /// ends with the next timeout once it asks to stop.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Aborted`] if the abort check asks to stop, or the error of the
+    /// decoder.
     pub fn run(&mut self, options: &DecompressionOptions) -> Result<RunOutcome> {
         if let Some(err) = self.pending_error.take() {
             return Err(err);
@@ -405,6 +419,7 @@ impl DecoderSession {
                 return Ok(RunOutcome::new(0, RunAction::Read(ReadMode::Append)));
             }
 
+            self.check_abort()?;
             let consumed = self.consumed;
             let pending_len = self.pending_len;
             let Some(decoder) = self.decoder.as_mut() else {
@@ -563,6 +578,7 @@ impl DecoderSession {
     fn finish(&mut self, options: &DecompressionOptions) -> Result<RunOutcome> {
         let mut written = 0;
         if !self.stream_ended {
+            self.check_abort()?;
             let Some(decoder) = self.decoder.as_mut() else {
                 unreachable!("decoder session always retains a decoder")
             };
@@ -591,6 +607,18 @@ impl DecoderSession {
             // More input is never needed once the input has ended.
             StreamEndAction::Stop | StreamEndAction::NeedInput => Ok(self.stop(written)),
         }
+    }
+
+    /// Fails with [`Error::Aborted`] if the abort check of the options asks to stop.
+    fn check_abort(&self) -> Result<()> {
+        if self
+            .abort_check
+            .as_ref()
+            .is_some_and(AbortCheck::is_requested)
+        {
+            return Err(Error::Aborted);
+        }
+        Ok(())
     }
 
     /// Fails with the error of a decoder step, after returning the output that the step has

@@ -246,9 +246,9 @@ fn compression_memory_limit(config: &CliConfig) -> Option<std::num::NonZeroU64> 
         .and_then(std::num::NonZeroU64::new)
 }
 
-/// Timeout of the multi-threaded encoder, after which it returns even if it has made no
-/// progress, so that a caught signal is noticed. Upstream `xz` uses the same.
-const MT_ENCODER_TIMEOUT: Duration = Duration::from_millis(300);
+/// Timeout of the multi-threaded encoder and decoder, after which they return even if they
+/// have made no progress, so that a caught signal is noticed. Upstream `xz` uses the same.
+const MT_TIMEOUT: Duration = Duration::from_millis(300);
 
 /// Build the compression options from the CLI configuration.
 ///
@@ -263,7 +263,7 @@ fn build_compression_options(config: &CliConfig) -> Result<CompressionOptions> {
     // Only `.xz` has a multi-threaded encoder and Blocks, and the other formats reject a
     // timeout. Like upstream, `--block-size` is ignored with them.
     let xz = encode_format == EncodeFormat::Xz;
-    let timeout = xz.then_some(MT_ENCODER_TIMEOUT);
+    let timeout = xz.then_some(MT_TIMEOUT);
     let options = CompressionOptions::default()
         .with_format(encode_format)
         .with_check(config.check)
@@ -274,7 +274,7 @@ fn build_compression_options(config: &CliConfig) -> Result<CompressionOptions> {
         .with_block_size(config.block_size.filter(|_| xz))
         .with_block_list(config.block_list.clone())
         .with_flush_on_timeout(config.flush_timeout.is_some())
-        .with_abort_check(signals::compression_aborted);
+        .with_abort_check(signals::coding_aborted);
     check_filters_for_format(config)?;
     let options = apply_filters(options, config, encode_format);
     Ok(apply_threads_for_compression(
@@ -766,7 +766,8 @@ fn build_raw_decompression_options(config: &CliConfig) -> Result<DecompressionOp
     let options = DecompressionOptions::default()
         .with_mode(config.format)
         .with_flags(build_decoder_flags(config))
-        .with_raw_filters(filters);
+        .with_raw_filters(filters)
+        .with_abort_check(signals::coding_aborted);
 
     Ok(apply_memlimit(options, config))
 }
@@ -956,6 +957,10 @@ impl<R: io::Read> StartedDecompression<R> {
 
 /// Builds the decompression options from the CLI configuration, counting the Streams whose
 /// integrity check isn't supported in `unsupported_checks`.
+///
+/// Like upstream, decompression stops soon after a signal has been caught (see
+/// [`crate::install_signal_handlers`]), also while the multi-threaded decoder waits for its
+/// worker threads and while nothing is written, like with `--test`.
 fn build_decompression_options(
     config: &CliConfig,
     unsupported_checks: &Arc<AtomicUsize>,
@@ -980,10 +985,13 @@ fn build_decompression_options(
         UnknownInputPolicy::Error
     };
 
+    // Only the multi-threaded `.xz` decoder uses the timeout.
     let options = DecompressionOptions::default()
         .with_mode(config.format)
         .with_flags(build_decoder_flags(config))
-        .with_unknown_input_policy(unknown_input_policy);
+        .with_unknown_input_policy(unknown_input_policy)
+        .with_timeout(Some(MT_TIMEOUT))
+        .with_abort_check(signals::coding_aborted);
     let options = apply_threads_for_decompression(options, config);
     let unsupported_checks = Arc::clone(unsupported_checks);
     Ok(

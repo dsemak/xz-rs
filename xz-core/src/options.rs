@@ -98,7 +98,8 @@ pub struct BlockListEntry {
     pub size: NonZeroU64,
 }
 
-/// Callback set with [`CompressionOptions::with_abort_check`] that tells whether to stop.
+/// Callback set with [`CompressionOptions::with_abort_check`] or
+/// [`DecompressionOptions::with_abort_check`] that tells whether to stop.
 #[derive(Clone)]
 pub(crate) struct AbortCheck(Arc<dyn Fn() -> bool + Send + Sync>);
 
@@ -763,6 +764,7 @@ pub struct DecompressionOptions {
     unknown_input_policy: UnknownInputPolicy,
     raw_filters: Vec<FilterConfig>,
     timeout: Option<Duration>,
+    abort_check: Option<AbortCheck>,
     unsupported_check_handler: Option<UnsupportedCheckHandler>,
     input_buffer_size: NonZeroUsize,
     output_buffer_size: NonZeroUsize,
@@ -779,6 +781,7 @@ impl Default for DecompressionOptions {
             unknown_input_policy: UnknownInputPolicy::Error,
             raw_filters: Vec::new(),
             timeout: None,
+            abort_check: None,
             unsupported_check_handler: None,
             input_buffer_size: NonZeroUsize::new(DEFAULT_INPUT_BUFFER).unwrap(),
             output_buffer_size: NonZeroUsize::new(DEFAULT_OUTPUT_BUFFER).unwrap(),
@@ -906,6 +909,18 @@ impl DecompressionOptions {
     #[must_use]
     pub fn with_timeout(mut self, timeout: Option<Duration>) -> Self {
         self.timeout = timeout;
+        self
+    }
+
+    /// Sets a callback that is called before each step of the decoder and stops
+    /// decompression with [`Error::Aborted`] once it returns `true`.
+    ///
+    /// Without a timeout (see [`Self::with_timeout`]), a step of the multi-threaded decoder
+    /// can wait until a worker thread has decoded a large part of a Block, so the callback
+    /// may not be called for a long time. With a timeout, it is called at least that often.
+    #[must_use]
+    pub fn with_abort_check(mut self, check: impl Fn() -> bool + Send + Sync + 'static) -> Self {
+        self.abort_check = Some(AbortCheck(Arc::new(check)));
         self
     }
 
@@ -1073,6 +1088,11 @@ impl DecompressionOptions {
 
     pub(crate) fn unknown_input_policy(&self) -> UnknownInputPolicy {
         self.unknown_input_policy
+    }
+
+    /// Returns the callback set with [`Self::with_abort_check`], if any.
+    pub(crate) fn abort_check(&self) -> Option<AbortCheck> {
+        self.abort_check.clone()
     }
 
     /// Returns the callback set with [`Self::with_unsupported_check_handler`], if any.

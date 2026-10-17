@@ -27,8 +27,8 @@ use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 /// The signal that was caught, or zero if none was.
 static CAUGHT_SIGNAL: AtomicI32 = AtomicI32::new(0);
 
-/// Whether reading, writing or opening a file, or compressing, has been given up because a
-/// signal was caught.
+/// Whether reading, writing or opening a file, or compressing or decompressing, has been given
+/// up because a signal was caught.
 static IO_ABORTED: AtomicBool = AtomicBool::new(false);
 
 /// Whether the signal handlers have been installed.
@@ -280,13 +280,15 @@ pub(crate) fn user_abort() -> bool {
     caught_signal().is_some()
 }
 
-/// Returns `true` if a signal has been caught, recording that compression is given up because
-/// of it like [`aborted_io_error`] does for reading and writing.
+/// Returns `true` if a signal has been caught, recording that compression or decompression is
+/// given up because of it like [`aborted_io_error`] does for reading and writing.
 ///
-/// This is the abort check of compression (see
-/// [`xz_core::options::CompressionOptions::with_abort_check`]), which notices a signal while
-/// the multi-threaded encoder waits for its worker threads without reading or writing.
-pub(crate) fn compression_aborted() -> bool {
+/// This is the abort check of compression and decompression (see
+/// [`xz_core::options::CompressionOptions::with_abort_check`] and
+/// [`xz_core::options::DecompressionOptions::with_abort_check`]), which notices a signal
+/// without reading or writing: while the multi-threaded encoder or decoder waits for its
+/// worker threads, or while decompressing without writing any output, like `--test` does.
+pub(crate) fn coding_aborted() -> bool {
     let abort = user_abort();
     if abort {
         IO_ABORTED.store(true, Ordering::Relaxed);
@@ -301,8 +303,8 @@ pub(crate) fn aborted_io_error() -> io::Error {
     io::Error::other("Interrupted by a signal")
 }
 
-/// Returns `true` if reading, writing or opening a file, or compressing, has been given up
-/// because a signal was caught.
+/// Returns `true` if reading, writing or opening a file, or compressing or decompressing, has
+/// been given up because a signal was caught.
 ///
 /// Like upstream, the error that this makes the operation fail with is not reported, unlike
 /// an error that happens to occur after a signal has been caught.

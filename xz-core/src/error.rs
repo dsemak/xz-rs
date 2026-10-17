@@ -81,8 +81,9 @@ pub enum Error {
         capacity: usize,
     },
 
-    /// Compression was stopped by the callback set with
-    /// [`crate::options::CompressionOptions::with_abort_check`].
+    /// Compression or decompression was stopped by the callback set with
+    /// [`crate::options::CompressionOptions::with_abort_check`] or
+    /// [`crate::options::DecompressionOptions::with_abort_check`].
     Aborted,
 }
 

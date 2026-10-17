@@ -114,6 +114,8 @@ where
 /// - The compressed data is corrupted or invalid
 /// - Memory limits are exceeded during decompression
 /// - Threading is requested for unsupported decode modes
+/// - The abort check set with [`DecompressionOptions::with_abort_check`] asks to stop, in
+///   which case [`crate::Error::Aborted`] is returned
 /// - The thread of the decoder cannot be created
 pub async fn decompress_async<R, W>(
     mut reader: R,
@@ -1042,6 +1044,22 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, Error::Aborted), "{err:?}");
         assert!(compressed.is_empty());
+    });
+
+    // Test that the abort check stops decompression before the decoder is advanced.
+    async_test!(abort_check_stops_decompression, {
+        let mut compressed = Vec::new();
+        let _ = compress_async(SAMPLE, &mut compressed, &CompressionOptions::default())
+            .await
+            .unwrap();
+
+        let options = DecompressionOptions::default().with_abort_check(|| true);
+        let mut decompressed = Vec::new();
+        let err = decompress_async(compressed.as_slice(), &mut decompressed, &options)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::Aborted), "{err:?}");
+        assert!(decompressed.is_empty());
     });
 
     // Test error handling - very small buffer sizes
