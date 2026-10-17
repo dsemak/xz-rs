@@ -80,15 +80,17 @@ add_test!(block_size_and_list_set_block_boundaries, async {
 
 // Test that invalid values of `--block-size` and `--block-list` are reported like upstream
 // does, as is a filter chain number in `--block-list` that isn't set with `--filters1` to
-// `--filters9`, and a Block size too large for the multi-threaded encoder.
+// `--filters9`, and a Block size too large for the multi-threaded encoder. `-T+1` selects
+// that encoder on any host, whereas `-T2` is cut down to the single-threaded encoder when
+// there are at most 2 CPUs.
 add_test!(block_options_report_invalid_values, async {
     let cases: &[(&[&str], &str)] = &[
         (
-            &["-T2", "--block-size=max"],
+            &["-T+1", "--block-size=max"],
             "xz: Unsupported filter chain or filter options",
         ),
         (
-            &["-T2", "--block-size=1000000000000000"],
+            &["-T+1", "--block-size=1000000000000000"],
             "xz: Unsupported filter chain or filter options",
         ),
         (
