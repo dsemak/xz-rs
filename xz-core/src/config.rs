@@ -3,13 +3,14 @@
 /// Decoder format selection and processing mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DecodeMode {
-    /// Automatically detect and process both XZ and LZMA format streams.
+    /// Automatically detect and process XZ, LZMA and lzip format streams.
     ///
-    /// This mode provides maximum compatibility by automatically detecting
-    /// the input format and using the appropriate decoder. However, it's
-    /// limited to single-threaded operation for security and simplicity.
+    /// This mode provides maximum compatibility by detecting the input format
+    /// from its first bytes and using the decoder of that format, like upstream
+    /// `xz` does: XZ input is decoded like in [`Self::Xz`], and LZMA and lzip
+    /// input with their single-threaded decoders.
     ///
-    /// **Threading**: Single-threaded only
+    /// **Threading**: Single-threaded and multi-threaded (XZ input only)
     /// **Formats**: XZ (.xz), LZMA (.lzma), and lzip (.lz)
     /// **Use case**: Processing streams of unknown format
     Auto,

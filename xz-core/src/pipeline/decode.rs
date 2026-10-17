@@ -11,15 +11,13 @@ use crate::config::{
 };
 use crate::error::{BackendError, Error, Result};
 use crate::header::{
-    is_decode_format_for_mode, read_decode_format_probe_prefix, LZIP_HEADER_MAGIC,
-    XZ_STREAM_HEADER_SIZE,
+    is_decode_format_for_mode, read_decode_format_probe_prefix, InputFormat,
+    DECODE_FORMAT_PROBE_SIZE, LZIP_HEADER_MAGIC, XZ_STREAM_HEADER_SIZE,
 };
 use crate::io::read_retrying;
 #[cfg(feature = "async")]
 use crate::io::read_retrying_async;
-use crate::options::{
-    AbortCheck, BuiltDecoder, DecompressionOptions, Flags, UnsupportedCheckHandler,
-};
+use crate::options::{AbortCheck, BuiltDecoder, DecompressionOptions, UnsupportedCheckHandler};
 
 /// Size of the I/O buffer used by the decoder during passthrough.
 const IO_BUFFER_SIZE: usize = 8192;
@@ -311,8 +309,10 @@ pub struct DecoderSession {
     consumed: usize,
     total_in: u64,
     total_out: u64,
-    detected_lzip_input: bool,
-    lzip_decoder_options: Option<DecompressionOptions>,
+    /// Format of the input, which the decoder has been built for: the format detected from
+    /// the first bytes of the input once the session has bootstrapped, and before that the
+    /// format whose decoder [`DecompressionOptions::build_decoder`] builds.
+    format: InputFormat,
     bootstrapped: bool,
     finishing: bool,
     /// The decoder has reached the end of a stream or member, and the input that follows
@@ -339,8 +339,7 @@ impl DecoderSession {
             consumed: 0,
             total_in: 0,
             total_out: 0,
-            detected_lzip_input: false,
-            lzip_decoder_options: None,
+            format: InputFormat::of_input(options.mode(), &[]),
             bootstrapped: false,
             finishing: false,
             stream_ended: false,
@@ -363,9 +362,10 @@ impl DecoderSession {
     /// needs more input than is pending, so the pending input is kept and more is appended
     /// to it. Once the input has ended, it is reported as an error.
     ///
-    /// Reads are also requested before decoding the first bytes while they could still be
-    /// the start of the lzip magic bytes, and after the end of a stream or member while the
-    /// pending input is too short to tell what follows (see [`Self::stream_end_action`]).
+    /// Reads are also requested before decoding the first bytes while they are too short to
+    /// detect the format of the input (see [`Self::commit_read`]), and after the end of a
+    /// stream or member while the pending input is too short to tell what follows (see
+    /// [`Self::stream_end_action`]).
     ///
     /// Like upstream `xz`, a step that fails after producing output (e.g. the data before
     /// corrupt input, or a complete stream followed by invalid data) returns that output
@@ -413,7 +413,7 @@ impl DecoderSession {
             }
 
             // `commit_read` bootstraps as soon as input is pending, unless the pending bytes
-            // are an incomplete lzip magic prefix that more input must complete or rule out.
+            // are too short to detect the format of the input.
             if !self.bootstrapped {
                 self.prepare_append_window();
                 return Ok(RunOutcome::new(0, RunAction::Read(ReadMode::Append)));
@@ -478,6 +478,9 @@ impl DecoderSession {
 
     /// Commits newly read bytes; zero means end of input, after which [`Self::run`] drives
     /// the decoder to the end of the stream.
+    ///
+    /// The decoder of the format of the input is created once enough bytes are pending (see
+    /// [`Self::bootstrap_if_needed`]).
     pub fn commit_read(
         &mut self,
         options: &DecompressionOptions,
@@ -647,7 +650,8 @@ impl DecoderSession {
 
     /// Decides how to go on after the decoder has reached the end of a stream or member.
     ///
-    /// Without [`Flags::CONCATENATED`], decoding stops and any remaining input is ignored.
+    /// Without [`lzma_safe::decoder::options::Flags::CONCATENATED`], decoding stops and any
+    /// remaining input is ignored.
     /// Otherwise, pending input after an lzip member is handled like liblzma's lzip decoder
     /// does in concatenated mode: another member follows only if the input starts with the
     /// complete lzip magic bytes, and any other data (including the first 1-3 magic bytes
@@ -661,18 +665,22 @@ impl DecoderSession {
         }
 
         let next_bytes = &self.input[self.consumed..self.pending_len];
-        if matches!(options.mode(), DecodeMode::Lzma | DecodeMode::Raw) {
-            if !next_bytes.is_empty() {
-                return StreamEndAction::TrailingData;
+        match self.format {
+            InputFormat::Lzma | InputFormat::Raw => {
+                if !next_bytes.is_empty() {
+                    return StreamEndAction::TrailingData;
+                }
             }
-        } else if self.detected_lzip_input {
-            match LzipMagic::of(next_bytes) {
+            InputFormat::Lzip => match LzipMagic::of(next_bytes) {
                 LzipMagic::Present => return StreamEndAction::NextMember,
                 LzipMagic::Absent => return StreamEndAction::Stop,
                 LzipMagic::Incomplete => {}
+            },
+            InputFormat::Xz => {
+                if !next_bytes.is_empty() {
+                    return StreamEndAction::NextMember;
+                }
             }
-        } else if !next_bytes.is_empty() {
-            return StreamEndAction::NextMember;
         }
 
         if self.finishing {
@@ -689,28 +697,27 @@ impl DecoderSession {
         RunOutcome::new(written, RunAction::Finished)
     }
 
-    /// Creates the decoder for the first stream or member once the pending input shows
-    /// whether it is lzip input.
+    /// Creates the decoder of the format of the input for the first stream or member once
+    /// the pending input shows the format, like upstream `xz` does (see
+    /// [`InputFormat::of_input`]).
     ///
-    /// In [`DecodeMode::Auto`], the only mode that decodes lzip input, this waits until the
-    /// input has ended while the pending input could still be the start of the lzip magic
-    /// bytes, so that detection doesn't depend on how the first reads are split.
+    /// In [`DecodeMode::Auto`], the only mode that depends on the input, this waits until
+    /// the input has ended while fewer bytes are pending than the format detection of the
+    /// probe uses, so that detection doesn't depend on how the first reads are split.
     fn bootstrap_if_needed(&mut self, options: &DecompressionOptions) -> Result<()> {
         if self.bootstrapped
             || (!self.finishing
                 && options.mode() == DecodeMode::Auto
-                && LzipMagic::of(&self.input[..self.pending_len]) == LzipMagic::Incomplete)
+                && self.pending_len < DECODE_FORMAT_PROBE_SIZE)
         {
             return Ok(());
         }
 
-        let Some(decoder) = self.decoder.take() else {
-            unreachable!("decoder session always retains a decoder")
-        };
-        let bootstrap = DecoderBootstrap::new(decoder, options, &self.input[..self.pending_len])?;
-        self.decoder = Some(bootstrap.decoder);
-        self.detected_lzip_input = bootstrap.detected_lzip_input;
-        self.lzip_decoder_options = bootstrap.lzip_decoder_options;
+        let format = InputFormat::of_input(options.mode(), &self.input[..self.pending_len]);
+        if format != self.format {
+            self.decoder = Some(options.build_decoder_for(format)?);
+            self.format = format;
+        }
         self.bootstrapped = true;
         Ok(())
     }
@@ -737,10 +744,7 @@ impl DecoderSession {
     }
 
     fn rebuild_for_next_member(&mut self, options: &DecompressionOptions) -> Result<()> {
-        self.decoder = Some(rebuild_decoder_for_next_member(
-            options,
-            self.lzip_decoder_options.as_ref(),
-        )?);
+        self.decoder = Some(options.build_decoder_for(self.format)?);
         self.stream_ended = false;
         if self.pending_len > self.consumed {
             self.pending_len =
@@ -751,52 +755,6 @@ impl DecoderSession {
         self.consumed = 0;
         Ok(())
     }
-}
-
-/// Decoder state derived from the first input chunk.
-struct DecoderBootstrap {
-    decoder: BuiltDecoder,
-    detected_lzip_input: bool,
-    lzip_decoder_options: Option<DecompressionOptions>,
-}
-
-impl DecoderBootstrap {
-    /// Builds first-chunk decoder state.
-    fn new(
-        decoder: BuiltDecoder,
-        options: &DecompressionOptions,
-        first_chunk: &[u8],
-    ) -> Result<Self> {
-        let detected_lzip_input =
-            options.mode() == DecodeMode::Auto && LzipMagic::of(first_chunk) == LzipMagic::Present;
-        if detected_lzip_input && options.flags().is_concatenated() {
-            let mut lzip_flags = options.flags();
-            lzip_flags.remove(Flags::CONCATENATED);
-            let lzip_options = options.clone().with_flags(lzip_flags);
-            return Ok(Self {
-                decoder: lzip_options.build_decoder()?,
-                detected_lzip_input,
-                lzip_decoder_options: Some(lzip_options),
-            });
-        }
-
-        Ok(Self {
-            decoder,
-            detected_lzip_input,
-            lzip_decoder_options: None,
-        })
-    }
-}
-
-/// Builds a new decoder for the next concatenated stream/member.
-fn rebuild_decoder_for_next_member(
-    options: &DecompressionOptions,
-    lzip_decoder_options: Option<&DecompressionOptions>,
-) -> Result<BuiltDecoder> {
-    if let Some(lzip_options) = lzip_decoder_options {
-        return lzip_options.build_decoder();
-    }
-    options.build_decoder()
 }
 
 /// Moves the unconsumed input tail to the beginning of the buffer.
@@ -853,6 +811,11 @@ impl LzipMagic {
 
 #[cfg(test)]
 mod tests {
+    use std::num::NonZeroU64;
+
+    use crate::config::EncodeFormat;
+    use crate::options::{CompressionOptions, Flags};
+    use crate::pipeline::compress;
     use crate::threading::Threading;
 
     use super::*;
@@ -890,24 +853,38 @@ mod tests {
     /// Drives a session like the pipelines do, reading `input` up to `read_end(position)`
     /// with each read.
     fn decode_with_reads(input: &[u8], read_end: impl Fn(usize) -> usize) -> Result<Vec<u8>> {
-        let options = concatenated_options();
-        let mut session = DecoderSession::new(&options)?;
+        decode_with_options_and_reads(&concatenated_options(), input, read_end)
+    }
+
+    /// Drives a session with `options` like [`decode_with_reads`], reading all of `input` at
+    /// once.
+    fn decode_with_options(options: &DecompressionOptions, input: &[u8]) -> Result<Vec<u8>> {
+        decode_with_options_and_reads(options, input, |_| input.len())
+    }
+
+    /// Drives a session with `options` like [`decode_with_reads`].
+    fn decode_with_options_and_reads(
+        options: &DecompressionOptions,
+        input: &[u8],
+        read_end: impl Fn(usize) -> usize,
+    ) -> Result<Vec<u8>> {
+        let mut session = DecoderSession::new(options)?;
         let mut position = 0;
         let mut decompressed = Vec::new();
 
         loop {
-            let outcome = session.run(&options)?;
+            let outcome = session.run(options)?;
             decompressed.extend_from_slice(session.output_chunk(outcome.written));
             match outcome.action {
                 RunAction::Continue => {}
                 RunAction::Finished => return Ok(decompressed),
                 RunAction::Read(mode) => {
-                    let buffer = session.read_buffer_mut(&options, mode)?;
+                    let buffer = session.read_buffer_mut(options, mode)?;
                     let end = read_end(position).min(input.len());
                     let read = (end - position).min(buffer.len());
                     buffer[..read].copy_from_slice(&input[position..position + read]);
                     position += read;
-                    session.commit_read(&options, mode, read)?;
+                    session.commit_read(options, mode, read)?;
                 }
             }
         }
@@ -974,10 +951,10 @@ mod tests {
         }
     }
 
-    /// Test that only automatic format detection waits for input that could still be the
-    /// lzip magic bytes before creating the first decoder.
+    /// Test that only automatic format detection waits for enough input to detect the format
+    /// before creating the first decoder.
     #[test]
-    fn only_auto_mode_waits_for_incomplete_lzip_magic() {
+    fn only_auto_mode_waits_for_input_to_detect_format() {
         for (mode, waits) in [
             (DecodeMode::Auto, true),
             (DecodeMode::Xz, false),
@@ -989,12 +966,83 @@ mod tests {
             let buffer = session
                 .read_buffer_mut(&options, ReadMode::Replace)
                 .unwrap();
-            buffer[0] = LZIP_HEADER_MAGIC[0];
-            session.commit_read(&options, ReadMode::Replace, 1).unwrap();
+            buffer[..LZIP_HEADER_MAGIC.len()].copy_from_slice(&LZIP_HEADER_MAGIC);
+            session
+                .commit_read(&options, ReadMode::Replace, LZIP_HEADER_MAGIC.len())
+                .unwrap();
 
             assert_eq!(session.bootstrapped, !waits, "{mode:?}");
-            assert!(!session.detected_lzip_input, "{mode:?}");
+            assert_ne!(session.format, InputFormat::Lzip, "{mode:?}");
         }
+    }
+
+    /// Compresses `data` in `format` with the default options.
+    fn compressed(format: EncodeFormat, data: &[u8]) -> Vec<u8> {
+        let mut compressed = Vec::new();
+        let options = CompressionOptions::default()
+            .with_format(format)
+            .with_threads(Threading::Exact(1));
+        compress(data, &mut compressed, &options).unwrap();
+        compressed
+    }
+
+    /// Test that automatic format detection decodes `.xz` and `.lzma` input wherever the
+    /// reads end, also when the first reads are too short to detect the format.
+    #[test]
+    fn auto_mode_detects_format_across_read_boundaries() {
+        for format in [EncodeFormat::Xz, EncodeFormat::Lzma] {
+            assert_decodes_with_any_reads(&compressed(format, HELLO_WORLD), HELLO_WORLD);
+        }
+    }
+
+    /// Test that automatic format detection selects the decoder of the format of the input
+    /// like upstream `xz`, so that it fails at the memory usage limit like the decode mode of
+    /// that format, with the same memory usage: the multi-threaded decoder reports only the
+    /// memory it has used, the others what the dictionary needs.
+    #[test]
+    fn auto_mode_uses_decoder_of_detected_format() {
+        let limit = NonZeroU64::MIN;
+        for (format, mode) in [
+            (EncodeFormat::Xz, DecodeMode::Xz),
+            (EncodeFormat::Lzma, DecodeMode::Lzma),
+        ] {
+            let input = compressed(format, HELLO_WORLD);
+            let decode = |mode| {
+                let options = concatenated_options()
+                    .with_mode(mode)
+                    .with_memlimit(limit)
+                    .with_memlimit_stop(Some(limit));
+                decode_with_options(&options, &input)
+            };
+
+            let auto = decode(DecodeMode::Auto);
+            assert!(
+                matches!(auto, Err(Error::MemlimitExceeded { limit: 1, .. })),
+                "{format:?}: {auto:?}"
+            );
+            assert_eq!(
+                format!("{auto:?}"),
+                format!("{:?}", decode(mode)),
+                "{format:?}"
+            );
+        }
+    }
+
+    /// Test that input after a `.lzma` stream is corrupt data with automatic format
+    /// detection too, like upstream `xz`, unless decoding stops after the first stream.
+    #[test]
+    fn auto_mode_rejects_data_after_lzma_stream() {
+        let input = [&compressed(EncodeFormat::Lzma, HELLO_WORLD)[..], b"garbage"].concat();
+
+        let result = decode_with_options(&concatenated_options(), &input);
+        assert!(
+            matches!(result, Err(Error::Backend(BackendError::DataError))),
+            "{result:?}"
+        );
+
+        let single_stream = concatenated_options().with_flags(Flags::empty());
+        let result = decode_with_options(&single_stream, &input);
+        assert_eq!(result.as_deref().ok(), Some(HELLO_WORLD), "{result:?}");
     }
 
     /// Test that finishing decodes every member still pending when the input ends.

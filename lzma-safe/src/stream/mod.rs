@@ -268,6 +268,28 @@ impl Stream {
         Decoder::new_alone(memlimit, self)
     }
 
+    /// Create a decoder for the lzip `.lz` format (see [`Decoder::new_lzip`]).
+    ///
+    /// # Parameters
+    ///
+    /// * `memlimit` - Maximum memory usage for decompression.
+    /// * `flags` - Decoder flags.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::OptionsError`] if the decoder options are invalid.
+    /// Returns [`crate::Error::MemError`] if memory allocation fails.
+    /// Returns [`crate::Error::MemLimitError`] if the memory limit is exceeded.
+    /// Returns [`crate::Error::FormatError`] if the input format is not recognized.
+    /// Returns [`crate::Error::ProgError`] if the decoder is misused.
+    ///
+    /// # Returns
+    ///
+    /// Returns a [`Decoder`] on success.
+    pub fn lzip_decoder(self, memlimit: u64, flags: decoder::options::Flags) -> Result<Decoder> {
+        Decoder::new_lzip(memlimit, flags, self)
+    }
+
     /// Create an index decoder for extracting metadata from XZ Index blocks.
     ///
     /// This decoder extracts information about streams, blocks, and other metadata

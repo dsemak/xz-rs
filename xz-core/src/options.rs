@@ -27,6 +27,7 @@ pub mod lzma1 {
 use crate::config::DecodeMode;
 use crate::config::{EncodeFormat, UnknownInputPolicy};
 use crate::error::{BackendError, Error, Result};
+use crate::header::InputFormat;
 use crate::threading::{sanitize_threads, Threading};
 
 mod memlimit;
@@ -802,10 +803,10 @@ impl DecompressionOptions {
 
     /// Sets the soft memory limit for decompression.
     ///
-    /// This is the preferred memory limit of multi-threaded decompression
-    /// ([`DecodeMode::Xz`]): when exceeded, the decoder falls back to using fewer threads
-    /// or single-threaded operation to reduce memory usage. It never makes decompression
-    /// fail by itself, apart from being the hard limit too when
+    /// This is the preferred memory limit of multi-threaded decompression (of `.xz` input
+    /// in [`DecodeMode::Xz`] and [`DecodeMode::Auto`]): when exceeded, the decoder falls
+    /// back to using fewer threads or single-threaded operation to reduce memory usage. It
+    /// never makes decompression fail by itself, apart from being the hard limit too when
     /// [`Self::with_memlimit_stop`] is `None`. Single-threaded decompression uses only the
     /// hard limit.
     ///
@@ -861,8 +862,8 @@ impl DecompressionOptions {
     ///
     /// Available modes:
     ///
-    /// - `DecodeMode::Auto`: Automatically detect XZ or legacy `.lzma` format (single-threaded only)
-    ///   and lzip `.lz` members.
+    /// - `DecodeMode::Auto`: Automatically detect XZ, legacy `.lzma` or lzip `.lz` format
+    ///   (multi-threading applies to XZ input only)
     /// - `DecodeMode::Xz`: Force XZ format parsing (supports multi-threading)
     /// - `DecodeMode::Lzma`: Force LZMA format parsing (single-threaded only)
     #[must_use]
@@ -976,7 +977,22 @@ impl DecompressionOptions {
         self.build_decoder().map(drop)
     }
 
+    /// Builds the decoder of the decode mode before the format of the input is known.
+    ///
+    /// In [`DecodeMode::Auto`], this is the `.xz` decoder, which checks all the options;
+    /// [`Self::build_decoder_for`] builds the decoder of the detected format.
     pub(crate) fn build_decoder(&self) -> Result<BuiltDecoder> {
+        self.build_decoder_for(InputFormat::of_input(self.mode, &[]))
+    }
+
+    /// Builds the decoder of input in `format`, like upstream `xz` does once it has detected
+    /// the format: the multithreaded decoder for `.xz` input, and the single-threaded
+    /// decoders of the other formats, which ignore the number of threads in
+    /// [`DecodeMode::Auto`].
+    ///
+    /// The lzip decoder decodes a single member, as the decoder session decodes
+    /// concatenated members with a new decoder each.
+    pub(crate) fn build_decoder_for(&self, format: InputFormat) -> Result<BuiltDecoder> {
         let memlimit = self.memlimit.get();
         let memlimit_stop = self
             .memlimit_stop
@@ -988,24 +1004,19 @@ impl DecompressionOptions {
             ));
         }
 
+        if let (Threading::Exact(requested @ 2..), DecodeMode::Lzma | DecodeMode::Raw) =
+            (self.threads, self.mode)
+        {
+            return Err(Error::ThreadingUnsupported {
+                requested,
+                mode: self.mode,
+            });
+        }
+
         let stream = Stream::default();
 
-        match self.mode {
-            DecodeMode::Auto => {
-                if let Threading::Exact(requested) = self.threads {
-                    if requested > 1 {
-                        return Err(Error::ThreadingUnsupported {
-                            requested,
-                            mode: DecodeMode::Auto,
-                        });
-                    }
-                }
-
-                Decoder::new_auto(memlimit_stop, self.flags, stream)
-                    .map(BuiltDecoder::Standard)
-                    .map_err(Error::from)
-            }
-            DecodeMode::Xz => {
+        match format {
+            InputFormat::Xz => {
                 let threads = match sanitize_threads(self.threads) {
                     Ok(count) => count.max(1),
                     Err(Error::InvalidThreadCount { maximum, .. }) => maximum.max(1),
@@ -1024,30 +1035,17 @@ impl DecompressionOptions {
                     .map(BuiltDecoder::Standard)
                     .map_err(Error::from)
             }
-            DecodeMode::Lzma => {
-                if let Threading::Exact(requested) = self.threads {
-                    if requested > 1 {
-                        return Err(Error::ThreadingUnsupported {
-                            requested,
-                            mode: DecodeMode::Lzma,
-                        });
-                    }
-                }
-
-                Decoder::new_alone(memlimit_stop, stream)
+            InputFormat::Lzma => Decoder::new_alone(memlimit_stop, stream)
+                .map(BuiltDecoder::Standard)
+                .map_err(Error::from),
+            InputFormat::Lzip => {
+                let mut flags = self.flags;
+                flags.remove(DecoderFlags::CONCATENATED);
+                Decoder::new_lzip(memlimit_stop, flags, stream)
                     .map(BuiltDecoder::Standard)
                     .map_err(Error::from)
             }
-            DecodeMode::Raw => {
-                if let Threading::Exact(requested) = self.threads {
-                    if requested > 1 {
-                        return Err(Error::ThreadingUnsupported {
-                            requested,
-                            mode: DecodeMode::Raw,
-                        });
-                    }
-                }
-
+            InputFormat::Raw => {
                 if self.raw_filters.is_empty() {
                     return Err(Error::InvalidOption(
                         "raw decode mode requires an explicit filter chain".into(),
@@ -1403,20 +1401,20 @@ mod tests {
         ));
     }
 
-    /// Test that Auto mode rejects explicit multi-threading.
+    /// Test that Auto mode accepts explicit multi-threading, which applies to `.xz` input,
+    /// and builds the decoders of the other formats with it, which ignore it like upstream.
     #[test]
-    fn auto_mode_rejects_explicit_multi_threading() {
+    fn auto_mode_accepts_explicit_multi_threading() {
         let options = DecompressionOptions::default()
             .with_mode(DecodeMode::Auto)
             .with_threads(Threading::Exact(2));
 
-        assert!(matches!(
-            options.build_decoder(),
-            Err(Error::ThreadingUnsupported {
-                requested: 2,
-                mode: DecodeMode::Auto
-            })
-        ));
+        options
+            .build_decoder()
+            .expect("Auto mode should accept multi-threading");
+        for format in [InputFormat::Xz, InputFormat::Lzma, InputFormat::Lzip] {
+            assert!(options.build_decoder_for(format).is_ok(), "{format:?}");
+        }
     }
 
     /// Test that Auto mode accepts single-threading.

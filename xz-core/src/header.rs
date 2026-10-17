@@ -50,11 +50,54 @@ pub fn read_decode_format_probe_prefix(input: &mut impl io::Read) -> io::Result<
     Ok(prefix)
 }
 
+/// Container format of compressed input, which selects the decoder like upstream `xz`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum InputFormat {
+    /// `.xz` Streams
+    Xz,
+    /// A legacy `.lzma` stream
+    Lzma,
+    /// lzip `.lz` members
+    Lzip,
+    /// A raw stream without any container
+    Raw,
+}
+
+impl InputFormat {
+    /// Returns the format of the input whose probe prefix (see
+    /// [`read_decode_format_probe_prefix`]) is `prefix` when decoding in `mode`.
+    ///
+    /// Only [`DecodeMode::Auto`] depends on the input, which is detected like upstream `xz`
+    /// does: `.xz` and `.lz` by their magic bytes and, as the least reliable detection
+    /// comes last, `.lzma` by a plausible header. Input in none of these formats is taken
+    /// as `.xz`, whose decoder then reports it as unrecognized.
+    pub(crate) fn of_input(mode: DecodeMode, prefix: &[u8]) -> Self {
+        match mode {
+            DecodeMode::Auto => detect_decode_format(prefix).unwrap_or(Self::Xz),
+            DecodeMode::Xz => Self::Xz,
+            DecodeMode::Lzma => Self::Lzma,
+            DecodeMode::Raw => Self::Raw,
+        }
+    }
+}
+
+/// Returns the format detected from the probe prefix like [`InputFormat::of_input`] does
+/// in [`DecodeMode::Auto`], or `None` if the input is in none of the formats.
+fn detect_decode_format(prefix: &[u8]) -> Option<InputFormat> {
+    if prefix.starts_with(&XZ_STREAM_HEADER_MAGIC) {
+        Some(InputFormat::Xz)
+    } else if prefix.starts_with(&LZIP_HEADER_MAGIC) {
+        Some(InputFormat::Lzip)
+    } else if is_lzma_alone_header(prefix) {
+        Some(InputFormat::Lzma)
+    } else {
+        None
+    }
+}
+
 /// Returns `true` when the probe prefix looks like `.xz`, legacy `.lzma`, or `.lz`.
 pub fn is_known_decode_format(prefix: &[u8]) -> bool {
-    prefix.starts_with(&XZ_STREAM_HEADER_MAGIC)
-        || prefix.starts_with(&LZIP_HEADER_MAGIC)
-        || is_lzma_alone_header(prefix)
+    detect_decode_format(prefix).is_some()
 }
 
 /// Returns `true` when the probe prefix looks like a format accepted by `mode`.
@@ -124,7 +167,7 @@ fn is_picky_lzma_dict_size(dict_size: u32) -> bool {
 mod tests {
     use super::{
         is_decode_format_for_mode, is_known_decode_format, read_decode_format_probe_prefix,
-        LZIP_HEADER_MAGIC, LZMA_ALONE_HEADER_SIZE, XZ_STREAM_HEADER_MAGIC,
+        InputFormat, LZIP_HEADER_MAGIC, LZMA_ALONE_HEADER_SIZE, XZ_STREAM_HEADER_MAGIC,
     };
     use crate::config::DecodeMode;
     use crate::io::tests::InterruptingReader;
@@ -219,6 +262,36 @@ mod tests {
         for mode in [DecodeMode::Auto, DecodeMode::Xz, DecodeMode::Lzma] {
             assert!(!is_decode_format_for_mode(b"", mode));
             assert!(!is_decode_format_for_mode(b"foo", mode));
+        }
+    }
+
+    /// Select the format of the input from the probe prefix only in automatic detection,
+    /// where unrecognized input is taken as `.xz`.
+    #[test]
+    fn selects_input_format_for_mode() {
+        let mut xz = Vec::from(XZ_STREAM_HEADER_MAGIC);
+        xz.resize(LZMA_ALONE_HEADER_SIZE, 0);
+        let mut lzip = Vec::from(LZIP_HEADER_MAGIC);
+        lzip.resize(LZMA_ALONE_HEADER_SIZE, 0);
+        let lzma = [
+            0x5D, 0x00, 0x00, 0x80, 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+        ];
+
+        for (prefix, format) in [
+            (xz.as_slice(), InputFormat::Xz),
+            (&lzip, InputFormat::Lzip),
+            (&lzma, InputFormat::Lzma),
+            (b"foo", InputFormat::Xz),
+            (b"", InputFormat::Xz),
+        ] {
+            assert_eq!(InputFormat::of_input(DecodeMode::Auto, prefix), format);
+        }
+        for (mode, format) in [
+            (DecodeMode::Xz, InputFormat::Xz),
+            (DecodeMode::Lzma, InputFormat::Lzma),
+            (DecodeMode::Raw, InputFormat::Raw),
+        ] {
+            assert_eq!(InputFormat::of_input(mode, &lzip), format);
         }
     }
 

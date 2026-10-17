@@ -175,6 +175,15 @@ fn alone_decoder_creation_from_stream() {
     assert!(decoder.is_ok());
 }
 
+/// Test lzip decoder creation from stream.
+#[test]
+fn lzip_decoder_creation_from_stream() {
+    let stream = Stream::default();
+    let decoder = stream.lzip_decoder(u64::MAX, Flags::empty());
+
+    assert!(decoder.is_ok());
+}
+
 /// Test multithreaded encoder creation with different thread counts.
 #[test]
 fn multithreaded_encoder_creation() {

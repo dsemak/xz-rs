@@ -149,6 +149,49 @@ impl Decoder {
         })
     }
 
+    /// Creates a new decoder for the lzip `.lz` format.
+    ///
+    /// With [`options::Flags::CONCATENATED`], all members are decoded, and data that follows
+    /// them and doesn't start with the lzip magic bytes is left unconsumed. Without it,
+    /// decoding stops after the first member.
+    ///
+    /// # Parameters
+    ///
+    /// * `memlimit` - Maximum memory usage for decoding (in bytes).
+    /// * `flags` - Decoder behavior flags (see [`options::Flags`]).
+    /// * `stream` - An initialized [`Stream`] for LZMA operations.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::OptionsError`] if the decoder options are invalid.
+    /// Returns [`crate::Error::MemError`] if memory allocation fails.
+    /// Returns [`crate::Error::MemLimitError`] if the memory limit is exceeded.
+    /// Returns [`crate::Error::FormatError`] if the input format is not recognized.
+    /// Returns [`crate::Error::ProgError`] if the decoder is misused.
+    ///
+    /// # Returns
+    ///
+    /// Returns the new decoder if successful.
+    pub fn new_lzip(memlimit: u64, flags: options::Flags, mut stream: Stream) -> Result<Self> {
+        let options = Options {
+            memlimit,
+            flags,
+            ..Default::default()
+        };
+
+        // Initialize the lzip decoder (.lz format).
+        crate::ffi::lzma_lzip_decoder(options.memlimit, options.flags, &mut stream)?;
+
+        Ok(Decoder {
+            options,
+            memlimit,
+            stream: Some(stream),
+            total_in: 0,
+            total_out: 0,
+            check_id: None,
+        })
+    }
+
     /// Creates a new multi-threaded LZMA decoder with the specified options.
     ///
     /// Decoding fails with [`crate::Error::MemLimitError`] only if the memory usage exceeds

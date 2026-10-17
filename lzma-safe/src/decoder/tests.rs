@@ -121,6 +121,44 @@ fn decoder_alone_stream_support() {
     assert!(decoder.is_finished());
 }
 
+/// Test the lzip decoder decodes all concatenated members with [`Flags::CONCATENATED`] and
+/// only the first one without it.
+#[test]
+fn decoder_lzip_member_support() {
+    const TWO_MEMBERS: &[u8] = include_bytes!("../../liblzma-sys/xz/tests/files/good-2-v1-v1.lz");
+
+    for (flags, expected) in [
+        (Flags::CONCATENATED, &b"Hello\nWorld!\n"[..]),
+        (Flags::empty(), &b"Hello\n"[..]),
+    ] {
+        let mut decoder = Stream::default().lzip_decoder(u64::MAX, flags).unwrap();
+
+        let mut output = vec![0u8; 64];
+        let (_, bytes_written) = decoder
+            .process(TWO_MEMBERS, &mut output, Action::Finish)
+            .unwrap();
+
+        assert_eq!(&output[..bytes_written], expected);
+        assert!(decoder.is_finished());
+    }
+}
+
+/// Test the lzip decoder fails with [`Error::MemLimitError`] if the dictionary of the member
+/// needs more memory than allowed, and reports the memory usage it needs.
+#[test]
+fn decoder_lzip_memory_limit_error() {
+    const MEMBER: &[u8] = include_bytes!("../../liblzma-sys/xz/tests/files/good-1-v1.lz");
+
+    let mut decoder = Stream::default()
+        .lzip_decoder(1, Flags::CONCATENATED)
+        .unwrap();
+    let mut output = vec![0u8; 64];
+    let result = decoder.process(MEMBER, &mut output, Action::Run);
+
+    assert!(matches!(result, Err(Error::MemLimitError)), "{result:?}");
+    assert!(decoder.memusage() > 1);
+}
+
 /// Test decoder configuration and multithreading.
 #[test]
 fn decoder_configuration_accessors_and_mt() {

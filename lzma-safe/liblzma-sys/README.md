@@ -49,6 +49,8 @@ Build flow in a nutshell
 2. **Choose liblzma implementation:**
    - With `pkg-config` enabled and no patches, probe the system library.
    - Reject versions covering known CVEs.
+   - The system library must include the lzip decoder (`lzma_lzip_decoder`),
+     which XZ Utils builds unless configured with `--disable-lzip-decoder`.
    - If probing fails (or we are forced local) build `xz/` with the bundled
      `cc` configuration.
 3. **Version hardening:** Vendored builds parse `xz/src/liblzma/api/lzma/version.h`

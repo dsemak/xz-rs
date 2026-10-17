@@ -1,5 +1,5 @@
 use crate::add_test;
-use crate::common::{generated_text, BinaryType, Fixture, Output};
+use crate::common::{generated_text, BinaryType, Fixture, Output, Vector};
 
 /// Warning about the dictionary size of `-9` adjusted to `--memlimit-compress=50MiB`.
 const ADJUSTED_LZMA2_50_MIB: &str = "xz: Adjusted LZMA2 dictionary size from 64 MiB to 4 MiB to \
@@ -262,6 +262,101 @@ add_test!(multi_threaded_decompression_enforces_limit, async {
     assert!(output.status.success(), "{}", output.stderr);
     assert_eq!(output.stdout_raw, b"data");
 });
+
+// Test that automatic format detection decodes `.xz` input with the multi-threaded decoder,
+// like upstream, which reports only the memory it used before failing, whatever the number
+// of threads and the limit for multi-threaded decompression are.
+add_test!(auto_format_decodes_xz_with_multi_threaded_decoder, async {
+    let mut fixture = Fixture::with_file("input", b"");
+
+    for level in ["-1", "-6", "-9"] {
+        let compressed = compress_with(&mut fixture, &["-T1", level, "-c"], b"data").await;
+
+        for (args, limit) in [
+            (&["-M1"][..], "1 B"),
+            (&["--memlimit-decompress=1MiB"], "1 MiB"),
+            (&["-T1", "--memlimit=1KiB"], "1024 B"),
+            (&["-T+1", "-M1"], "1 B"),
+            (&["-T2", "-M1"], "1 B"),
+            (&["-T2", "--memlimit-mt-decompress=1KiB", "-M1"], "1 B"),
+            (&["-T1", "--single-stream", "-M1"], "1 B"),
+            (&["-T2", "-vv", "-M1"], "1 B"),
+        ] {
+            let args = [&["-dc"][..], args].concat();
+            let output = fixture
+                .run_cargo_like_upstream("xz", &args, &compressed)
+                .await;
+            assert_eq!(output.status.code(), Some(1), "{level} {args:?}");
+            assert!(output.stdout_raw.is_empty(), "{level} {args:?}");
+            assert_eq!(
+                output.stderr,
+                format!(
+                    "xz: (stdin): Memory usage limit reached\n\
+                     xz: 1 MiB of memory is required. The limit is {limit}.\n"
+                ),
+                "{level} {args:?}"
+            );
+        }
+    }
+
+    // The dictionary of `-6` needs 9 MiB, which only the hard limit has to allow.
+    let compressed = compress_with(&mut fixture, &["-T1", "-6", "-c"], b"data").await;
+    for args in [
+        &["-dc", "-T2", "--memlimit-mt-decompress=1KiB", "-M5MiB"][..],
+        &["-dc", "-T1", "--memlimit-mt-decompress=1KiB", "-M5MiB"],
+    ] {
+        let output = fixture
+            .run_cargo_like_upstream("xz", args, &compressed)
+            .await;
+        assert_eq!(output.status.code(), Some(1), "{args:?}");
+        assert_eq!(
+            output.stderr,
+            "xz: (stdin): Memory usage limit reached\n\
+             xz: 1 MiB of memory is required. The limit is 5 MiB.\n",
+            "{args:?}"
+        );
+    }
+    for args in [
+        &["-dc", "-T2", "--memlimit-mt-decompress=1KiB", "-M10MiB"][..],
+        &["-dc", "-T2", "--memlimit-mt-decompress=1KiB"],
+    ] {
+        let output = fixture
+            .run_cargo_like_upstream("xz", args, &compressed)
+            .await;
+        assert!(output.status.success(), "{args:?}: {}", output.stderr);
+        assert_eq!(output.stdout_raw, b"data", "{args:?}");
+    }
+});
+
+// Test that automatic format detection decodes `.lzma` and `.lz` input with the decoder of
+// the format, which reports the memory that the dictionary needs, whatever the number of
+// threads is, like upstream. This guards the choice of the decoder of each detected format.
+add_test!(
+    auto_format_decodes_lzma_and_lzip_with_their_decoders,
+    async {
+        let mut fixture = Fixture::with_file("input", b"");
+        let lzma = compress_with(&mut fixture, &["--format=lzma", "-9", "-c"], b"data").await;
+        let lzip = Vector::bundled("good-2-v1-v1.lz");
+
+        for (compressed, required) in [(&lzma[..], "65 MiB"), (lzip.data(), "1 MiB")] {
+            for threads in ["-T1", "-T+1", "-T2"] {
+                let args = ["-dc", threads, "--memlimit-mt-decompress=1KiB", "-M1"];
+                let output = fixture
+                    .run_cargo_like_upstream("xz", &args, compressed)
+                    .await;
+                assert_eq!(output.status.code(), Some(1), "{args:?}");
+                assert_eq!(
+                    output.stderr,
+                    format!(
+                        "xz: (stdin): Memory usage limit reached\n\
+                         xz: {required} of memory is required. The limit is 1 B.\n"
+                    ),
+                    "{args:?}"
+                );
+            }
+        }
+    }
+);
 
 // Test that decompression has no memory usage limit by default, like upstream.
 add_test!(decompression_has_no_limit_by_default, async {

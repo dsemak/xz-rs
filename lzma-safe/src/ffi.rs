@@ -173,6 +173,20 @@ pub(crate) fn lzma_auto_decoder(
     result_from_lzma_ret(ret, ())
 }
 
+/// Initialise an lzip decoder via `lzma_lzip_decoder`.
+pub(crate) fn lzma_lzip_decoder(
+    memlimit: u64,
+    flags: decoder::options::Flags,
+    stream: &mut Stream,
+) -> Result<()> {
+    // SAFETY: The stream is valid and not already initialized.
+    // The flags are validated by the type system.
+    let ret = unsafe {
+        liblzma_sys::lzma_lzip_decoder(stream.lzma_stream(), memlimit, flags.to_liblzma_flags())
+    };
+    result_from_lzma_ret(ret, ())
+}
+
 /// Initialise a legacy LZMA decoder via `lzma_alone_decoder`.
 pub(crate) fn lzma_alone_decoder(memlimit: u64, stream: &mut Stream) -> Result<()> {
     // SAFETY: The stream is valid and not already initialized.

@@ -684,28 +684,53 @@ fn emit_decompress_summary(config: &CliConfig, bytes_read: u64, bytes_written: u
     }
 }
 
-/// Apply the memory usage limits of decompression like upstream `xz` does.
+/// Returns the soft and hard memory usage limits of decompression like upstream `xz` uses
+/// them.
 ///
 /// `--memlimit-decompress` is the hard limit that makes decompression fail in every format,
 /// and there is none if it is unset or zero. The multi-threaded `.xz` decoder uses fewer
-/// threads to stay within `--memlimit-mt-decompress`, or within its default (see
-/// [`default_mt_memlimit`]) if it is unset or zero, capped to the hard limit.
-fn apply_memlimit(options: DecompressionOptions, config: &CliConfig) -> DecompressionOptions {
+/// threads to stay within the soft limit: `--memlimit-mt-decompress`, or its default (see
+/// [`default_mt_memlimit`]) if it is unset or zero, capped to the hard limit. With one
+/// thread, the soft limit is the lowest one so that, like in upstream, the decoder decodes
+/// in the calling thread without buffering whole Blocks in a worker thread.
+fn decompression_memlimits(config: &CliConfig) -> (NonZeroU64, NonZeroU64) {
     let hard_limit = config
         .memory_limit
         .and_then(NonZeroU64::new)
         .unwrap_or(NonZeroU64::MAX);
+    if decompresses_with_one_thread(config) {
+        return (NonZeroU64::MIN, hard_limit);
+    }
     let mt_limit = config
         .mt_memory_limit
         .and_then(NonZeroU64::new)
         .or_else(|| NonZeroU64::new(default_mt_memlimit()))
         .map_or(hard_limit, |limit| limit.min(hard_limit));
+    (mt_limit, hard_limit)
+}
+
+/// Returns `true` if upstream `xz` decodes `.xz` input with one thread: with `-T1` or
+/// `-T+1`, or with an automatic number of threads on a single processor.
+fn decompresses_with_one_thread(config: &CliConfig) -> bool {
+    match config.threads {
+        Some(1) => true,
+        Some(0) | None => xz_core::cpu_threads() == 1,
+        Some(_) => false,
+    }
+}
+
+/// Apply the memory usage limits of [`decompression_memlimits`] to decompression options.
+fn apply_memlimit(options: DecompressionOptions, config: &CliConfig) -> DecompressionOptions {
+    let (soft_limit, hard_limit) = decompression_memlimits(config);
     options
-        .with_memlimit(mt_limit)
+        .with_memlimit(soft_limit)
         .with_memlimit_stop(Some(hard_limit))
 }
 
-/// Apply `--threads` to decompression options (skipped for LZMA streams).
+/// Apply `--threads` to decompression options.
+///
+/// Like upstream, the number of threads applies to `.xz` input, also when the format is
+/// detected automatically, and is ignored for the other formats.
 fn apply_threads_for_decompression(
     options: DecompressionOptions,
     config: &CliConfig,
@@ -714,12 +739,6 @@ fn apply_threads_for_decompression(
         return options;
     };
 
-    if config.format == xz_core::config::DecodeMode::Auto {
-        // Auto-detect mode cannot use liblzma's multi-threaded decoder. Ignore the
-        // CLI thread request here so common `xz -d -T4 file.xz` style invocations
-        // keep working instead of failing up front.
-        return options;
-    }
     if config.format == xz_core::config::DecodeMode::Lzma {
         return options;
     }
@@ -1086,9 +1105,62 @@ pub(crate) fn list_file_with<W: io::Write>(
 
 #[cfg(test)]
 mod tests {
-    use xz_core::options::{FilterType, MemlimitAdjustment};
+    use std::num::NonZeroU64;
 
-    use super::memlimit_adjustment_message;
+    use xz_core::options::{default_mt_memlimit, FilterType, MemlimitAdjustment};
+
+    use super::{decompression_memlimits, memlimit_adjustment_message};
+    use crate::config::CliConfig;
+
+    /// Like upstream, one thread (`-T1`, `-T+1`) makes the soft limit of decompression the
+    /// lowest one so that `.xz` input is decoded in the calling thread, while more threads
+    /// use `--memlimit-mt-decompress` capped to `--memlimit-decompress`. The hard limit is
+    /// the same either way.
+    #[test]
+    fn decompression_memlimits_are_like_upstream() {
+        const MIB: u64 = 1 << 20;
+        let limit = |value| NonZeroU64::new(value).unwrap();
+        let cases = [
+            (Some(1), false, Some(64 * MIB), None, (1, 64 * MIB)),
+            (Some(1), true, Some(64 * MIB), Some(32 * MIB), (1, 64 * MIB)),
+            (Some(1), false, None, None, (1, u64::MAX)),
+            (
+                Some(2),
+                false,
+                Some(64 * MIB),
+                Some(32 * MIB),
+                (32 * MIB, 64 * MIB),
+            ),
+            (
+                Some(2),
+                false,
+                Some(64 * MIB),
+                Some(128 * MIB),
+                (64 * MIB, 64 * MIB),
+            ),
+            (
+                Some(2),
+                false,
+                None,
+                None,
+                (default_mt_memlimit(), u64::MAX),
+            ),
+        ];
+        for (threads, force_mt, memory_limit, mt_memory_limit, (soft, hard)) in cases {
+            let config = CliConfig {
+                threads,
+                force_mt,
+                memory_limit,
+                mt_memory_limit,
+                ..CliConfig::default()
+            };
+            assert_eq!(
+                decompression_memlimits(&config),
+                (limit(soft), limit(hard)),
+                "{threads:?} {force_mt} {memory_limit:?} {mt_memory_limit:?}"
+            );
+        }
+    }
 
     /// The adjustments to the memory usage limit are reported with the messages of upstream,
     /// which round the sizes up to mebibytes.
