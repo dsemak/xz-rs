@@ -116,7 +116,7 @@ add_test!(block_list_uses_filter_chains, async {
     let x86 = "--x86 --lzma2=dict=8MiB";
     let preset = "--lzma2=dict=256KiB";
 
-    for threads in ["-T1", "-T2"] {
+    for threads in ["-T1", "-T+1"] {
         let mut fixture = Fixture::with_file("unused", b"");
         let args = [
             "-c",
@@ -296,7 +296,7 @@ add_test!(filter_errors_like_upstream, async {
             "xz: filter chain 1 used by --block-list but not specified with --filters1=\n",
         ),
         (
-            &["-T2", "--x86"],
+            &["-T+1", "--x86"],
             "xz: Unsupported options in filter chain 0\n",
         ),
         (

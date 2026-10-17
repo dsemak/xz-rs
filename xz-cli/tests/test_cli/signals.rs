@@ -171,12 +171,14 @@ fn signal_during_multi_threaded_compression_stops_promptly() {
     let output = dir.path().join("input.xz");
     // The input fits in one block of `-6`, which takes much longer than `MAX_DELAY` to
     // compress with `-e`, so the encoder waits for its worker when the signal arrives.
+    // `-T+1` selects the multi-threaded encoder on any host, whereas `-T2` is cut down to
+    // the single-threaded encoder, which isn't affected, when there are at most 2 CPUs.
     std::fs::write(&input, generate_random_data(24 * MB)).unwrap();
 
     for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
         let mut child = ChildGuard::spawn(&mut ChildGuard::command(
             "xz",
-            &[Path::new("-6e"), Path::new("-T2"), Path::new("-k"), &input],
+            &[Path::new("-6e"), Path::new("-T+1"), Path::new("-k"), &input],
             &[],
             sig,
             libc::SIG_DFL,

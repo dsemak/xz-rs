@@ -23,34 +23,35 @@ async fn block_sizes(fixture: &mut Fixture, compressed: &[u8]) -> Vec<u64> {
 
 // Test that the Blocks end where `--block-size` and `--block-list` say, in single-threaded
 // and multi-threaded mode and with the last value of a repeated option, and that the output
-// is identical to upstream.
+// is identical to upstream. `-T+1` selects the multi-threaded encoder on any host, whereas
+// `-T2` is cut down to the single-threaded encoder when there are at most 2 CPUs.
 add_test!(block_size_and_list_set_block_boundaries, async {
     let data = generate_random_data(20_000);
     let cases: &[(&[&str], &[u64])] = &[
         (&["-T1", "--block-size=6000"], &[6000, 6000, 6000, 2000]),
-        (&["-T2", "--block-size=6000"], &[6000, 6000, 6000, 2000]),
+        (&["-T+1", "--block-size=6000"], &[6000, 6000, 6000, 2000]),
         (
             &["-T1", "--block-list=1000,4000"],
             &[1000, 4000, 4000, 4000, 4000, 3000],
         ),
         (
-            &["-T2", "--block-list=1000,4000"],
+            &["-T+1", "--block-list=1000,4000"],
             &[1000, 4000, 4000, 4000, 4000, 3000],
         ),
         (&["-T1", "--block-list=1000,,0"], &[1000, 1000, 18_000]),
-        (&["-T2", "--block-list=0:3KiB,0"], &[3072, 16_928]),
+        (&["-T+1", "--block-list=0:3KiB,0"], &[3072, 16_928]),
         (
             &["-T1", "--block-size=3000", "--block-list=1000,7000"],
             &[1000, 3000, 3000, 1000, 3000, 3000, 1000, 3000, 2000],
         ),
         (
-            &["-T2", "--block-size=3000", "--block-list=1000,7000"],
+            &["-T+1", "--block-size=3000", "--block-list=1000,7000"],
             &[1000, 3000, 3000, 1000, 3000, 3000, 1000, 3000, 2000],
         ),
         (&["-T1", "--block-size=0"], &[20_000]),
         (
             &[
-                "-T2",
+                "-T+1",
                 "--block-size=1",
                 "--block-list=1:5",
                 "--block-list=5,0",
@@ -210,8 +211,8 @@ add_test!(flush_timeout_uses_single_threaded_mode, async {
 
     // An invalid filter chain is reported without the warning, as upstream reports it first.
     for args in [
-        &["-c", "-T2", "--filters=bogus", "--flush-timeout=100"][..],
-        &["-c", "-T2", "--lzma1=preset=1", "--flush-timeout=100"],
+        &["-c", "-T+1", "--filters=bogus", "--flush-timeout=100"][..],
+        &["-c", "-T+1", "--lzma1=preset=1", "--flush-timeout=100"],
     ] {
         let output = fixture
             .run_with_stdin_raw(BinaryType::cargo("xz"), args, &data)
