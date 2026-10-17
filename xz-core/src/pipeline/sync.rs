@@ -82,8 +82,14 @@ impl<R: Read> PreparedCompression<R> {
     }
 
     /// Compresses the data of the reader into `writer` like [`Self::run`], keeping
-    /// `progress` up to date with the number of bytes the encoder has consumed and the
-    /// number of bytes written to `writer` so far, also when compression fails.
+    /// `progress` up to date with the number of bytes the encoder has processed and the
+    /// number of bytes it has produced (those written to `writer` so far and those it holds
+    /// that haven't been returned yet), also when compression fails.
+    ///
+    /// Like the progress indicator of upstream `xz`, which is based on
+    /// `lzma_get_progress()`, this counts the input and output of the threads of the
+    /// multi-threaded encoder, so that it can differ from the returned summary, which counts
+    /// the bytes consumed and written, until compression has finished.
     ///
     /// # Errors
     ///
@@ -96,14 +102,14 @@ impl<R: Read> PreparedCompression<R> {
         let session = &mut self.session;
         loop {
             let outcome = session.run();
-            *progress = session.summary();
+            *progress = session.progress();
             let outcome = outcome?;
             if outcome.written > 0 {
                 writer
                     .write_all(session.output_chunk(outcome.written))
                     .map_err(Error::Write)?;
                 session.record_output(outcome.written);
-                *progress = session.summary();
+                *progress = session.progress();
             }
 
             match outcome.action {
@@ -221,10 +227,16 @@ impl<R: Read> PreparedDecompression<R> {
     }
 
     /// Decompresses the data of the reader into `writer` like [`Self::run`], keeping
-    /// `progress` up to date with the number of bytes the decoder has consumed (including
-    /// the headers decoded by [`prepare_decompress`]) and the number of bytes written to
-    /// `writer` so far, also when decompression fails. Input passed through unchanged
-    /// counts as consumed once it has been written.
+    /// `progress` up to date with the number of bytes the decoder has processed (including
+    /// the headers decoded by [`prepare_decompress`]) and the number of bytes it has
+    /// produced (those written to `writer` so far and those it holds that haven't been
+    /// returned yet), also when decompression fails. Input passed through unchanged counts
+    /// as processed once it has been written.
+    ///
+    /// Like the progress indicator of upstream `xz`, which is based on
+    /// `lzma_get_progress()`, this counts the input and output of the threads of the
+    /// multi-threaded decoder, so that it can differ from the returned outcome, which counts
+    /// the bytes consumed and written, e.g. once decoding has failed.
     ///
     /// # Errors
     ///
@@ -272,8 +284,8 @@ fn read_first_chunk<R: Read>(
 }
 
 /// Drives `session` over the input of `reader` until the end of the decoded data, writing
-/// the decoded output to `writer` and keeping `progress` up to date with the summary of
-/// `session`.
+/// the decoded output to `writer` and keeping `progress` up to date with the progress of
+/// `session` (see [`DecoderSession::progress`]).
 ///
 /// # Errors
 ///
@@ -291,14 +303,14 @@ where
 {
     loop {
         let outcome = session.run(options);
-        *progress = session.summary();
+        *progress = session.progress();
         let outcome = outcome?;
         if outcome.written > 0 {
             writer
                 .write_all(session.output_chunk(outcome.written))
                 .map_err(Error::Write)?;
             session.record_output(outcome.written);
-            *progress = session.summary();
+            *progress = session.progress();
         }
 
         match outcome.action {
@@ -1682,10 +1694,8 @@ mod tests {
         None => unreachable!(),
     };
 
-    /// Compresses [`SAMPLE`] to `format` with the default integrity check, using a raw
-    /// LZMA1 stream for [`EncodeFormat::Raw`].
     /// Test that the progress of compression and decompression is kept up to date, also
-    /// when they fail: the input the coder has consumed and the output written.
+    /// when they fail: the input the coder has processed and the output written.
     #[test]
     fn progress_is_tracked_until_failure() {
         let options = CompressionOptions::default().with_threads(Threading::Exact(1));
@@ -1736,6 +1746,56 @@ mod tests {
         );
     }
 
+    /// Test that the progress of decompression that fails counts the input that the threads
+    /// of the multi-threaded decoder have decoded rather than the input it has consumed,
+    /// like the progress indicator of upstream `xz`, whatever the number of threads.
+    #[test]
+    fn progress_counts_input_decoded_by_threads() {
+        const CORRUPT: &[u8] =
+            include_bytes!("../../../lzma-safe/liblzma-sys/xz/tests/files/bad-1-lzma2-9.xz");
+
+        for threads in [1, 2] {
+            let options = DecompressionOptions::default().with_threads(Threading::Exact(threads));
+            let mut progress = StreamSummary::default();
+            let mut decompressed = Vec::new();
+            let result = prepare_decompress(CORRUPT, &options)
+                .unwrap()
+                .run_tracked(&mut decompressed, &mut progress);
+
+            assert!(
+                matches!(result, Err(Error::Backend(BackendError::DataError))),
+                "{threads} threads: {:?}",
+                result.err()
+            );
+            assert_eq!(decompressed.len(), 13, "{threads} threads");
+            assert_eq!(progress, StreamSummary::new(47, 13), "{threads} threads");
+        }
+    }
+
+    /// Test that the progress of compression with the multi-threaded encoder ends with the
+    /// input consumed and the output written.
+    ///
+    /// This is only a sanity check: how far the progress of the threads lags behind the
+    /// input consumed before compression has finished depends on their timing.
+    #[test]
+    fn progress_of_multithreaded_compression_ends_with_summary() {
+        let options = CompressionOptions::default().with_threads(Threading::Exact(2));
+        let mut progress = StreamSummary::default();
+        let mut compressed = Vec::new();
+        let summary = prepare_compress(LARGE_SAMPLE, &options)
+            .unwrap()
+            .run_tracked(&mut compressed, &mut progress)
+            .unwrap();
+
+        assert_eq!(progress, summary);
+        assert_eq!(
+            summary,
+            StreamSummary::new(LARGE_SAMPLE.len() as u64, compressed.len() as u64)
+        );
+    }
+
+    /// Compresses [`SAMPLE`] to `format` with the default integrity check, using a raw
+    /// LZMA1 stream for [`EncodeFormat::Raw`].
     fn compress_sample(format: EncodeFormat) -> Vec<u8> {
         let lzma1 = (format == EncodeFormat::Raw)
             .then(|| Lzma1Options::from_preset(Compression::Level6).unwrap());

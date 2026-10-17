@@ -958,3 +958,56 @@ fn raw_decoder_failure_reports_output_before_error() {
     assert_eq!(decoder.total_in(), failure.bytes_read as u64);
     assert_eq!(decoder.total_out(), failure.bytes_written as u64);
 }
+
+/// Test that the progress of the single-threaded decoder is its totals, while decoding and
+/// once decoding has finished.
+#[test]
+fn decoder_progress_of_single_threaded_decoder_is_totals() {
+    let compressed = compress_xz(TEST_DATA_PRIMARY);
+    let mut decoder = Stream::default().decoder(u64::MAX, Flags::empty()).unwrap();
+    assert_eq!(decoder.progress(), (0, 0));
+
+    let mut output = vec![0u8; TEST_DATA_PRIMARY.len() * 2];
+    let half = compressed.len() / 2;
+    decoder
+        .process(&compressed[..half], &mut output, Action::Run)
+        .unwrap();
+    assert_eq!(
+        decoder.progress(),
+        (decoder.total_in(), decoder.total_out())
+    );
+
+    decoder
+        .process(&compressed[half..], &mut output, Action::Finish)
+        .unwrap();
+    assert!(decoder.is_finished());
+    assert_eq!(
+        decoder.progress(),
+        (compressed.len() as u64, TEST_DATA_PRIMARY.len() as u64)
+    );
+}
+
+/// Test that the multi-threaded decoder reports the input it has decoded, which lags behind
+/// the input it has consumed once decoding of a corrupt Block has failed, like upstream
+/// `xz` shows in its progress indicator.
+#[test]
+fn decoder_progress_of_multithreaded_decoder_after_error() {
+    const CORRUPT: &[u8] = include_bytes!("../../liblzma-sys/xz/tests/files/bad-1-lzma2-9.xz");
+    let options = Options {
+        threads: 2,
+        memlimit: u64::MAX,
+        memlimit_stop: u64::MAX,
+        flags: Flags::empty(),
+        timeout: 0,
+    };
+    let mut decoder = Decoder::new_mt(options, Stream::default()).unwrap();
+    let mut output = vec![0u8; 1024];
+
+    let failure = decoder
+        .process_with_status(CORRUPT, &mut output, Action::Finish)
+        .unwrap_err();
+
+    assert_eq!(failure.error, Error::DataError);
+    assert_eq!((decoder.total_in(), decoder.total_out()), (52, 13));
+    assert_eq!(decoder.progress(), (47, 13));
+}

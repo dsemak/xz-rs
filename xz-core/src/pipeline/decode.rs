@@ -554,21 +554,45 @@ impl DecoderSession {
         StreamSummary::new(self.total_in, self.total_out)
     }
 
+    /// Returns the input the decoder has processed and the output it has produced so far,
+    /// like upstream `xz` shows in its progress indicator with `lzma_get_progress()`.
+    ///
+    /// This differs from [`Self::summary`] only with the multi-threaded decoder, whose
+    /// threads decode the input after it has been consumed and whose output is returned
+    /// after it has been produced. Output that has been returned but not recorded with
+    /// [`Self::record_output`] yet doesn't count.
+    pub fn progress(&mut self) -> StreamSummary {
+        self.decoder_position(self.total_in, self.total_out)
+    }
+
+    /// Returns the position of the decoder like [`Self::progress`] once `total_in` bytes have
+    /// been consumed and `total_out` bytes returned.
+    fn decoder_position(&mut self, total_in: u64, total_out: u64) -> StreamSummary {
+        let Some(decoder) = self.decoder.as_mut() else {
+            unreachable!("decoder session always retains a decoder")
+        };
+        let (unprocessed_in, unreturned_out) = decoder.progress_backlog();
+        StreamSummary::new(
+            total_in.saturating_sub(unprocessed_in),
+            total_out + unreturned_out,
+        )
+    }
+
     /// Records the status of a decoder step, returning the input bytes it consumed and the
     /// output bytes it produced.
     ///
     /// A Stream whose integrity check isn't supported is reported to the callback set with
     /// [`DecompressionOptions::with_unsupported_check_handler`] right away, together with the
-    /// position after the step.
-    fn record_progress(&self, progress: Progress) -> (usize, usize) {
-        if let (Status::UnsupportedCheck { check_id }, Some(handler)) =
-            (progress.status, &self.unsupported_check_handler)
-        {
-            let position = StreamSummary::new(
-                self.total_in + progress.bytes_read as u64,
-                self.total_out + progress.bytes_written as u64,
-            );
-            handler.report(check_id, position);
+    /// position of the decoder after the step (see [`Self::progress`]).
+    fn record_progress(&mut self, progress: Progress) -> (usize, usize) {
+        if let Status::UnsupportedCheck { check_id } = progress.status {
+            if let Some(handler) = self.unsupported_check_handler.clone() {
+                let position = self.decoder_position(
+                    self.total_in + progress.bytes_read as u64,
+                    self.total_out + progress.bytes_written as u64,
+                );
+                handler.report(check_id, position);
+            }
         }
         (progress.bytes_read, progress.bytes_written)
     }

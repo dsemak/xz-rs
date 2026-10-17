@@ -3,9 +3,8 @@
 //!
 //! Standard error is not a terminal, so like upstream, only the final statistics of each file
 //! are shown, after the name of the file. The files are small enough to be processed within
-//! a second, after which upstream would also show the elapsed time. Decompression uses one
-//! thread, as the multi-threaded decoder of upstream reports how much it has consumed and
-//! produced differently when it fails.
+//! a second, after which upstream would also show the elapsed time. The number of threads
+//! is given explicitly, so that the statistics don't depend on the number of processors.
 
 use crate::add_test;
 use crate::common::{Fixture, Vector};
@@ -159,6 +158,60 @@ add_test!(verbose_shows_statistics_around_errors, async {
         )
     );
 });
+
+// Like upstream, the statistics of the multi-threaded decoder after an error count the
+// input and output that its threads have processed, as with one thread, rather than the
+// input passed to the decoder and the output it has returned. Both Blocks of `multi.xz`
+// have their sizes in their headers, so they are decoded by threads, and the second one is
+// corrupt, so the progress of the threads when decoding fails doesn't depend on timing.
+// The expected sizes are those of the output of the vendored liblzma encoder.
+add_test!(
+    verbose_statistics_of_multithreaded_decoder_after_error,
+    async {
+        let mut fixture = Fixture::with_vectors(&[Vector::bundled("bad-1-lzma2-9.xz")]);
+        let data: String = (0..8000_u32)
+            .map(|i| format!("line {} of the test data\n", i * i % 7919))
+            .collect();
+        std::fs::write(fixture.root_dir_path().join("multi"), data).unwrap();
+        let input = fixture.path("multi");
+        let output = fixture
+            .run_cargo("xz", &["-zc", "-T2", "--block-size=150000", &input])
+            .await;
+        assert_eq!(output.status.code(), Some(0));
+        let mut compressed = output.stdout_raw;
+        // The first Block takes 11788 bytes after the 12-byte Stream Header.
+        assert_eq!(compressed.len(), 16932);
+        compressed[11800 + 1500] ^= 0x40;
+        std::fs::write(fixture.root_dir_path().join("multi.xz"), compressed).unwrap();
+
+        for threads in ["-T1", "-T2"] {
+            let (code, stderr) = run_xz(&mut fixture, &["-tv", threads], &["multi.xz"], b"").await;
+            assert_eq!(code, Some(1), "{threads}");
+            assert_eq!(
+                stderr,
+                concat!(
+                    "multi.xz: 79.0 %, 13.1 KiB / 163.9 KiB = 0.080\n",
+                    "xz: multi.xz: Compressed data is corrupt\n",
+                    "multi.xz: 79.0 %, 13.1 KiB / 163.9 KiB = 0.080\n",
+                ),
+                "{threads}"
+            );
+
+            let names = ["bad-1-lzma2-9.xz"];
+            let (code, stderr) = run_xz(&mut fixture, &["-tv", threads], &names, b"").await;
+            assert_eq!(code, Some(1), "{threads}");
+            assert_eq!(
+                stderr,
+                concat!(
+                    "bad-1-lzma2-9.xz: 65.2 %, 47 B / 13 B = 3.615\n",
+                    "xz: bad-1-lzma2-9.xz: Compressed data is corrupt\n",
+                    "bad-1-lzma2-9.xz: 65.2 %, 47 B / 13 B = 3.615\n",
+                ),
+                "{threads}"
+            );
+        }
+    }
+);
 
 // Like upstream, compressing shows the compressed size first too, data in an unknown format
 // copied with -dcf is counted as such, and standard input is named "(stdin)".

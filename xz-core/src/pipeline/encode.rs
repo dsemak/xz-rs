@@ -350,6 +350,18 @@ impl EncoderSession {
     pub fn summary(&self) -> StreamSummary {
         StreamSummary::new(self.total_in, self.total_out)
     }
+
+    /// Returns the input the encoder has processed and the output it has produced so far,
+    /// like upstream `xz` shows in its progress indicator with `lzma_get_progress()`.
+    ///
+    /// This differs from [`Self::summary`] only with the multi-threaded encoder, whose
+    /// threads compress the input after it has been consumed and whose output is returned
+    /// after it has been produced. Output that has been returned but not recorded with
+    /// [`Self::record_output`] yet doesn't count.
+    pub fn progress(&mut self) -> StreamSummary {
+        let (progress_in, unreturned_out) = self.encoder.progress();
+        StreamSummary::new(progress_in, self.total_out + unreturned_out)
+    }
 }
 
 #[cfg(test)]

@@ -978,3 +978,41 @@ fn encoder_filters_help_lists_filters() {
     assert!(lines.contains(&"x86:start=<0-4294967295>"));
     assert_eq!(lines.last(), Some(&"delta:dist=<1-256>"));
 }
+
+/// Test that the multi-threaded encoder reports the Stream Header it has encoded before it
+/// has returned it, and that its progress is its totals once encoding has finished.
+#[test]
+fn multithreaded_encoder_progress() {
+    let options = Options {
+        level: Compression::Level1,
+        check: IntegrityCheck::Crc32,
+        threads: 2,
+        ..Default::default()
+    };
+    let mut encoder = Encoder::new_mt(options, Stream::default()).unwrap();
+    assert_eq!((encoder.total_in(), encoder.total_out()), (0, 0));
+    assert_eq!(encoder.progress(), (0, crate::stream::HEADER_SIZE as u64));
+
+    let compressed = encode_all(&mut encoder, TEST_DATA);
+    assert!(encoder.is_finished());
+    assert_eq!(
+        encoder.progress(),
+        (TEST_DATA.len() as u64, compressed.len() as u64)
+    );
+}
+
+/// Test that the progress of the single-threaded encoder is its totals.
+#[test]
+fn encoder_progress_of_single_threaded_encoder_is_totals() {
+    let mut encoder = Stream::default()
+        .easy_encoder(Compression::Level1, IntegrityCheck::Crc32)
+        .unwrap();
+    let mut output = vec![0u8; 4096];
+    encoder
+        .process(TEST_DATA, &mut output, Action::Run)
+        .unwrap();
+    assert_eq!(
+        encoder.progress(),
+        (TEST_DATA.len() as u64, encoder.total_out())
+    );
+}

@@ -638,7 +638,7 @@ pub(crate) fn start_compression<R: io::Read>(
 
 /// Finishes the compression started by [`start_compression`], writing the compressed data
 /// to `output` and keeping `progress` up to date with the amount of data the encoder has
-/// consumed and the amount written to `output` (see [`PreparedCompression::run_tracked`]).
+/// processed and produced (see [`PreparedCompression::run_tracked`]).
 ///
 /// # Errors
 ///
@@ -973,8 +973,8 @@ pub(crate) fn start_decompression<R: io::Read>(
 
 impl<R: io::Read> StartedDecompression<R> {
     /// Finishes the decompression, writing the decompressed data to `output` and keeping
-    /// `progress` up to date with the amount of data the decoder has consumed and the
-    /// amount written to `output` (see [`PreparedDecompression::run_tracked`]).
+    /// `progress` up to date with the amount of data the decoder has processed and produced
+    /// (see [`PreparedDecompression::run_tracked`]).
     ///
     /// The warnings about the Streams whose integrity check isn't supported are passed to
     /// `warnings` before the data that is decompressed after their Stream Header has been

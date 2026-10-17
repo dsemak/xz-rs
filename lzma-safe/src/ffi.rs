@@ -518,6 +518,21 @@ pub(crate) fn lzma_memusage(stream: &Stream) -> u64 {
     unsafe { liblzma_sys::lzma_memusage(stream.as_lzma_stream()) }
 }
 
+/// Query how much input a coder stream has processed and how much output it has produced
+/// via `lzma_get_progress`, returned as `(progress_in, progress_out)`.
+pub(crate) fn lzma_get_progress(stream: &mut Stream) -> (u64, u64) {
+    let mut progress_in = 0;
+    let mut progress_out = 0;
+    // SAFETY: The stream is valid and initialized by liblzma, and the pointers point to
+    // live `u64` values. liblzma only reads the stream (the multi-threaded coders lock their
+    // own mutexes to read the progress of their threads) and falls back to `total_in` and
+    // `total_out` for coders that don't track their progress separately.
+    unsafe {
+        liblzma_sys::lzma_get_progress(stream.lzma_stream(), &mut progress_in, &mut progress_out);
+    }
+    (progress_in, progress_out)
+}
+
 /// Returns the size of the Check field for the given check ID, or `u32::MAX` if the ID is
 /// greater than `LZMA_CHECK_ID_MAX`.
 pub(crate) fn lzma_check_size(check_id: u32) -> u32 {

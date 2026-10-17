@@ -144,7 +144,7 @@ impl FileProgress {
     /// Records that processing the data has ended once `position` has been processed,
     /// successfully if `finished`, like upstream `message_progress_end()`.
     ///
-    /// `position` holds the input consumed by the coder and the output it produced. See
+    /// `position` holds the input processed by the coder and the output it produced. See
     /// [`Self::statistics`] for when nothing is shown.
     ///
     /// # Returns

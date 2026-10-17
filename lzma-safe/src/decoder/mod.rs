@@ -397,6 +397,21 @@ impl Decoder {
         self.total_out
     }
 
+    /// Amount of input the decoder has processed and of output it has produced, returned as
+    /// `(progress_in, progress_out)`, like `lzma_get_progress()`.
+    ///
+    /// The multi-threaded decoder reports the input and output its threads have processed
+    /// so far, which can be less input than [`Self::total_in`], as it buffers input that
+    /// hasn't been decoded yet, and more output than [`Self::total_out`], as it buffers
+    /// output that hasn't been returned yet. The other decoders report [`Self::total_in`] and
+    /// [`Self::total_out`], as does any decoder once decoding has finished.
+    pub fn progress(&mut self) -> (u64, u64) {
+        self.stream.as_mut().map_or(
+            (self.total_in, self.total_out),
+            crate::ffi::lzma_get_progress,
+        )
+    }
+
     /// Memory usage limit that makes decoding fail with [`crate::Error::MemLimitError`] when
     /// exceeded: the `memlimit` of the single-threaded decoders or
     /// [`Options::memlimit_stop`] of the multi-threaded one.

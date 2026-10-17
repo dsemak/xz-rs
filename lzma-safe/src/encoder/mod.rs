@@ -312,6 +312,22 @@ impl Encoder {
     pub fn total_out(&self) -> u64 {
         self.total_out
     }
+
+    /// Amount of input the encoder has processed and of output it has produced, returned as
+    /// `(progress_in, progress_out)`, like `lzma_get_progress()`.
+    ///
+    /// The multi-threaded encoder reports the input and output its threads have processed
+    /// so far, which can be less input than [`Self::total_in`], as it buffers input that
+    /// hasn't been compressed yet, and more output than [`Self::total_out`], as it buffers
+    /// output that hasn't been returned yet. The single-threaded encoder reports
+    /// [`Self::total_in`] and [`Self::total_out`], as does any encoder once encoding has
+    /// finished.
+    pub fn progress(&mut self) -> (u64, u64) {
+        self.stream.as_mut().map_or(
+            (self.total_in, self.total_out),
+            crate::ffi::lzma_get_progress,
+        )
+    }
 }
 
 impl Drop for Encoder {

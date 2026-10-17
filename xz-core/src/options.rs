@@ -194,6 +194,26 @@ impl BuiltEncoder {
         }
     }
 
+    /// Returns the input the encoder has processed and how far the output it has produced
+    /// runs ahead of the output it has returned, as `(progress_in, unreturned_out)`.
+    ///
+    /// The multi-threaded `.xz` encoder buffers input that its threads haven't compressed
+    /// yet and output that it hasn't returned yet (see [`Encoder::progress`]). The other
+    /// encoders process all the input they consume and return all the output they produce.
+    pub(crate) fn progress(&mut self) -> (u64, u64) {
+        match self {
+            BuiltEncoder::Xz { encoder, .. } => {
+                let (progress_in, progress_out) = encoder.progress();
+                (
+                    progress_in,
+                    progress_out.saturating_sub(encoder.total_out()),
+                )
+            }
+            BuiltEncoder::Lzma(enc) => (enc.total_in(), 0),
+            BuiltEncoder::Raw(enc) => (enc.total_in(), 0),
+        }
+    }
+
     pub(crate) fn is_finished(&self) -> bool {
         match self {
             BuiltEncoder::Xz { encoder, .. } => encoder.is_finished(),
@@ -233,6 +253,25 @@ impl BuiltDecoder {
         match self {
             BuiltDecoder::Standard(dec) => dec.is_finished(),
             BuiltDecoder::Raw(dec) => dec.is_finished(),
+        }
+    }
+
+    /// Returns how far the progress of the decoder lags behind the input passed to it and
+    /// runs ahead of the output it has returned, as `(unprocessed_in, unreturned_out)`.
+    ///
+    /// The multi-threaded decoder buffers input that its threads haven't decoded yet and
+    /// output that it hasn't returned yet (see [`Decoder::progress`]). The other decoders
+    /// process all the input they consume and return all the output they produce.
+    pub(crate) fn progress_backlog(&mut self) -> (u64, u64) {
+        match self {
+            BuiltDecoder::Standard(dec) => {
+                let (progress_in, progress_out) = dec.progress();
+                (
+                    dec.total_in().saturating_sub(progress_in),
+                    progress_out.saturating_sub(dec.total_out()),
+                )
+            }
+            BuiltDecoder::Raw(_) => (0, 0),
         }
     }
 
