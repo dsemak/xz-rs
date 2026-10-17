@@ -8,4 +8,5 @@ mod formats;
 mod interop;
 mod list;
 mod memlimit;
+mod options;
 mod vectors;

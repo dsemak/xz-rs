@@ -203,6 +203,18 @@ pub fn encoder_filters_help() -> crate::Result<String> {
     crate::ffi::lzma_str_list_encoder_filters()
 }
 
+/// Describes the filter chain `configs` with the options of the encoder in the syntax of the
+/// filter options of `xz`, such as `--x86 --lzma2=dict=8MiB,lc=3,...`, as `xz -vv` shows the
+/// filter chain.
+///
+/// # Errors
+///
+/// Returns the error of liblzma if the chain is empty, if it can't describe one of its
+/// filters, or if memory allocation fails.
+pub fn encoder_filters_string(configs: &[FilterConfig]) -> crate::Result<String> {
+    crate::ffi::lzma_str_from_encoder_filters(&prepare_filters(configs))
+}
+
 /// Compression mode offered by liblzma.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u32)]

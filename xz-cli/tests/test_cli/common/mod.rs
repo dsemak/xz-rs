@@ -447,8 +447,14 @@ impl Fixture {
     ) -> Output {
         let bin_path = binary_type.get_path();
         let mut command = tokio::process::Command::new(&bin_path);
+        // The options that the user sets for xz in the environment, and `POSIXLY_CORRECT`,
+        // which makes the options end at the first file name, must not change the results,
+        // while a test may set them in `env_vars`.
         command
             .args(args)
+            .env_remove("XZ_DEFAULTS")
+            .env_remove("XZ_OPT")
+            .env_remove("POSIXLY_CORRECT")
             .envs(env_vars.iter().copied())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())

@@ -662,7 +662,8 @@ unsafe fn take_allocated_string(string: *mut std::os::raw::c_char) -> String {
 /// be used in the `.xz` format, which is LZMA1.
 const LZMA_STR_ALL_FILTERS: u32 = 0x01;
 
-/// `LZMA_STR_ENCODER` flag of `lzma_str_list_filters`: list the options of the encoders.
+/// `LZMA_STR_ENCODER` flag of `lzma_str_list_filters` and `lzma_str_from_filters`: list or
+/// include the options of the encoders.
 const LZMA_STR_ENCODER: u32 = 0x10;
 
 /// Parse a filter chain or a preset in the syntax of `xz --filters` with
@@ -732,6 +733,28 @@ pub(crate) fn lzma_str_list_encoder_filters() -> Result<String> {
     Ok(unsafe { take_allocated_string(list) })
 }
 
+/// Describe the filter chain `filters` with `lzma_str_from_filters`, with the options of the
+/// encoder in the syntax of `xz` long command line options, like `xz -vv` shows it.
+pub(crate) fn lzma_str_from_encoder_filters(
+    filters: &encoder::options::RawFilters,
+) -> Result<String> {
+    let mut chain: *mut std::os::raw::c_char = ptr::null_mut();
+    // SAFETY: `chain` is a valid out-pointer, and `filters` is a filter chain terminated by
+    // `LZMA_VLI_UNKNOWN` whose option buffers are alive, or NULL, which liblzma rejects.
+    let ret = unsafe {
+        liblzma_sys::lzma_str_from_filters(
+            ptr::from_mut(&mut chain),
+            filters.as_ptr(),
+            LZMA_STR_ENCODER | LZMA_STR_GETOPT_LONG,
+            ptr::null(),
+        )
+    };
+    result_from_lzma_ret(ret, ())?;
+    // SAFETY: On success, liblzma has set `chain` to a string allocated with the default
+    // allocator.
+    Ok(unsafe { take_allocated_string(chain) })
+}
+
 /// Change the filter chain of an encoder with `lzma_filters_update`.
 ///
 /// liblzma copies the filter chain, but the copy is shallow: it still points to the option
@@ -760,4 +783,10 @@ pub(crate) fn lzma_check_is_supported(check_id: u32) -> bool {
 pub(crate) fn lzma_physmem() -> u64 {
     // SAFETY: `lzma_physmem` takes no arguments and has no preconditions.
     unsafe { liblzma_sys::lzma_physmem() }
+}
+
+/// Returns the number of processor threads, or 0 if it cannot be determined.
+pub(crate) fn lzma_cputhreads() -> u32 {
+    // SAFETY: `lzma_cputhreads` takes no arguments and has no preconditions.
+    unsafe { liblzma_sys::lzma_cputhreads() }
 }

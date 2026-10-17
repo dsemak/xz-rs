@@ -47,11 +47,7 @@ impl Limits {
     /// # Errors
     ///
     /// Returns an error worded like upstream if the value is invalid.
-    pub(crate) fn set_memlimit(
-        &mut self,
-        option: MemlimitOption,
-        value: &str,
-    ) -> Result<(), Error> {
+    pub fn set_memlimit(&mut self, option: MemlimitOption, value: &str) -> Result<(), Error> {
         let limit = parse_memory_limit(option, value)?;
         let (compress, decompress, mt_decompress) = match option {
             MemlimitOption::All => (true, true, true),
@@ -87,7 +83,7 @@ impl Limits {
 
 /// A command line option that sets memory usage limits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum MemlimitOption {
+pub enum MemlimitOption {
     /// `-M`, `--memlimit` or `--memory`, which set all limits
     All,
     /// `--memlimit-compress`

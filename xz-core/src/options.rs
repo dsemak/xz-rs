@@ -8,14 +8,15 @@ use std::time::Duration;
 
 use lzma_safe::decoder::options::{Flags as DecoderFlags, Options as DecoderMtOptions};
 use lzma_safe::decoder::{Failure, Progress};
-use lzma_safe::encoder::options::{raw_decoder_memusage, Options as EncoderMtOptions};
+use lzma_safe::encoder::options::Options as EncoderMtOptions;
 use lzma_safe::encoder::Progress as EncoderProgress;
 use lzma_safe::{AloneEncoder, Decoder, Encoder, RawDecoder, RawEncoder, Stream};
 
 pub use lzma_safe::decoder::options::Flags;
 pub use lzma_safe::encoder::options::{
-    encoder_filters_help, mt_block_size, parse_filter_chain, BcjOptions, Compression, DeltaOptions,
-    FilterChainError, FilterConfig, FilterOptions, FilterType, IntegrityCheck, LzmaOptions,
+    encoder_filters_help, encoder_filters_string, mt_block_size, parse_filter_chain,
+    raw_decoder_memusage, BcjOptions, Compression, DeltaOptions, FilterChainError, FilterConfig,
+    FilterOptions, FilterType, IntegrityCheck, LzmaOptions,
 };
 
 /// LZMA1 encoder tuning options exposed for `.lzma` (`LZMA_Alone`) usage.
@@ -30,7 +31,7 @@ use crate::threading::{sanitize_threads, Threading};
 
 mod memlimit;
 
-pub use memlimit::{default_mt_memlimit, total_ram, MemlimitAdjustment};
+pub use memlimit::{default_mt_memlimit, total_ram, MemlimitAdjustment, MemoryUsage};
 
 const DEFAULT_INPUT_BUFFER: usize = 64 * 1024;
 const DEFAULT_OUTPUT_BUFFER: usize = 64 * 1024;

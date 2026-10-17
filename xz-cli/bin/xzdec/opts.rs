@@ -1,12 +1,11 @@
 //! Command line argument parsing for the xzdec utility.
 
 use std::collections::BTreeMap;
-use std::ffi::OsString;
 use std::path::PathBuf;
 
-use clap::{CommandFactory, FromArgMatches, Parser};
+use clap::Parser;
 
-use xz_cli::{CliConfig, OperationMode, OrderedOptions, ParsedOptions};
+use xz_cli::{CliConfig, Limits, MemlimitOption, OperationMode};
 
 /// Small .xz decompressor
 ///
@@ -57,41 +56,20 @@ pub struct XzDecOpts {
     /// Ignored for xz(1) compatibility. xzdec never uses the exit status 2.
     #[arg(short = 'Q', long = "no-warn")]
     no_warn: bool,
-
-    /// The options that upstream parses as soon as it reads them, in command line order
-    #[arg(skip)]
-    ordered_options: OrderedOptions,
 }
 
 impl XzDecOpts {
-    /// Parses the command line arguments, exiting with a usage error if they are invalid.
-    pub fn parse() -> Self {
-        Self::try_parse_from(std::env::args_os()).unwrap_or_else(|err| err.exit())
-    }
-
-    /// Parses the command line arguments `args`, which start with the name of the program.
-    ///
-    /// # Errors
-    ///
-    /// Returns the error of clap if the arguments are invalid.
-    pub fn try_parse_from<I, T>(args: I) -> Result<Self, clap::Error>
-    where
-        I: IntoIterator<Item = T>,
-        T: Into<OsString> + Clone,
-    {
-        let matches = Self::command().try_get_matches_from(args)?;
-        let mut opts = Self::from_arg_matches(&matches)?;
-        opts.ordered_options = OrderedOptions::from_matches(&matches);
-        Ok(opts)
-    }
-
     /// Build CLI configuration from the parsed options
     ///
     /// # Errors
     ///
-    /// Returns an error if the memory usage limit is invalid.
+    /// Returns an error if the memory usage limit is invalid. Like upstream `xz`, the first
+    /// invalid one is reported, and the last one is used.
     pub fn config(&self) -> Result<CliConfig, Box<dyn std::error::Error>> {
-        let ParsedOptions { limits, .. } = self.ordered_options.parse()?;
+        let mut limits = Limits::default();
+        for value in &self.memory {
+            limits.set_memlimit(MemlimitOption::All, value)?;
+        }
 
         Ok(CliConfig {
             mode: OperationMode::Cat,

@@ -18,6 +18,12 @@ pub enum Threading {
     Exact(u32),
 }
 
+/// Returns the number of processor threads that liblzma detects, or 1 if it cannot determine
+/// it, like upstream `xz` shows with `--info-memory`.
+pub fn cpu_threads() -> u32 {
+    lzma_safe::lzma_cputhreads().max(1)
+}
+
 /// Validates and converts a threading configuration to a concrete thread count.
 ///
 /// # Parameters

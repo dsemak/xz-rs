@@ -164,9 +164,11 @@ pub use crate::header::{
     is_known_decode_format, read_decode_format_probe_prefix, LZMA_ALONE_HEADER_SIZE,
     XZ_STREAM_HEADER_MAGIC, XZ_STREAM_HEADER_SIZE,
 };
-pub use crate::threading::Threading;
+pub use crate::threading::{cpu_threads, Threading};
 pub use buffer::{Allocator, Buffer, Deallocator, DeallocatorFn, GlobalAllocator};
 pub use config::{DecompressionOutcome, DecompressionStatus, UnknownInputPolicy};
+/// The version of the linked liblzma.
+pub use lzma_safe::Version as LiblzmaVersion;
 
 /// Calculates the compression/decompression ratio as a percentage.
 ///

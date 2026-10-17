@@ -12,8 +12,9 @@ use xz_core::{
     file_info,
     options::lzma1::Lzma1Options,
     options::{
-        default_mt_memlimit, mt_block_size, Compression, CompressionOptions, DecompressionOptions,
-        FilterConfig, FilterOptions, FilterType, Flags, LzmaOptions, MemlimitAdjustment,
+        default_mt_memlimit, encoder_filters_string, mt_block_size, raw_decoder_memusage,
+        Compression, CompressionOptions, DecompressionOptions, FilterConfig, FilterOptions,
+        FilterType, Flags, LzmaOptions, MemlimitAdjustment,
     },
     pipeline::{prepare_compress, prepare_decompress, PreparedCompression, PreparedDecompression},
     ratio, BackendError, Error as CoreError, UnknownInputPolicy, XZ_STREAM_HEADER_SIZE,
@@ -21,8 +22,8 @@ use xz_core::{
 
 use crate::config::{CliConfig, OperationMode, DEFAULT_BUFFER_SIZE};
 use crate::error::{
-    format_diagnostic_for_stderr, Diagnostic, DiagnosticCause, Error, IoErrorNoCode, Result,
-    Severity, Warning,
+    format_diagnostic_for_stderr, memory_needed_message, Diagnostic, DiagnosticCause, Error,
+    IoErrorNoCode, Result, Severity, Warning,
 };
 use crate::format::list::{list_output, Lister};
 use crate::io::{open_input, open_input_file};
@@ -304,6 +305,11 @@ fn build_compression_options(config: &CliConfig) -> Result<CompressionOptions> {
 /// too. Nothing is checked in other modes. Invalid options are not reported here but when
 /// processing each file.
 ///
+/// With `-vv` ([`CliConfig::very_verbose`]), like upstream, the default filter chain, the
+/// number of threads of the multi-threaded encoder, the memory that the encoder and the
+/// decoder need, and the changes to the number of threads made to meet the limit are printed
+/// to stderr too.
+///
 /// # Parameters
 ///
 /// * `config` - CLI configuration specifying the compression settings and the limit
@@ -334,17 +340,30 @@ pub fn check_compression_settings(config: &CliConfig, program: &str) -> Result<(
         );
     }
     if config.mode != crate::config::OperationMode::Compress {
-        return check_raw_decompression_settings(config);
+        return check_raw_decompression_settings(config, program);
     }
 
     check_filters_for_format(config)?;
+    let options = build_compression_options(config);
+    if config.very_verbose && uses_default_chain(config) {
+        let filters = options
+            .as_ref()
+            .ok()
+            .and_then(|options| options.default_filters().ok());
+        if let Some(filters) = filters {
+            show_filter_chain(&filters, program);
+        }
+    }
     if config.flush_timeout.is_some() {
         check_flush_timeout(config, program)?;
     }
     check_mt_block_size(config)?;
-    let Ok(options) = build_compression_options(config) else {
+    let Ok(options) = options else {
         return Ok(());
     };
+    if config.very_verbose {
+        show_memory_usage(&options, config, program);
+    }
 
     let (adjustments, result) = match options.memlimit_adjustments() {
         Ok(adjustments) => (adjustments, Ok(())),
@@ -365,9 +384,19 @@ pub fn check_compression_settings(config: &CliConfig, program: &str) -> Result<(
         Err(_) => return Ok(()),
     };
 
-    if config.quiet == 0 {
-        let limit = compression_memory_limit(config).map_or(u64::MAX, std::num::NonZeroU64::get);
-        for adjustment in adjustments {
+    let limit = compression_memory_limit(config).map_or(u64::MAX, std::num::NonZeroU64::get);
+    for adjustment in adjustments {
+        // Like upstream, changing the number of threads, which doesn't change the output, is
+        // reported only for debugging.
+        let shown = match adjustment {
+            MemlimitAdjustment::Threads { .. } | MemlimitAdjustment::SoftLimitExceeded { .. } => {
+                config.very_verbose
+            }
+            MemlimitAdjustment::SingleThreaded | MemlimitAdjustment::DictSize { .. } => {
+                config.quiet == 0
+            }
+        };
+        if shown {
             eprintln!(
                 "{program}: {}",
                 memlimit_adjustment_message(adjustment, limit)
@@ -375,6 +404,40 @@ pub fn check_compression_settings(config: &CliConfig, program: &str) -> Result<(
         }
     }
     result
+}
+
+/// Prints the filter chain `filters` to stderr like upstream `xz -vv` does, with all the
+/// options of the filters.
+///
+/// Nothing is printed if the chain can't be described, as invalid settings are reported
+/// afterwards.
+fn show_filter_chain(filters: &[FilterConfig], program: &str) {
+    if let Ok(chain) = encoder_filters_string(filters) {
+        eprintln!("{program}: Filter chain: {chain}");
+    }
+}
+
+/// Prints the memory usage of the encoder with `options`, before it is fitted to the memory
+/// usage limit, to stderr like upstream `xz -vv` does: the number of threads of the
+/// multi-threaded encoder, the memory it needs with the limit of `config`, and the memory
+/// that decompressing will need.
+///
+/// Nothing is printed if the memory usage can't be calculated, which is reported afterwards.
+fn show_memory_usage(options: &CompressionOptions, config: &CliConfig, program: &str) {
+    let Ok(usage) = options.memory_usage() else {
+        return;
+    };
+    if let Some(threads) = usage.threads {
+        eprintln!("{program}: Using up to {threads} threads.");
+    }
+    let limit = compression_memory_limit(config).map_or(u64::MAX, std::num::NonZeroU64::get);
+    eprintln!("{program}: {}", memory_needed_message(usage.encoder, limit));
+    if let Some(decoder) = usage.decoder {
+        eprintln!(
+            "{program}: Decompression will need {} MiB of memory.",
+            round_up_to_mib(decoder)
+        );
+    }
 }
 
 /// Checks the settings of compression with `--flush-timeout`, see
@@ -433,7 +496,23 @@ fn check_mt_block_size(config: &CliConfig) -> Result<()> {
 
 /// Checks the memory usage of the raw decoder against the memory usage limit for
 /// decompression, see [`check_compression_settings`].
-fn check_raw_decompression_settings(config: &CliConfig) -> Result<()> {
+///
+/// Like upstream `xz -vv`, the filter chain of the decoder and its memory usage are printed
+/// to stderr first if `config` is verbose enough.
+fn check_raw_decompression_settings(config: &CliConfig, program: &str) -> Result<()> {
+    if config.very_verbose {
+        if let Ok(filters) = raw_decompression_filters(config) {
+            show_filter_chain(&filters, program);
+            if let Some(required) = raw_decoder_memusage(&filters) {
+                let limit = config
+                    .memory_limit
+                    .filter(|&limit| limit != 0)
+                    .unwrap_or(u64::MAX);
+                eprintln!("{program}: {}", memory_needed_message(required, limit));
+            }
+        }
+    }
+
     let Ok(options) = build_raw_decompression_options(config) else {
         return Ok(());
     };
@@ -451,13 +530,30 @@ fn check_raw_decompression_settings(config: &CliConfig) -> Result<()> {
     }
 }
 
-/// Returns the warning upstream `xz` prints about `adjustment` made to meet `limit`.
+/// Returns the message upstream `xz` prints about `adjustment` made to meet the memory usage
+/// limit, which is `limit` unless the adjustment holds the limit itself.
 fn memlimit_adjustment_message(adjustment: MemlimitAdjustment, limit: u64) -> String {
-    let limit = round_up_to_mib(limit);
     match adjustment {
+        MemlimitAdjustment::Threads { from, to, limit } => format!(
+            "Reduced the number of threads from {from} to {to} to not exceed the memory usage \
+             limit of {} MiB",
+            round_up_to_mib(limit)
+        ),
+        MemlimitAdjustment::SoftLimitExceeded {
+            from,
+            required,
+            limit,
+        } => format!(
+            "Reduced the number of threads from {from} to one. The automatic memory usage \
+             limit of {} MiB is still being exceeded. {} MiB of memory is required. \
+             Continuing anyway.",
+            round_up_to_mib(limit),
+            round_up_to_mib(required)
+        ),
         MemlimitAdjustment::SingleThreaded => format!(
             "Switching to single-threaded mode to not exceed the memory usage limit of \
-             {limit} MiB"
+             {} MiB",
+            round_up_to_mib(limit)
         ),
         MemlimitAdjustment::DictSize {
             chain,
@@ -474,9 +570,10 @@ fn memlimit_adjustment_message(adjustment: MemlimitAdjustment, limit: u64) -> St
             };
             format!(
                 "Adjusted LZMA{lzma} dictionary size{chain} from {} MiB to {} MiB to not exceed \
-                 the memory usage limit of {limit} MiB",
+                 the memory usage limit of {} MiB",
                 from >> 20,
-                to >> 20
+                to >> 20,
+                round_up_to_mib(limit)
             )
         }
     }
@@ -649,14 +746,20 @@ fn build_decoder_flags(config: &CliConfig) -> Flags {
     flags
 }
 
-/// Build the decompression options of a raw stream (no container framing), which is decoded
-/// with the default filter chain, or LZMA2 with the options of the preset like upstream.
-fn build_raw_decompression_options(config: &CliConfig) -> Result<DecompressionOptions> {
-    let filters = if config.filters.is_empty() {
-        raw_preset_filters(resolve_compression_level(config)?)?
+/// Returns the filter chain that a raw stream (no container framing) is decoded with: the
+/// default filter chain, or LZMA2 with the options of the preset like upstream.
+fn raw_decompression_filters(config: &CliConfig) -> Result<Vec<FilterConfig>> {
+    if config.filters.is_empty() {
+        raw_preset_filters(resolve_compression_level(config)?)
     } else {
-        config.filters.clone()
-    };
+        Ok(config.filters.clone())
+    }
+}
+
+/// Build the decompression options of a raw stream, which is decoded with the filter chain
+/// of [`raw_decompression_filters`].
+fn build_raw_decompression_options(config: &CliConfig) -> Result<DecompressionOptions> {
+    let filters = raw_decompression_filters(config)?;
 
     // Like upstream, input after the raw stream is corrupt data unless `--single-stream` is
     // used, in which case it is ignored.
@@ -971,4 +1074,57 @@ pub(crate) fn list_file_with<W: io::Write>(
     lister.list_file(input_path, &info, |block| {
         file_info::read_block_details(&mut file, block).map_err(list_error)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use xz_core::options::{FilterType, MemlimitAdjustment};
+
+    use super::memlimit_adjustment_message;
+
+    /// The adjustments to the memory usage limit are reported with the messages of upstream,
+    /// which round the sizes up to mebibytes.
+    #[test]
+    fn memlimit_adjustment_messages_are_like_upstream() {
+        const MIB: u64 = 1 << 20;
+        let cases = [
+            (
+                MemlimitAdjustment::Threads {
+                    from: 3,
+                    to: 1,
+                    limit: 1500 * MIB,
+                },
+                "Reduced the number of threads from 3 to 1 to not exceed the memory usage limit \
+                 of 1500 MiB",
+            ),
+            (
+                MemlimitAdjustment::SoftLimitExceeded {
+                    from: 8,
+                    required: 674 * MIB - 1,
+                    limit: 400 * MIB + 1,
+                },
+                "Reduced the number of threads from 8 to one. The automatic memory usage limit \
+                 of 401 MiB is still being exceeded. 674 MiB of memory is required. Continuing \
+                 anyway.",
+            ),
+            (
+                MemlimitAdjustment::SingleThreaded,
+                "Switching to single-threaded mode to not exceed the memory usage limit of \
+                 100 MiB",
+            ),
+            (
+                MemlimitAdjustment::DictSize {
+                    chain: 2,
+                    filter: FilterType::Lzma1,
+                    from: 64 << 20,
+                    to: 8 << 20,
+                },
+                "Adjusted LZMA1 dictionary size for --filters2 from 64 MiB to 8 MiB to not \
+                 exceed the memory usage limit of 100 MiB",
+            ),
+        ];
+        for (adjustment, expected) in cases {
+            assert_eq!(memlimit_adjustment_message(adjustment, 100 * MIB), expected);
+        }
+    }
 }

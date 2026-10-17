@@ -7,6 +7,8 @@ use std::io;
 use std::path::PathBuf;
 use std::process;
 
+use clap::Parser;
+
 mod opts;
 
 use opts::XzDecOpts;

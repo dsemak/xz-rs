@@ -4,7 +4,8 @@
 //! (either newline-delimited or NUL-delimited). This module provides the shared
 //! logic to read and parse such lists.
 
-use std::ffi::{OsStr, OsString};
+#[cfg(unix)]
+use std::ffi::OsString;
 use std::fs::File;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
@@ -13,13 +14,6 @@ use std::path::{Path, PathBuf};
 use std::os::unix::ffi::OsStringExt;
 
 use crate::error::{Error, IoErrorNoCode};
-
-/// Value that the command line parser gives `--files` and `--files0` when they are used
-/// without `=FILE`, in which case the list is read from standard input.
-///
-/// A command line argument cannot contain a NUL byte, so unlike `-`, which upstream `xz`
-/// opens as a file in `--files=-`, this never stands for a file.
-pub const STDIN_LIST_ARG: &str = "\0";
 
 /// Delimiter used to separate file names in an argument file list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,24 +35,15 @@ impl Delimiter {
 }
 
 /// Where a list of input file names given with `--files` or `--files0` is read from.
+///
+/// Like upstream `xz`, the list is read from standard input only if no `=FILE` is given, so
+/// that `--files=-` names a file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ListSource {
     /// The list is read from standard input (no `=FILE`).
     Stdin,
     /// The list is read from this file, which may be named `-`.
     File(PathBuf),
-}
-
-impl ListSource {
-    /// Returns the source of the list for the value `arg` of `--files` or `--files0`, which
-    /// is [`STDIN_LIST_ARG`] if the option is used without `=FILE`.
-    pub fn from_arg(arg: OsString) -> Self {
-        if arg == OsStr::new(STDIN_LIST_ARG) {
-            Self::Stdin
-        } else {
-            Self::File(PathBuf::from(arg))
-        }
-    }
 }
 
 /// Opened source of a list of input file names, not yet read.
@@ -261,20 +246,6 @@ mod tests {
         let parsed = parse_names(b"alpha\nbeta\0\ngamma\n", Delimiter::Line).unwrap();
         assert_eq!(parsed.names, vec![PathBuf::from("alpha")]);
         assert!(matches!(parsed.error, Some(Error::FileListNulCharacter)));
-    }
-
-    /// Test that only the value given for `--files` or `--files0` without `=FILE` stands
-    /// for standard input, so that `-` is a file.
-    #[test]
-    fn list_source_is_stdin_only_without_file() {
-        assert_eq!(
-            ListSource::from_arg(OsString::from(STDIN_LIST_ARG)),
-            ListSource::Stdin
-        );
-        assert_eq!(
-            ListSource::from_arg(OsString::from("-")),
-            ListSource::File(PathBuf::from("-"))
-        );
     }
 
     /// Test that a list file is opened right away but read only later.

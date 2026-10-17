@@ -60,6 +60,16 @@ impl std::fmt::Display for Version {
 }
 
 impl Version {
+    /// Version number of the liblzma headers that this crate is built with, in the format of
+    /// the `LZMA_VERSION` macro of liblzma: `MMMmmmmpps`, where `s` is the stability.
+    ///
+    /// The bindings are generated from the headers of a stable release. bindgen doesn't
+    /// translate their `LZMA_VERSION_STABILITY`, which is defined as another macro.
+    pub const HEADER_NUMBER: u32 = liblzma_sys::LZMA_VERSION_MAJOR * 10_000_000
+        + liblzma_sys::LZMA_VERSION_MINOR * 10_000
+        + liblzma_sys::LZMA_VERSION_PATCH * 10
+        + liblzma_sys::LZMA_VERSION_STABILITY_STABLE;
+
     /// Returns the packed `MMmmmmpp` version number produced by liblzma.
     pub fn number() -> u32 {
         // SAFETY: liblzma_version_number() is always safe to call and returns a valid u32.
@@ -113,4 +123,9 @@ pub fn lzma_check_size(check_id: u32) -> u32 {
 /// determine it.
 pub fn lzma_physmem() -> u64 {
     ffi::lzma_physmem()
+}
+
+/// Returns the number of processor threads, or 0 if the linked liblzma cannot determine it.
+pub fn lzma_cputhreads() -> u32 {
+    ffi::lzma_cputhreads()
 }

@@ -11,16 +11,19 @@ mod filters;
 mod format;
 mod io;
 mod operations;
-mod ordered_options;
 mod process;
 mod signals;
 mod terminal;
 mod utils;
+mod xz_args;
+mod xz_main;
 
 #[cfg(test)]
 mod tests;
 
-pub use args::{parse_block_list, parse_block_size, parse_flush_timeout, BlockListEntry, Limits};
+pub use args::{
+    parse_block_list, parse_block_size, parse_flush_timeout, BlockListEntry, Limits, MemlimitOption,
+};
 pub use config::{CliConfig, OperationMode, DEFAULT_BUFFER_SIZE, LZMA_EXTENSION, XZ_EXTENSION};
 pub use error::{
     format_diagnostic_for_stderr, format_option_error, print_usage_error, Diagnostic,
@@ -34,7 +37,6 @@ pub use io::{
 pub use operations::{
     check_compression_settings, compress_file, decompress_file, decompress_like_xz_cdfqq,
 };
-pub use ordered_options::{parse_check, parse_format, OrderedOptions, ParsedOptions, PRESET_IDS};
 pub use process::{process_file, run_cli, run_cli_with_listed_files, ListedFiles};
 pub use signals::{
     caught_signal, exit_if_signaled, exit_if_terminated_by_signal, inherit_ignored_sigpipe,
@@ -43,3 +45,5 @@ pub use signals::{
 };
 pub use terminal::check_compressed_output;
 pub use utils::argfiles;
+pub use xz_args::Invocation;
+pub use xz_main::xz_main;

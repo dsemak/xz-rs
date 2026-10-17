@@ -667,6 +667,10 @@ pub enum Error {
     #[error("Cannot read data from standard input when reading filenames from standard input")]
     StdinUsedForFileList,
 
+    /// Both `--files` and `--files0` are given, or one of them more than once.
+    #[error("Only one file can be specified with '--files' or '--files0'.")]
+    MultipleFileLists,
+
     /// Compressed data would be written to standard output, which is a terminal.
     #[error("Compressed data cannot be written to a terminal")]
     CompressedOutputToTerminal,
@@ -784,6 +788,7 @@ impl Error {
             Error::ListModeStdinUnsupported
                 | Error::ListFormatUnsupported { .. }
                 | Error::StdinUsedForFileList
+                | Error::MultipleFileLists
                 | Error::OpenFileList { .. }
                 | Error::RawFormatRequiresSuffix
                 | Error::NotNonNegativeInteger { .. }
@@ -822,17 +827,7 @@ impl Error {
         match self {
             Error::MemlimitTooLow { required, limit }
             | Error::MemlimitExceeded { required, limit } => {
-                // Like upstream, the limit is shown in bytes if it is less than one MiB, so
-                // that a forgotten suffix is easy to notice.
-                let limit = if *limit < 1024 * 1024 {
-                    format!("{limit} B")
-                } else {
-                    format!("{} MiB", round_up_to_mib(*limit))
-                };
-                vec![format!(
-                    "{} MiB of memory is required. The limit is {limit}.",
-                    round_up_to_mib(*required)
-                )]
+                vec![memory_needed_message(*required, *limit)]
             }
             Error::ListFormatUnsupported { lzma: true } => {
                 vec!["Try 'lzmainfo' with .lzma files.".to_string()]
@@ -853,6 +848,24 @@ impl Error {
             _ => Vec::new(),
         }
     }
+}
+
+/// Returns the message with which upstream `xz` reports that `required` bytes of memory are
+/// needed with the memory usage limit `limit`, where `u64::MAX` means no limit.
+///
+/// Like upstream, both are rounded up to MiB, except that the limit is shown in bytes if it
+/// is less than one MiB, so that a forgotten suffix is easy to notice.
+pub(crate) fn memory_needed_message(required: u64, limit: u64) -> String {
+    let required = round_up_to_mib(required);
+    if limit == u64::MAX {
+        return format!("{required} MiB of memory is required. The limiter is disabled.");
+    }
+    let limit = if limit < 1024 * 1024 {
+        format!("{limit} B")
+    } else {
+        format!("{} MiB", round_up_to_mib(limit))
+    };
+    format!("{required} MiB of memory is required. The limit is {limit}.")
 }
 
 /// Returns the number that follows `--filters` in the name of the option that sets the filter
