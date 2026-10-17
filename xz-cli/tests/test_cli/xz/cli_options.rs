@@ -1111,6 +1111,93 @@ add_test!(single_stream_option, async {
     assert_eq!(output.stdout_raw, expected_both);
 });
 
+// Test that `--single-stream` implies `--keep` like upstream since 5.7.1alpha, in every
+// binary that writes its output to a file and also when given in `XZ_OPT`: the input is
+// not removed, and like with `--keep`, an input with more than one hard link is accepted.
+add_test!(single_stream_implies_keep, async {
+    const FILE_NAME: &str = "single_stream_keep.txt";
+    let data = SAMPLE_TEXT.as_bytes();
+
+    let mut fixture = Fixture::with_file(FILE_NAME, data);
+    let file_path = fixture.path(FILE_NAME);
+    let xz_name = format!("{FILE_NAME}.xz");
+    let lzma_name = format!("{FILE_NAME}.lzma");
+    let xz_path = fixture.path(&xz_name);
+    let lzma_path = fixture.path(&lzma_name);
+
+    let output = fixture.run_cargo("xz", &["-k", &file_path]).await;
+    assert!(output.status.success(), "xz -k failed: {}", output.stderr);
+    let output = fixture.run_cargo("lzma", &["-k", &file_path]).await;
+    assert!(output.status.success(), "lzma -k failed: {}", output.stderr);
+    let xz_data = std::fs::read(&xz_path).expect("read the .xz file");
+    let lzma_data = std::fs::read(&lzma_path).expect("read the .lzma file");
+
+    // Binary, options, input, output name and the expected output contents: the
+    // compression cases must recreate the files that `-k` wrote above, and the
+    // decompression cases must restore the original data.
+    type Case<'a> = (&'a str, &'a [&'a str], &'a str, &'a str, &'a [u8]);
+    let cases: [Case; 6] = [
+        ("xz", &["--single-stream"], &file_path, &xz_name, &xz_data),
+        (
+            "lzma",
+            &["--single-stream"],
+            &file_path,
+            &lzma_name,
+            &lzma_data,
+        ),
+        ("xz", &["-d", "--single-stream"], &xz_path, FILE_NAME, data),
+        ("unxz", &["--single-stream"], &xz_path, FILE_NAME, data),
+        (
+            "lzma",
+            &["-d", "--single-stream"],
+            &lzma_path,
+            FILE_NAME,
+            data,
+        ),
+        ("unlzma", &["--single-stream"], &lzma_path, FILE_NAME, data),
+    ];
+    for (name, options, input, output_name, expected) in cases {
+        fixture.remove_file(output_name);
+        let args = [options, &[input]].concat();
+        let output = fixture.run_cargo(name, &args).await;
+        assert!(
+            output.status.success(),
+            "{name} {args:?}: {}",
+            output.stderr
+        );
+        assert!(
+            Path::new(input).exists(),
+            "{name} {args:?} removed the input"
+        );
+        let actual = std::fs::read(fixture.path(output_name)).unwrap_or_default();
+        assert!(
+            actual == expected,
+            "{name} {args:?} wrote unexpected output"
+        );
+    }
+
+    fixture.remove_file(FILE_NAME);
+    let output = fixture
+        .run_cargo_with_env("unxz", &[&xz_path], &[("XZ_OPT", "--single-stream")])
+        .await;
+    assert!(output.status.success(), "unxz failed: {}", output.stderr);
+    fixture.assert_files(&[FILE_NAME], &[data]);
+    assert!(Path::new(&xz_path).exists(), "unxz removed the input");
+
+    fixture.remove_file(FILE_NAME);
+    let linked_path = fixture.path("linked.xz");
+    std::fs::hard_link(&xz_path, &linked_path).expect("create a hard link");
+    let output = fixture
+        .run_cargo("unxz", &["--single-stream", &linked_path])
+        .await;
+    assert!(output.status.success(), "unxz failed: {}", output.stderr);
+    fixture.assert_files(&["linked"], &[data]);
+    assert!(
+        Path::new(&linked_path).exists(),
+        "unxz --single-stream removed the hard-linked input"
+    );
+});
+
 // Test --ignore-check option skips integrity verification
 add_test!(ignore_check_option, async {
     const FILE_NAME: &str = "ignore_check_test.txt";
