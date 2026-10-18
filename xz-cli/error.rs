@@ -420,6 +420,10 @@ impl Warning {
 /// Main error type for XZ CLI operations.
 #[derive(Debug, Error)]
 pub enum Error {
+    /// The name of an input file is empty, which upstream `xz` skips before trying to open it
+    #[error("Empty filename, skipping")]
+    EmptyFilename,
+
     /// Failed to open input file
     #[error("{source}")]
     OpenInput {
@@ -865,7 +869,8 @@ impl Error {
     pub fn is_file_independent(&self) -> bool {
         matches!(
             self,
-            Error::ListModeStdinUnsupported
+            Error::EmptyFilename
+                | Error::ListModeStdinUnsupported
                 | Error::ListFormatUnsupported { .. }
                 | Error::ListTotalsTooLarge
                 | Error::RobotModeUnsupported

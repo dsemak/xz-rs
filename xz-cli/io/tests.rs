@@ -4,17 +4,17 @@ use std::io::Read;
 use std::io::Seek;
 use std::io::SeekFrom;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use tempfile::TempDir;
 
-use crate::config::CliConfig;
+use crate::config::{CliConfig, OperationMode};
 use crate::error::{DiagnosticCause, Error};
 
 #[cfg(unix)]
 use super::output_mode;
 use super::SparseFileWriter;
-use super::{copy_attributes, open_output, open_output_file};
+use super::{copy_attributes, open_input_file, open_output, open_output_file};
 
 fn temp_file(name: &str) -> io::Result<(TempDir, PathBuf)> {
     let dir = tempfile::tempdir()?;
@@ -130,6 +130,34 @@ fn sparse_writer_handles_zero_runs_split_across_writes() {
     let mut zeros = vec![1u8; 64];
     f.read_exact(&mut zeros).unwrap();
     assert!(zeros.iter().all(|&b| b == 0));
+}
+
+/// Like upstream, an empty input file name is refused in every mode, and with `--force`, before
+/// it is opened.
+#[test]
+fn open_input_file_refuses_empty_name() {
+    for mode in [
+        OperationMode::Compress,
+        OperationMode::Decompress,
+        OperationMode::Cat,
+        OperationMode::Test,
+        OperationMode::List,
+    ] {
+        for force in [false, true] {
+            let config = CliConfig {
+                mode,
+                force,
+                ..CliConfig::default()
+            };
+            let Err(err) = open_input_file(Path::new(""), &config) else {
+                panic!("{mode:?} {force}: empty file name was accepted");
+            };
+            assert!(
+                matches!(err, DiagnosticCause::Error(Error::EmptyFilename)),
+                "{mode:?} {force}: {err:?}"
+            );
+        }
+    }
 }
 
 /// Test that `open_output` rejects existing file atomically without force.

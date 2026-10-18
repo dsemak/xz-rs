@@ -314,8 +314,9 @@ pub(crate) fn input_reader(file: Option<File>, config: &CliConfig) -> Result<Box
 
 /// Opens a named input file, rejecting inputs that upstream xz skips.
 ///
-/// Mirrors `io_open_src_real()` from upstream xz:
+/// Mirrors `io_open_src()` and `io_open_src_real()` from upstream xz:
 ///
+/// - An empty name is refused before anything else.
 /// - Symlinks are followed only when writing to stdout or with `--force`/`--keep`.
 /// - Directories are always skipped.
 /// - When the output goes to a file (not stdout, `--test` or `cat`) and in `--list` mode, only
@@ -330,8 +331,13 @@ pub(crate) fn input_reader(file: Option<File>, config: &CliConfig) -> Result<Box
 ///
 /// # Errors
 ///
-/// Returns a [`Warning`] for skipped inputs and an error if the file cannot be opened.
+/// Returns [`Error::EmptyFilename`] if `path` is empty, a [`Warning`] for skipped inputs and
+/// an error if the file cannot be opened.
 pub fn open_input_file(path: &Path, config: &CliConfig) -> Result<File> {
+    if path.as_os_str().is_empty() {
+        return Err(DiagnosticCause::from(Error::EmptyFilename));
+    }
+
     // Upstream treats --test as writing to stdout. --list never does, but behaves as if
     // --force was given.
     let list = config.mode == OperationMode::List;

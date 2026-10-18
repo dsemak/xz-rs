@@ -27,13 +27,14 @@ use crate::terminal::check_stdin_processing;
 
 /// Returns `true` if the input path is stdin.
 fn is_stdin_path(input_path: &Path) -> bool {
-    input_path.as_os_str().is_empty() || input_path == Path::new("-")
+    input_path == Path::new("-")
 }
 
 /// An input to process.
 #[derive(Debug, Clone, Copy)]
 struct Input<'a> {
-    /// Name of the input: the path of the file, or `-` or an empty path for stdin
+    /// Name of the input: the path of the file, or for stdin `-` if it is named on the command
+    /// line and an empty path if it is processed because no input files are named
     path: &'a Path,
     /// Whether the input is stdin
     is_stdin: bool,
@@ -48,9 +49,9 @@ impl<'a> Input<'a> {
         }
     }
 
-    /// Returns the input named on the command line, where `-` stands for stdin. So does an
-    /// empty path, which [`process_file`] accepts for stdin; upstream `xz` skips an empty
-    /// file name, which the command line parser rejects.
+    /// Returns the input named on the command line, where `-` stands for stdin. Like
+    /// upstream, an empty file name is not stdin, but is skipped with an error when it is
+    /// processed (see [`open_input_file`]).
     fn operand(path: &'a Path) -> Self {
         Self {
             path,
@@ -93,7 +94,7 @@ pub struct ListedFiles {
 /// This is the main entry point for file processing operations. It orchestrates
 /// the complete workflow:
 ///
-/// 1. Opens the input file (or stdin if path is empty)
+/// 1. Opens the input file (or stdin if the path is `-`)
 /// 2. Starts the requested operation (compress/decompress/cat/test): like upstream, this
 ///    creates the encoder, or detects the format of the input and decodes its headers
 /// 3. Generates the output filename (if needed)
@@ -105,7 +106,8 @@ pub struct ListedFiles {
 ///
 /// # Parameters
 ///
-/// * `input_path` - Path to the input file, or empty string to read from stdin
+/// * `input_path` - Path to the input file, or `-` to read from stdin. Like upstream `xz`,
+///   an empty path is refused.
 /// * `config` - CLI configuration specifying operation mode, levels, and flags
 ///
 /// # Operation Modes
@@ -126,7 +128,7 @@ pub struct ListedFiles {
 ///
 /// - Standard input is processed but compressed data would be read from or written to a
 ///   terminal
-/// - Input file cannot be opened or read
+/// - Input file name is empty, or the file cannot be opened or read
 /// - Output filename generation fails (e.g., decompressing file without valid extension)
 /// - Output file creation fails (permissions, disk space, etc.)
 /// - Output file exists and `force` flag is not set

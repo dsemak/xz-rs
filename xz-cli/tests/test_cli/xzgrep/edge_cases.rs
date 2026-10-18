@@ -67,6 +67,26 @@ add_test!(decompression_errors_are_reported_per_file, async {
     assert_eq!(out.status.code(), Some(2));
 });
 
+// Like `xz -cdfqQ` that upstream runs, an empty file name is skipped with an error instead of
+// standard input being searched, and the remaining files are still searched.
+add_test!(empty_file_name_is_skipped, async {
+    let (mut fixture, _, xz) = sample_fixture().await;
+
+    let out = fixture
+        .run_cargo_like_upstream("xzgrep", &["two", ""], b"two\n")
+        .await;
+    assert_eq!(out.status.code(), Some(2));
+    assert!(out.stdout.is_empty());
+    assert_eq!(out.stderr, "xz: Empty filename, skipping\n");
+
+    let out = fixture
+        .run_cargo_like_upstream("xzgrep", &["two", "", &xz], b"two\n")
+        .await;
+    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(out.stdout, format!("{xz}:two\n"));
+    assert_eq!(out.stderr, "xz: Empty filename, skipping\n");
+});
+
 // Like `xz -cdf`, uncompressed files are searched as they are and directories are skipped
 // silently.
 add_test!(uncompressed_files_and_directories_match_upstream, async {

@@ -728,6 +728,66 @@ fn stdin_operand_is_named_stdin_in_diagnostics() {
     }
 }
 
+// Like upstream, an empty file name is skipped with an error before anything else is done
+// with it, instead of standard input being read, and the remaining files are processed.
+add_test!(empty_file_name_is_skipped, async {
+    let mut fixture = Fixture::with_file("file", SAMPLE_TEXT.as_bytes());
+    let plain = fixture.path("file");
+    let output = fixture.run_cargo("xz", &["-k", &plain]).await;
+    assert!(output.status.success(), "{}", output.stderr);
+    let compressed = fixture.compressed_path("file");
+    let skipped = "xz: Empty filename, skipping\n";
+
+    for args in [
+        &["-k", ""][..],
+        &["-c", "--", ""],
+        &["-dc", ""],
+        &["-dcf", ""],
+        &["-t", ""],
+        &["-l", ""],
+        &["-c", "", &plain],
+        &["-l", "", &compressed],
+        &["-lv", "", &compressed],
+    ] {
+        let output = fixture
+            .run_cargo_like_upstream("xz", args, b"standard input")
+            .await;
+        assert_eq!(output.status.code(), Some(1), "{args:?}");
+        assert!(output.stderr.starts_with(skipped), "{args:?}");
+    }
+
+    let output = fixture
+        .run_cargo_like_upstream("xz", &["-dc", "", &compressed, ""], b"")
+        .await;
+    assert_eq!(output.stdout, SAMPLE_TEXT);
+    assert_eq!(output.stderr, skipped.repeat(2));
+
+    // Like upstream, the file is numbered in the list of `--verbose`.
+    let output = fixture
+        .run_cargo_like_upstream("xz", &["-lv", "", &compressed], b"")
+        .await;
+    assert!(
+        output
+            .stdout
+            .starts_with(&format!(" (1/2)\n\n{compressed} (2/2)\n")),
+        "{}",
+        output.stdout
+    );
+
+    for program in ["unxz", "xzcat", "lzma", "unlzma", "lzcat"] {
+        let output = fixture
+            .run_cargo_like_upstream(program, &["-f", ""], b"standard input")
+            .await;
+        assert_eq!(output.status.code(), Some(1), "{program}");
+        assert!(output.stdout.is_empty(), "{program}");
+        assert_eq!(
+            output.stderr,
+            format!("{program}: Empty filename, skipping\n"),
+            "{program}"
+        );
+    }
+});
+
 // Test -e (extreme) option
 add_test!(extreme_option, async {
     const FILE_NAME: &str = "extreme_test.txt";
