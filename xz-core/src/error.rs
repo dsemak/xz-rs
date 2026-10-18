@@ -26,14 +26,6 @@ pub enum Error {
     /// Writing the output failed.
     Write(std::io::Error),
 
-    /// The requested thread count exceeds the safe limit for the host.
-    InvalidThreadCount {
-        /// Number of threads requested by the user
-        requested: u32,
-        /// Maximum safe thread count for the current system
-        maximum: u32,
-    },
-
     /// Threading is not supported for the selected decoder mode.
     ThreadingUnsupported {
         /// Number of threads requested by the user
@@ -94,10 +86,6 @@ impl fmt::Display for Error {
             Error::Io(err) => write!(f, "I/O error: {err}"),
             Error::Read(err) => write!(f, "read error: {err}"),
             Error::Write(err) => write!(f, "write error: {err}"),
-            Error::InvalidThreadCount { requested, maximum } => write!(
-                f,
-                "requested {requested} threads exceeds safe limit of {maximum}",
-            ),
             Error::ThreadingUnsupported { requested, mode } => write!(
                 f,
                 "threading with {requested} workers is not supported for decoder mode {mode:?}",

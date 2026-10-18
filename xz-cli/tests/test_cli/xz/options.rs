@@ -642,6 +642,19 @@ add_test!(debug_output_shows_compression_settings, async {
                  of 1500 MiB",
             ],
         ),
+        // Like upstream, explicit numbers of threads aren't limited by the processors of the
+        // host, only by the memory usage limit.
+        (
+            &["-vvc", "-T64", "-M", "8GiB"],
+            &[
+                preset,
+                "Using up to 64 threads.",
+                "10567 MiB of memory is required. The limit is 8192 MiB.",
+                "Decompression will need 9 MiB of memory.",
+                "Reduced the number of threads from 64 to 49 to not exceed the memory usage \
+                 limit of 8192 MiB",
+            ],
+        ),
         (
             &["-vvc", "-T1", "-F", "lzma", "-1"],
             &[
@@ -685,6 +698,25 @@ add_test!(debug_output_shows_compression_settings, async {
             let upstream_lines = program_lines(&upstream_output, &[&upstream]);
             assert_eq!(lines, upstream_lines, "{args:?} differs from upstream");
         }
+    }
+
+    // `--threads=max` uses the maximum number of threads of liblzma. The memory usage isn't
+    // compared since at 16384 threads it depends on the platform's size of the thread
+    // synchronization primitives.
+    let args = ["-vvc", "--threads=max", "-1", &plain];
+    let output = fixture.run_cargo("xz", &args).await;
+    assert!(output.status.success(), "{args:?}: {}", output.stderr);
+    let lines = program_lines(&output, &["xz"]);
+    assert_eq!(
+        lines.get(1).map(String::as_str),
+        Some("Using up to 16384 threads.")
+    );
+    if let Some(upstream) = find_upstream_binary("xz") {
+        let upstream_output = fixture
+            .run_with_stdin_raw(BinaryType::system("xz"), &args, NOTHING)
+            .await;
+        let upstream_lines = program_lines(&upstream_output, &[&upstream]);
+        assert_eq!(lines.get(1), upstream_lines.get(1), "differs from upstream");
     }
 
     // Like upstream, the settings are reported before a memory usage limit that is too low.

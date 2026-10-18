@@ -1,21 +1,38 @@
-//! Utilities for configuring safe thread counts for XZ compression/decompression.
-
-use crate::error::{Error, Result};
+//! Thread count configuration for XZ compression/decompression.
 
 /// Thread configuration options for compression and decompression operations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Threading {
-    /// Automatically choose a thread count that keeps a safety margin for the rest of the system.
+    /// Use as many worker threads as there are processor threads (see [`cpu_threads`]),
+    /// like upstream `xz` does by default and with `--threads=0`.
     ///
-    /// This option will detect the number of available CPU cores and reserve some threads
-    /// for system processes to prevent resource starvation.
+    /// Like in upstream, the `.xz` encoder is then the multi-threaded one even if only one
+    /// thread is used, so the output doesn't depend on the number of processor threads.
     #[default]
     Auto,
     /// Use an explicit number of worker threads.
     ///
-    /// The specified count must not exceed the safe maximum determined by the system.
-    /// If 0 is specified, it will be treated as `Auto`.
+    /// The count is used as is, apart from being reduced to meet a memory usage limit, and
+    /// liblzma rejects counts above 16384 when the multi-threaded coder is initialized. If 0
+    /// is specified, it will be treated as `Auto`.
     Exact(u32),
+}
+
+impl Threading {
+    /// Returns `true` if the number of threads is chosen automatically: with [`Self::Auto`]
+    /// and with `Exact(0)`.
+    pub(crate) fn is_automatic(self) -> bool {
+        matches!(self, Self::Auto | Self::Exact(0))
+    }
+
+    /// Returns the number of threads to use, which is at least one: [`cpu_threads`] if it is
+    /// chosen automatically, and the explicit count otherwise.
+    pub(crate) fn count(self) -> u32 {
+        match self {
+            Self::Auto | Self::Exact(0) => cpu_threads(),
+            Self::Exact(requested) => requested,
+        }
+    }
 }
 
 /// Returns the number of processor threads that liblzma detects, or 1 if it cannot determine
@@ -24,117 +41,29 @@ pub fn cpu_threads() -> u32 {
     lzma_safe::lzma_cputhreads().max(1)
 }
 
-/// Validates and converts a threading configuration to a concrete thread count.
-///
-/// # Parameters
-///
-/// * `threads` - The threading configuration to validate and convert
-///
-/// # Returns
-///
-/// * `Ok(u32)` - A safe thread count to use
-/// * `Err(Error::InvalidThreadCount)` - If the requested thread count exceeds system limits
-pub(crate) fn sanitize_threads(threads: Threading) -> Result<u32> {
-    let maximum = get_safe_max_threads();
-    match threads {
-        // Zero threads means "auto-detect"
-        Threading::Auto | Threading::Exact(0) => Ok(maximum),
-        // Valid explicit thread count
-        Threading::Exact(requested) if requested <= maximum => Ok(requested),
-        // Thread count exceeds safe limits
-        Threading::Exact(requested) => Err(Error::InvalidThreadCount { requested, maximum }),
-    }
-}
-
-/// Determines the maximum safe number of threads to use for compression/decompression.
-///
-/// # Returns
-///
-/// The maximum safe number of threads as a `u32`. If thread detection fails,
-/// defaults to 1 thread. If the calculated value exceeds `u32::MAX`, returns `u32::MAX`.
-pub(crate) fn get_safe_max_threads() -> u32 {
-    // Detect available CPU threads, fallback to 1 if detection fails
-    let available_threads_count = match std::thread::available_parallelism() {
-        Ok(n) => n.get(),
-        Err(_) => 1, // Conservative fallback for systems where detection fails
-    };
-
-    // Reserve threads for system processes based on total available threads
-    let system_reserve = match available_threads_count {
-        1 => 0,     // Single-core: use all available
-        2..=4 => 1, // Dual/quad-core: reserve 1 for system
-        5..=7 => 2, // Mid-range: reserve 2 for system
-        _ => 3,     // High-end: reserve 3 for system
-    };
-
-    // Calculate safe thread count, ensuring at least 1 thread is available
-    let safe_threads = available_threads_count
-        .saturating_sub(system_reserve)
-        .max(1); // Always ensure at least 1 thread for compression work
-
-    // Convert to u32, handling potential overflow on exotic architectures
-    u32::try_from(safe_threads).unwrap_or(u32::MAX)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// Test that an automatic number of threads is the number of processor threads.
     #[test]
-    /// Test that [`sanitize_threads`] respects system limits and handles edge cases correctly.
-    fn sanitize_threads_respects_limits() {
-        let max = get_safe_max_threads();
-
-        // Auto should always return a valid thread count >= 1
-        assert!(matches!(sanitize_threads(Threading::Auto), Ok(n) if n >= 1));
-        assert!(matches!(sanitize_threads(Threading::Auto), Ok(n) if n == max));
-
-        // Exact with valid count should return that count
-        assert!(matches!(sanitize_threads(Threading::Exact(max)), Ok(n) if n == max));
-
-        // Exact with count exceeding maximum should return error
-        assert!(matches!(
-            sanitize_threads(Threading::Exact(max + 1)),
-            Err(Error::InvalidThreadCount { requested, maximum }) if requested == max + 1 && maximum == max
-        ));
-    }
-
-    #[test]
-    /// Test that zero threads is treated as Auto configuration.
-    fn sanitize_threads_zero_means_auto() {
-        let max = get_safe_max_threads();
-        let result = sanitize_threads(Threading::Exact(0));
-        assert!(matches!(result, Ok(n) if n == max));
-    }
-
-    #[test]
-    /// Test various valid thread counts within limits.
-    fn sanitize_threads_valid_counts() {
-        let max = get_safe_max_threads();
-
-        // Test thread count of 1 (should always be valid)
-        assert!(matches!(sanitize_threads(Threading::Exact(1)), Ok(1)));
-
-        // Test mid-range values if system supports them
-        if max >= 2 {
-            assert!(matches!(sanitize_threads(Threading::Exact(2)), Ok(2)));
+    fn automatic_count_is_cpu_threads() {
+        for threads in [Threading::Auto, Threading::Exact(0)] {
+            assert!(threads.is_automatic(), "{threads:?}");
+            assert_eq!(threads.count(), cpu_threads(), "{threads:?}");
         }
-        if max >= 4 {
-            assert!(matches!(sanitize_threads(Threading::Exact(4)), Ok(4)));
-        }
+        assert!(cpu_threads() >= 1);
     }
 
+    /// Test that an explicit number of threads is used as is, regardless of the number of
+    /// processor threads.
     #[test]
-    /// Test that [`get_safe_max_threads`] returns reasonable values.
-    fn get_safe_max_threads_sanity() {
-        let max = get_safe_max_threads();
-
-        // Should always return at least 1 thread
-        assert!(max >= 1);
-
-        // Should not exceed a reasonable upper bound for typical systems
-        // Even on high-end systems, we shouldn't see more than a few hundred threads
-        assert!(max <= 1000, "Thread count {max} seems unreasonably high");
+    fn explicit_count_is_not_limited() {
+        for requested in [1, 2, 64, 16384, u32::MAX] {
+            let threads = Threading::Exact(requested);
+            assert!(!threads.is_automatic(), "{threads:?}");
+            assert_eq!(threads.count(), requested);
+        }
     }
 
     #[test]
@@ -161,40 +90,5 @@ mod tests {
         // Test Debug formatting (should not panic)
         let _debug_auto = format!("{auto1:?}");
         let _debug_exact = format!("{exact1:?}");
-    }
-
-    #[test]
-    /// Test that [`sanitize_threads`] handles edge cases near u32 limits.
-    fn sanitize_threads_boundary_conditions() {
-        let max = get_safe_max_threads();
-
-        // Test maximum valid value
-        assert!(matches!(sanitize_threads(Threading::Exact(max)), Ok(n) if n == max));
-
-        // Test just over the limit
-        if max < u32::MAX {
-            assert!(matches!(
-                sanitize_threads(Threading::Exact(max + 1)),
-                Err(Error::InvalidThreadCount { requested, maximum })
-                if requested == max + 1 && maximum == max
-            ));
-        }
-
-        // Test very large values
-        assert!(matches!(
-            sanitize_threads(Threading::Exact(u32::MAX)),
-            Err(Error::InvalidThreadCount { requested, maximum })
-            if requested == u32::MAX && maximum == max
-        ));
-    }
-
-    #[test]
-    /// Test that [`get_safe_max_threads`] produces consistent results.
-    fn get_safe_max_threads_consistency() {
-        let first_call = get_safe_max_threads();
-        let second_call = get_safe_max_threads();
-
-        // Should be deterministic
-        assert_eq!(first_call, second_call);
     }
 }

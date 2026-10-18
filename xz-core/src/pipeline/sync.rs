@@ -671,9 +671,8 @@ mod tests {
         let checks_after_eof = AtomicUsize::new(0);
         let check_eof = Arc::clone(&eof);
         // All of the input fits in one block. Stop once the encoder has been advanced once
-        // after the end of the input, which waits for the worker thread. The multi-threaded
-        // encoder is forced with one thread because hosts with few CPUs may cut more threads
-        // down to one, which would select the single-threaded encoder.
+        // after the end of the input, which waits for the worker thread of the multi-threaded
+        // encoder, forced with one thread.
         let options = CompressionOptions::default()
             .with_threads(Threading::Exact(1))
             .with_force_mt(true)
@@ -1129,11 +1128,11 @@ mod tests {
         }
     }
 
-    /// Test oversized thread count handling (should be clamped, not fail).
+    /// Test that a thread count larger than the number of processors is used, not rejected.
     #[test]
-    fn sync_oversized_thread_count_is_clamped() {
-        // Requesting an oversized explicit thread count should not fail; the encoder
-        // will clamp it to a safe maximum at runtime.
+    fn sync_large_thread_count_is_used() {
+        // Like upstream, an explicit thread count isn't limited by the number of processors;
+        // the encoder starts worker threads only for the Blocks that it compresses.
         let options = CompressionOptions::default().with_threads(Threading::Exact(1000));
         let mut compressed = Vec::new();
         let compression_summary = compress(SAMPLE, &mut compressed, &options).unwrap();

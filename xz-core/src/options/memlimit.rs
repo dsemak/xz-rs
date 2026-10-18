@@ -10,7 +10,6 @@ use super::{
 };
 use crate::config::EncodeFormat;
 use crate::error::{BackendError, Error, Result};
-use crate::threading::Threading;
 
 /// One mebibyte, the step in which the dictionary size is reduced.
 const MIB: u32 = 1 << 20;
@@ -162,7 +161,7 @@ impl CompressionOptions {
         };
         let threads = match self.format {
             EncodeFormat::Xz => {
-                let threads = self.thread_count()?;
+                let threads = self.threads.count();
                 self.uses_mt_encoder(threads).then_some(threads)
             }
             EncodeFormat::Lzma | EncodeFormat::Raw => None,
@@ -186,23 +185,25 @@ impl CompressionOptions {
     }
 
     /// Returns `true` if the multi-threaded `.xz` encoder is used with `threads` threads: with
-    /// more than one thread or if it is forced (see [`Self::with_force_mt`]), unless the
-    /// encoder must be able to flush (see [`Self::with_flush_on_timeout`]).
+    /// more than one thread, with an automatic number of threads, or if it is forced (see
+    /// [`Self::with_force_mt`]), unless the encoder must be able to flush (see
+    /// [`Self::with_flush_on_timeout`]).
     fn uses_mt_encoder(&self, threads: u32) -> bool {
-        (threads > 1 || self.force_mt) && !self.flush_on_timeout
+        (threads > 1 || self.threads.is_automatic() || self.force_mt) && !self.flush_on_timeout
     }
 
     /// Returns the settings of the `.xz` encoder fitted to the memory usage limit.
     ///
-    /// The multi-threaded encoder is used with more than one thread or if it is forced (see
-    /// [`Self::with_force_mt`]), unless the encoder must be able to flush (see
-    /// [`Self::with_flush_on_timeout`]). A Block size or timeout alone doesn't select it.
+    /// The multi-threaded encoder is used with more than one thread, with an automatic
+    /// number of threads, or if it is forced (see [`Self::with_force_mt`]), unless the
+    /// encoder must be able to flush (see [`Self::with_flush_on_timeout`]). A Block size or
+    /// timeout alone doesn't select it.
     ///
     /// Like upstream, the number of threads is reduced until the multi-threaded encoder
     /// with each filter chain of the Blocks meets the limit, and the dictionary size is
     /// reduced separately for each filter chain that doesn't meet it.
     pub(super) fn xz_setup(&self) -> Result<XzSetup> {
-        let threads = self.thread_count()?;
+        let threads = self.threads.count();
         let mut chains = self.block_chains()?;
         let mut adjustments = Vec::new();
 
@@ -313,8 +314,7 @@ impl CompressionOptions {
     ) -> Result<Option<(u32, Option<MemlimitAdjustment>)>> {
         // Without an explicit limit, the number of threads chosen automatically is limited
         // by a soft limit that never makes the encoder fail or change its output.
-        let soft_limit = self.memlimit.is_none()
-            && matches!(self.threads, Threading::Auto | Threading::Exact(0));
+        let soft_limit = self.memlimit.is_none() && self.threads.is_automatic();
         let limit = if soft_limit {
             default_mt_memlimit()
         } else {
@@ -574,6 +574,7 @@ fn fit_filters_to_memlimit(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::threading::Threading;
 
     const LIMIT_50_MIB: u64 = 50 << 20;
 
@@ -602,11 +603,49 @@ mod tests {
             .unwrap()
     }
 
-    /// Returns options for multi-threaded compression at preset level 9 with the given
-    /// memory usage limit. The multi-threaded encoder is forced because the host may cap the
-    /// requested two threads to one, which would select the single-threaded encoder.
+    /// Returns options for multi-threaded compression with two threads at preset level 9
+    /// with the given memory usage limit.
     fn level9_mt(limit: u64) -> CompressionOptions {
-        level9(Threading::Exact(2), limit).with_force_mt(true)
+        level9(Threading::Exact(2), limit)
+    }
+
+    /// Like upstream, an automatic number of threads selects the multi-threaded encoder even
+    /// with one thread, as on a host with one processor, whereas one explicit thread selects
+    /// it only if it is forced. Flushing still requires the single-threaded encoder.
+    #[test]
+    fn automatic_threads_use_mt_encoder_with_one_thread() {
+        for threads in [Threading::Auto, Threading::Exact(0)] {
+            let options = CompressionOptions::default().with_threads(threads);
+            assert!(options.uses_mt_encoder(1), "{threads:?}");
+            assert!(options.xz_setup().unwrap().threads.is_some(), "{threads:?}");
+            let options = options.with_flush_on_timeout(true);
+            assert!(!options.uses_mt_encoder(1), "{threads:?}");
+        }
+
+        let options = CompressionOptions::default().with_threads(Threading::Exact(1));
+        assert!(!options.uses_mt_encoder(1));
+        assert!(options.with_force_mt(true).uses_mt_encoder(1));
+    }
+
+    /// Like upstream, an explicit number of threads is used as is, regardless of the number
+    /// of processors of the host, unless the memory usage limit reduces it.
+    #[test]
+    fn explicit_threads_are_not_limited_by_processors() {
+        let options = CompressionOptions::default().with_threads(Threading::Exact(64));
+        assert_eq!(options.memory_usage().unwrap().threads, Some(64));
+        assert_eq!(options.xz_setup().unwrap().threads, Some(64));
+        assert_eq!(options.memlimit_adjustments().unwrap(), []);
+
+        let options = options.with_memlimit(NonZeroU64::new(8 << 30));
+        assert_eq!(options.xz_setup().unwrap().threads, Some(49));
+        assert_eq!(
+            options.memlimit_adjustments().unwrap(),
+            [MemlimitAdjustment::Threads {
+                from: 64,
+                to: 49,
+                limit: 8 << 30,
+            }]
+        );
     }
 
     /// The default filter chain is the preset, LZMA1 in the `.lzma` format, unless a custom
@@ -720,8 +759,6 @@ mod tests {
     }
 
     /// The number of threads is reduced while that is enough to meet the limit.
-    ///
-    /// The number of threads is passed directly because the host may cap the requested one.
     #[test]
     fn number_of_threads_is_reduced() {
         let options = CompressionOptions::default().with_level(Compression::Level1);

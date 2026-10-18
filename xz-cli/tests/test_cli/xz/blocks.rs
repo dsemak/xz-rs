@@ -23,8 +23,7 @@ async fn block_sizes(fixture: &mut Fixture, compressed: &[u8]) -> Vec<u64> {
 
 // Test that the Blocks end where `--block-size` and `--block-list` say, in single-threaded
 // and multi-threaded mode and with the last value of a repeated option, and that the output
-// is identical to upstream. `-T+1` selects the multi-threaded encoder on any host, whereas
-// `-T2` is cut down to the single-threaded encoder when there are at most 2 CPUs.
+// is identical to upstream. `-T+1` selects the multi-threaded encoder with one thread.
 add_test!(block_size_and_list_set_block_boundaries, async {
     let data = generate_random_data(20_000);
     let cases: &[(&[&str], &[u64])] = &[
@@ -81,9 +80,8 @@ add_test!(block_size_and_list_set_block_boundaries, async {
 
 // Test that invalid values of `--block-size` and `--block-list` are reported like upstream
 // does, as is a filter chain number in `--block-list` that isn't set with `--filters1` to
-// `--filters9`, and a Block size too large for the multi-threaded encoder. `-T+1` selects
-// that encoder on any host, whereas `-T2` is cut down to the single-threaded encoder when
-// there are at most 2 CPUs.
+// `--filters9`, and a Block size too large for the multi-threaded encoder, which `-T+1`
+// selects with one thread.
 add_test!(block_options_report_invalid_values, async {
     let cases: &[(&[&str], &str)] = &[
         (

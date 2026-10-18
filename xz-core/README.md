@@ -163,7 +163,7 @@ Key knobs:
 
 - `CompressionOptions` controls presets, filter chains, threading, timeouts, and buffer sizes.
 - `DecompressionOptions` enforces memory ceilings, decoder flags, format auto-detection, and threading rules.
-- `Threading` intelligently caps worker counts to avoid starving the host,
+- `Threading` picks one worker per processor thread like upstream `xz -T0`, or an exact count,
 while `DecodeMode` lets you pick between XZ, legacy LZMA, or auto-detection.
 
 ## Legacy `.lzma` Support
@@ -189,7 +189,7 @@ Built-in helpers zero buffers on allocation and wipe them on drop to reduce info
 ## Error Handling
 
 All fallible APIs return `xz_core::Result<T>` with the crate-wide `Error` enum. It distinguishes I/O failures,
-liblzma backend errors, invalid configuration, unsafe thread counts, allocation limits,
+liblzma backend errors, invalid configuration, unsupported threading, allocation limits,
 and compromised backend detection, while preserving the original sources for debugging.
 
 ## Testing

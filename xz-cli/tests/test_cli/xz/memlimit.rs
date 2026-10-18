@@ -1,5 +1,5 @@
 use crate::add_test;
-use crate::common::{generated_text, BinaryType, Fixture, Output, Vector};
+use crate::common::{generated_text, BinaryType, Fixture, Vector};
 
 /// Warning about the dictionary size of `-9` adjusted to `--memlimit-compress=50MiB`.
 const ADJUSTED_LZMA2_50_MIB: &str = "xz: Adjusted LZMA2 dictionary size from 64 MiB to 4 MiB to \
@@ -10,61 +10,32 @@ const ADJUSTED_LZMA2_50_MIB: &str = "xz: Adjusted LZMA2 dictionary size from 64 
 const SINGLE_THREADED_50_MIB: &str = "xz: Switching to single-threaded mode to not exceed the \
                                       memory usage limit of 50 MiB\n";
 
-/// Returns whether `-T0` and `-T4` select more than one thread on this host.
-///
-/// Our `xz` caps the number of threads to the CPUs left after reserving some for the system,
-/// so on hosts with at most two CPUs it uses the single-threaded encoder. Upstream uses the
-/// multi-threaded encoder there, which needs more memory and reports switching to
-/// single-threaded mode, so the diagnostics can only be compared with upstream on larger
-/// hosts.
-fn uses_multiple_threads() -> bool {
-    std::thread::available_parallelism().is_ok_and(|cpus| cpus.get() > 2)
-}
-
-/// Runs our `xz` with `args` and `stdin`, also comparing the result with upstream if this
-/// host makes our `xz` select the same encoder as upstream (see [`uses_multiple_threads`]).
-async fn run_xz_like_upstream_if_multithreaded(
-    fixture: &mut Fixture,
-    args: &[&str],
-    stdin: &[u8],
-) -> Output {
-    if uses_multiple_threads() {
-        fixture.run_cargo_like_upstream("xz", args, stdin).await
-    } else {
-        fixture
-            .run_with_stdin_raw(BinaryType::cargo("xz"), args, stdin)
-            .await
-    }
-}
-
 // Test that `--no-adjust` makes compression fail before reading any input if the memory usage
 // limit cannot be met without changing the compressed output, like upstream.
 add_test!(no_adjust_fails_if_limit_is_too_low, async {
     let mut fixture = Fixture::with_file("input", b"");
 
-    let output = run_xz_like_upstream_if_multithreaded(
-        &mut fixture,
-        &[
-            "--no-adjust",
-            "-T4",
-            "--memlimit-compress=10MiB",
-            "-9",
-            "-c",
-        ],
-        &generated_text(),
-    )
-    .await;
+    let output = fixture
+        .run_cargo_like_upstream(
+            "xz",
+            &[
+                "--no-adjust",
+                "-T4",
+                "--memlimit-compress=10MiB",
+                "-9",
+                "-c",
+            ],
+            &generated_text(),
+        )
+        .await;
     assert_eq!(output.status.code(), Some(1));
     assert!(output.stdout_raw.is_empty());
     // The multi-threaded encoder with one thread needs more memory than the single-threaded
     // one.
-    let required = if uses_multiple_threads() { 1250 } else { 674 };
     assert_eq!(
         output.stderr,
-        format!(
-            "xz: Memory usage limit is too low for the given filter setup.\n\
-             xz: {required} MiB of memory is required. The limit is 10 MiB.\n"
-        )
+        "xz: Memory usage limit is too low for the given filter setup.\n\
+         xz: 1250 MiB of memory is required. The limit is 10 MiB.\n"
     );
 
     let output = fixture
@@ -135,21 +106,15 @@ add_test!(dictionary_size_is_adjusted_to_limit, async {
     let data = generated_text();
     let mut fixture = Fixture::with_file("input", b"");
 
-    let adjusted = run_xz_like_upstream_if_multithreaded(
-        &mut fixture,
-        &["-9", "--memlimit-compress=50MiB", "-c"],
-        &data,
-    )
-    .await;
+    // Like upstream, the automatic number of threads selects the multi-threaded encoder on
+    // any host, even with one processor, so switching to the single-threaded one is reported.
+    let adjusted = fixture
+        .run_cargo_like_upstream("xz", &["-9", "--memlimit-compress=50MiB", "-c"], &data)
+        .await;
     assert!(adjusted.status.success(), "{}", adjusted.stderr);
-    let switched = if uses_multiple_threads() {
-        SINGLE_THREADED_50_MIB
-    } else {
-        ""
-    };
     assert_eq!(
         adjusted.stderr,
-        format!("{switched}{ADJUSTED_LZMA2_50_MIB}")
+        format!("{SINGLE_THREADED_50_MIB}{ADJUSTED_LZMA2_50_MIB}")
     );
 
     let single_threaded = fixture
@@ -601,9 +566,9 @@ add_test!(threads_accept_upstream_syntax, async {
     let data = generated_text();
 
     for threads in ["0", "+0", "2", "+2", "max", "+max", "16K", " 3"] {
-        let output =
-            run_xz_like_upstream_if_multithreaded(&mut fixture, &["-T", threads, "-c"], &data)
-                .await;
+        let output = fixture
+            .run_cargo_like_upstream("xz", &["-T", threads, "-c"], &data)
+            .await;
         assert!(output.status.success(), "{threads:?}: {}", output.stderr);
         let output = fixture
             .run_with_stdin_raw(BinaryType::cargo("xz"), &["-dc"], &output.stdout_raw)

@@ -28,7 +28,7 @@ use crate::config::DecodeMode;
 use crate::config::{EncodeFormat, StreamSummary, UnknownInputPolicy};
 use crate::error::{BackendError, Error, Result};
 use crate::header::InputFormat;
-use crate::threading::{sanitize_threads, Threading};
+use crate::threading::Threading;
 
 mod memlimit;
 
@@ -325,8 +325,9 @@ impl CompressionOptions {
 
     /// Configures the threading strategy for compression.
     ///
-    /// - `Threading::Auto`: Automatically choose a safe thread count
-    /// - `Threading::Exact(n)`: Use exactly `n` threads (subject to system limits)
+    /// - `Threading::Auto`: Use one thread per processor thread, with the multi-threaded
+    ///   `.xz` encoder even if there is only one
+    /// - `Threading::Exact(n)`: Use exactly `n` threads (subject to the memory usage limit)
     #[must_use]
     pub fn with_threads(mut self, threads: Threading) -> Self {
         self.threads = threads;
@@ -337,7 +338,8 @@ impl CompressionOptions {
     /// used (default `false`), like with `xz --threads=+1`.
     ///
     /// The multi-threaded encoder splits the input into blocks, so its output differs from
-    /// that of the single-threaded encoder.
+    /// that of the single-threaded encoder. Like in upstream, an automatic number of threads
+    /// (see [`Threading::Auto`]) always selects the multi-threaded encoder.
     #[must_use]
     pub fn with_force_mt(mut self, force_mt: bool) -> Self {
         self.force_mt = force_mt;
@@ -624,15 +626,6 @@ impl CompressionOptions {
             .is_some_and(|check| check != IntegrityCheck::None)
     }
 
-    /// Returns the number of threads to use, which is at least one.
-    fn thread_count(&self) -> Result<u32> {
-        match sanitize_threads(self.threads) {
-            Ok(count) => Ok(count.max(1)),
-            Err(Error::InvalidThreadCount { maximum, .. }) => Ok(maximum.max(1)),
-            Err(other) => Err(other),
-        }
-    }
-
     /// Returns the options of the multi-threaded `.xz` encoder using `threads` threads and
     /// the filter chain `filters`, where `chains` are the filter chains of the Blocks (see
     /// [`Self::block_chains`]).
@@ -833,7 +826,7 @@ impl Default for DecompressionOptions {
 impl DecompressionOptions {
     /// Configures the threading strategy for decompression.
     ///
-    /// - `Threading::Auto`: Automatically choose a safe thread count
+    /// - `Threading::Auto`: Use one thread per processor thread
     /// - `Threading::Exact(n)`: Use exactly `n` threads (subject to format limitations)
     #[must_use]
     pub fn with_threads(mut self, threads: Threading) -> Self {
@@ -1065,14 +1058,8 @@ impl DecompressionOptions {
 
         match format {
             InputFormat::Xz => {
-                let threads = match sanitize_threads(self.threads) {
-                    Ok(count) => count.max(1),
-                    Err(Error::InvalidThreadCount { maximum, .. }) => maximum.max(1),
-                    Err(other) => return Err(other),
-                };
-
                 let options = DecoderMtOptions {
-                    threads,
+                    threads: self.threads.count(),
                     memlimit,
                     memlimit_stop,
                     flags: self.flags,
@@ -1219,13 +1206,14 @@ mod tests {
         assert!(options.filters.is_empty());
     }
 
-    /// Test that zero-thread requests are handled gracefully in compression.
+    /// Test that a request for zero threads means an automatic number of threads in
+    /// compression.
     #[test]
-    fn compression_zero_thread_request_is_clamped() {
+    fn compression_zero_threads_means_automatic() {
         let options = CompressionOptions::default().with_threads(Threading::Exact(0));
         options
             .build_encoder()
-            .expect("sanitized thread count should construct encoder");
+            .expect("automatic thread count should construct encoder");
     }
 
     /// Test that single-threaded compression works with various configurations.

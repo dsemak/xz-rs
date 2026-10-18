@@ -921,12 +921,12 @@ mod tests {
         }
     });
 
-    // Test oversized thread count handling (should be clamped, not fail).
-    async_test!(oversized_thread_count_is_clamped, {
+    // Test that a thread count larger than the number of processors is used, not rejected.
+    async_test!(large_thread_count_is_used, {
         const THREAD_COUNT: u32 = 1000;
 
-        // Requesting an oversized explicit thread count should not fail; the encoder
-        // will clamp it to a safe maximum at runtime.
+        // Like upstream, an explicit thread count isn't limited by the number of processors;
+        // the encoder starts worker threads only for the Blocks that it compresses.
         let options = CompressionOptions::default().with_threads(Threading::Exact(THREAD_COUNT));
         let mut compressed = Vec::new();
         let compression_summary = compress_async(SAMPLE, &mut compressed, &options)
@@ -1249,9 +1249,8 @@ mod tests {
         let test_data = vec![0x42u8; 2 * MB];
 
         // Configure multithreaded compression explicitly
-        let threads = crate::threading::get_safe_max_threads();
         let options = CompressionOptions::default()
-            .with_threads(Threading::Exact(threads))
+            .with_threads(Threading::Exact(4))
             .with_level(Compression::Level6);
 
         let mut compressed = Vec::new();
@@ -1318,8 +1317,7 @@ mod tests {
         ];
 
         // Test both single-threaded and multithreaded modes
-        let threads = crate::threading::get_safe_max_threads();
-        let threadings = [Threading::Exact(1), Threading::Exact(threads)];
+        let threadings = [Threading::Exact(1), Threading::Exact(4)];
 
         for (case_name, test_data) in test_cases {
             for &threading in &threadings {
