@@ -227,41 +227,38 @@ fn signal_during_multi_threaded_decompression_stops_promptly() {
     let stream = std::fs::read(&input).unwrap();
     std::fs::write(&input, stream.repeat(STREAMS)).unwrap();
 
-    // Unlike upstream, xz uses the multi-threaded decoder only with `--format=xz`. `-t`
-    // covers the case without any I/O after the input has been read, and `-dk` checks that
-    // the partial output is removed.
-    for operation in ["-t", "-dk"] {
-        let mut child = ChildGuard::spawn(&mut ChildGuard::command(
-            "xz",
-            &[
-                Path::new(operation),
-                Path::new("--format=xz"),
-                Path::new("-T2"),
-                &input,
-            ],
-            &[],
-            libc::SIGTERM,
-            libc::SIG_DFL,
-        ));
-        if operation == "-dk" {
-            wait_until("the output to be created", || output.exists());
-        }
-        // Give xz time to read all of the input.
-        std::thread::sleep(Duration::from_millis(500));
-        child.kill(libc::SIGTERM, false);
-        let signaled = Instant::now();
+    // Like upstream, xz uses the multi-threaded decoder for .xz input both with the default
+    // automatic format detection and with `--format=xz`. `-t` covers the case without any
+    // I/O after the input has been read, and `-dk` checks that the partial output is removed.
+    for format in [None, Some("--format=xz")] {
+        for operation in ["-t", "-dk"] {
+            let mut args = vec![Path::new(operation)];
+            args.extend(format.map(Path::new));
+            args.extend([Path::new("-T2"), &input]);
+            let mut child = ChildGuard::spawn(&mut ChildGuard::command(
+                "xz",
+                &args,
+                &[],
+                libc::SIGTERM,
+                libc::SIG_DFL,
+            ));
+            if operation == "-dk" {
+                wait_until("the output to be created", || output.exists());
+            }
+            // Give xz time to read all of the input.
+            std::thread::sleep(Duration::from_millis(500));
+            child.kill(libc::SIGTERM, false);
+            let signaled = Instant::now();
 
-        let (status, stderr) = child.wait();
-        let delay = signaled.elapsed();
-        assert!(delay < MAX_DELAY, "{operation}: exited after {delay:?}");
-        assert_eq!(
-            status.signal(),
-            Some(libc::SIGTERM),
-            "{operation}: {status:?}"
-        );
-        assert_eq!(stderr, "", "{operation}");
-        assert!(!output.exists(), "{operation}: the output was not removed");
-        assert!(input.exists(), "{operation}: the input was removed");
+            let what = format!("{} {operation}", format.unwrap_or("(no --format)"));
+            let (status, stderr) = child.wait();
+            let delay = signaled.elapsed();
+            assert!(delay < MAX_DELAY, "{what}: exited after {delay:?}");
+            assert_eq!(status.signal(), Some(libc::SIGTERM), "{what}: {status:?}");
+            assert_eq!(stderr, "", "{what}");
+            assert!(!output.exists(), "{what}: the output was not removed");
+            assert!(input.exists(), "{what}: the input was removed");
+        }
     }
 }
 
