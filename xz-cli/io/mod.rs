@@ -62,6 +62,8 @@ fn compression_suffixes(format: DecodeMode) -> &'static [&'static str] {
     match format {
         DecodeMode::Auto | DecodeMode::Xz => &[".xz", ".txz"],
         DecodeMode::Lzma => &[".lzma", ".tlz"],
+        // Compression into lzip is refused before any file is processed.
+        DecodeMode::Lzip => &[],
         // Raw data requires a custom suffix.
         DecodeMode::Raw => &[],
     }

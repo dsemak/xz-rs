@@ -629,15 +629,21 @@ impl State {
     ///
     /// # Errors
     ///
-    /// Returns an error if the raw format is used to compress or decompress files without
-    /// `--suffix`, or if `--block-list` uses a filter chain that isn't set with
-    /// `--filters1` to `--filters9`, of which the lowest number is reported.
+    /// Returns an error if the lzip format is used to compress, if the raw format is used to
+    /// compress or decompress files without `--suffix`, or if `--block-list` uses a filter
+    /// chain that isn't set with `--filters1` to `--filters9`, of which the lowest number is
+    /// reported.
     fn finish(self) -> Result<XzArgs, Exit> {
         let quiet = self.quiet();
         let invalid = |err: Error| Exit::Invalid {
             error: err.into(),
             quiet,
         };
+
+        // Like upstream, the lzip format can only be decompressed, which is checked first.
+        if self.mode == OperationMode::Compress && self.format == DecodeMode::Lzip {
+            return Err(invalid(Error::LzipCompressionUnsupported));
+        }
 
         let compressing_to_xz = self.mode == OperationMode::Compress
             && matches!(self.format, DecodeMode::Auto | DecodeMode::Xz);
@@ -676,7 +682,7 @@ impl State {
             // Like upstream, the integrity check is used only in the `.xz` format.
             check: match self.format {
                 DecodeMode::Auto | DecodeMode::Xz => self.check.unwrap_or(IntegrityCheck::Crc64),
-                DecodeMode::Lzma | DecodeMode::Raw => IntegrityCheck::None,
+                DecodeMode::Lzma | DecodeMode::Lzip | DecodeMode::Raw => IntegrityCheck::None,
             },
             filters,
             block_filters,
@@ -731,6 +737,7 @@ fn parse_format(format: &str) -> Result<DecodeMode, String> {
         "xz" => Ok(DecodeMode::Xz),
         // Like upstream, `alone` is accepted too, which LZMA Utils used.
         "lzma" | "alone" => Ok(DecodeMode::Lzma),
+        "lzip" => Ok(DecodeMode::Lzip),
         "raw" => Ok(DecodeMode::Raw),
         invalid => Err(format!("{invalid}: Unknown file format type")),
     }

@@ -489,8 +489,8 @@ fn block_and_flush_options() {
     assert_eq!(chains, [3, 0, 2]);
 }
 
-/// Test that, like upstream, the integrity check is used only in the `.xz` format, and that
-/// `alone` is the `.lzma` format.
+/// Test that, like upstream, the integrity check is used only in the `.xz` format, that
+/// `alone` is the `.lzma` format, and that `lzip` is accepted for decompression.
 #[test]
 fn integrity_check_and_format() {
     for (args, format, check) in [
@@ -517,6 +517,16 @@ fn integrity_check_and_format() {
         (
             &["-F", "raw", "-C", "sha256", "-c"],
             DecodeMode::Raw,
+            IntegrityCheck::None,
+        ),
+        (
+            &["-d", "-F", "lzip", "-C", "sha256"],
+            DecodeMode::Lzip,
+            IntegrityCheck::None,
+        ),
+        (
+            &["-F", "lzip", "-t"],
+            DecodeMode::Lzip,
             IntegrityCheck::None,
         ),
         (
@@ -570,6 +580,26 @@ fn file_lists() {
         error(&[&format!("--files={}", missing.display()), "-T", "x"]),
         format!("xz: {}: No such file or directory", missing.display())
     );
+}
+
+/// Test that, like upstream, the lzip format is refused for compression, before the other
+/// checks of the options.
+#[test]
+fn lzip_format_cannot_compress() {
+    let refused = "xz: Compression of lzip files (.lz) is not supported";
+    for args in [
+        &["--format=lzip"][..],
+        &["-F", "lzip", "-c", "file"],
+        &["-d", "-F", "lzip", "-z"],
+        &["-F", "raw", "--block-list=1", "-F", "lzip", "file"],
+    ] {
+        assert_eq!(error(args), refused, "{args:?}");
+    }
+    assert_eq!(
+        failure_env(Invocation::Lzma, &["-F", "lzip"], &[]).0,
+        "lzma: Compression of lzip files (.lz) is not supported"
+    );
+    assert_eq!(config(&["-d", "-F", "lzip"]).format, DecodeMode::Lzip);
 }
 
 /// Test that the raw format needs `--suffix` unless writing to stdout.

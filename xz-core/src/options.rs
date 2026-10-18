@@ -906,6 +906,7 @@ impl DecompressionOptions {
     ///   (multi-threading applies to XZ input only)
     /// - `DecodeMode::Xz`: Force XZ format parsing (supports multi-threading)
     /// - `DecodeMode::Lzma`: Force LZMA format parsing (single-threaded only)
+    /// - `DecodeMode::Lzip`: Force lzip format parsing (single-threaded only)
     #[must_use]
     pub fn with_mode(mut self, mode: DecodeMode) -> Self {
         self.mode = mode;
@@ -1049,8 +1050,10 @@ impl DecompressionOptions {
             ));
         }
 
-        if let (Threading::Exact(requested @ 2..), DecodeMode::Lzma | DecodeMode::Raw) =
-            (self.threads, self.mode)
+        if let (
+            Threading::Exact(requested @ 2..),
+            DecodeMode::Lzma | DecodeMode::Lzip | DecodeMode::Raw,
+        ) = (self.threads, self.mode)
         {
             return Err(Error::ThreadingUnsupported {
                 requested,
@@ -1430,20 +1433,23 @@ mod tests {
         );
     }
 
-    /// Test that LZMA mode rejects multi-threading.
+    /// Test that the LZMA and lzip modes reject multi-threading.
     #[test]
-    fn lzma_mode_rejects_multi_threading() {
-        let options = DecompressionOptions::default()
-            .with_mode(DecodeMode::Lzma)
-            .with_threads(Threading::Exact(2));
+    fn lzma_and_lzip_modes_reject_multi_threading() {
+        for mode in [DecodeMode::Lzma, DecodeMode::Lzip] {
+            let options = DecompressionOptions::default()
+                .with_mode(mode)
+                .with_threads(Threading::Exact(2));
 
-        assert!(matches!(
-            options.build_decoder(),
-            Err(Error::ThreadingUnsupported {
-                requested: 2,
-                mode: DecodeMode::Lzma
-            })
-        ));
+            assert!(
+                matches!(
+                    options.build_decoder(),
+                    Err(Error::ThreadingUnsupported { requested: 2, mode: rejected })
+                        if rejected == mode
+                ),
+                "{mode:?}"
+            );
+        }
     }
 
     /// Test that Auto mode accepts explicit multi-threading, which applies to `.xz` input,

@@ -36,6 +36,17 @@ pub enum DecodeMode {
     /// **Use case**: Legacy LZMA stream compatibility
     Lzma,
 
+    /// Process lzip format streams exclusively.
+    ///
+    /// This mode only accepts lzip members, which are decoded like upstream `xz` does:
+    /// concatenated members are decoded unless only the first stream is requested, and
+    /// data after the last member is ignored.
+    ///
+    /// **Threading**: Single-threaded only
+    /// **Formats**: lzip (.lz) only
+    /// **Use case**: Decompressing lzip files without format detection
+    Lzip,
+
     /// Process raw LZMA1 filter streams with explicitly supplied filter options.
     ///
     /// This mode has no container metadata, so the caller must configure the filter chain

@@ -727,6 +727,10 @@ pub enum Error {
     #[error("With --format=raw, --suffix=.SUF is required unless writing to stdout")]
     RawFormatRequiresSuffix,
 
+    /// `--format=lzip` is used to compress.
+    #[error("Compression of lzip files (.lz) is not supported")]
+    LzipCompressionUnsupported,
+
     /// `--list` is used with a file format other than `.xz`.
     #[error("--list works only on .xz files (--format=xz or --format=auto)")]
     ListFormatUnsupported {
@@ -869,6 +873,7 @@ impl Error {
                 | Error::MultipleFileLists
                 | Error::OpenFileList { .. }
                 | Error::RawFormatRequiresSuffix
+                | Error::LzipCompressionUnsupported
                 | Error::NotNonNegativeInteger { .. }
                 | Error::InvalidMultiplierSuffix { .. }
                 | Error::OptionValueOutOfRange { .. }

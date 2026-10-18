@@ -30,14 +30,17 @@ use crate::signals;
 use crate::utils::bytes::round_up_to_mib;
 
 /// Resolve the output container format for compression.
+///
+/// `--format=lzip` never gets here, because parsing the arguments refuses it for compression
+/// like upstream does.
 fn resolve_encode_format(config: &CliConfig) -> EncodeFormat {
-    if config.format == xz_core::config::DecodeMode::Lzma {
-        return EncodeFormat::Lzma;
+    match config.format {
+        xz_core::config::DecodeMode::Lzma => EncodeFormat::Lzma,
+        xz_core::config::DecodeMode::Raw => EncodeFormat::Raw,
+        xz_core::config::DecodeMode::Auto
+        | xz_core::config::DecodeMode::Xz
+        | xz_core::config::DecodeMode::Lzip => EncodeFormat::Xz,
     }
-    if config.format == xz_core::config::DecodeMode::Raw {
-        return EncodeFormat::Raw;
-    }
-    EncodeFormat::Xz
 }
 
 /// Returns a human-readable error message corresponding to a `CoreError`.
@@ -719,7 +722,10 @@ fn apply_threads_for_decompression(
         return options;
     };
 
-    if config.format == xz_core::config::DecodeMode::Lzma {
+    if matches!(
+        config.format,
+        xz_core::config::DecodeMode::Lzma | xz_core::config::DecodeMode::Lzip
+    ) {
         return options;
     }
 

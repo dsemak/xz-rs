@@ -4,7 +4,9 @@
 //! `-vv`.
 
 use crate::add_test;
-use crate::common::{find_upstream_binary, strip_program_names, BinaryType, Fixture, Output};
+use crate::common::{
+    find_upstream_binary, strip_program_names, BinaryType, Fixture, Output, Vector,
+};
 
 /// Uncompressed contents of the test file.
 const DATA: &[u8] = b"hello, options\n";
@@ -165,6 +167,88 @@ add_test!(last_mode_wins_and_flags_repeat, async {
             .await;
         assert!(output.status.success(), "{program}: {}", output.stderr);
         assert!(output.stdout_raw.starts_with(XZ_MAGIC), "{program}");
+    }
+});
+
+// Test that, like upstream, `--format=lzip` decompresses only lzip files, and that it is
+// refused for compression before any file is processed and with `--list`.
+add_test!(lzip_format_only_decompresses, async {
+    let mut fixture = fixture().await;
+    Vector::bundled("good-1-v1.lz").copy_to(fixture.root_dir_path());
+    let unsupported = "Compression of lzip files (.lz) is not supported\n";
+    for (program, args, expected) in [
+        (
+            "xz",
+            &["-F", "lzip", "-dc", "{}/good-1-v1.lz"][..],
+            (0, &b"Hello\nWorld!\n"[..], ""),
+        ),
+        (
+            "unxz",
+            &["--format=lzip", "-t", "{}/good-1-v1.lz"],
+            (0, NOTHING, ""),
+        ),
+        (
+            "xzcat",
+            &["-F", "lzip", "{}/plain.txt.xz"],
+            (
+                1,
+                NOTHING,
+                "xzcat: {}/plain.txt.xz: File format not recognized\n",
+            ),
+        ),
+        (
+            "xz",
+            &["-F", "lzip", "{}/plain.txt"],
+            (1, NOTHING, &format!("xz: {unsupported}")),
+        ),
+        (
+            "lzma",
+            &["--format=raw", "-F", "lzip", "-c", "{}/missing"],
+            (1, NOTHING, &format!("lzma: {unsupported}")),
+        ),
+        (
+            "xz",
+            &["-l", "-F", "lzip", "{}/good-1-v1.lz"],
+            (
+                1,
+                NOTHING,
+                "xz: --list works only on .xz files (--format=xz or --format=auto)\n",
+            ),
+        ),
+    ] {
+        check(&mut fixture, program, args, &[], expected).await;
+    }
+    assert!(fixture.file_exists(PLAIN));
+    assert!(!fixture.file_exists("good-1-v1"));
+});
+
+// Test that, like upstream, `-d --format=lzip` writes the output without the `.lz` suffix,
+// and also decodes an lzip file whose name has the `.xz` suffix.
+add_test!(lzip_format_decompresses_to_files, async {
+    let expected: &[u8] = b"Hello\nWorld!\n";
+    let vector = Vector::bundled("good-1-v1.lz");
+    let mut binaries = vec![BinaryType::cargo("xz")];
+    if find_upstream_binary("xz").await.is_some() {
+        binaries.push(BinaryType::system("xz"));
+    }
+    for binary in binaries {
+        let mut fixture = Fixture::with_file(PLAIN, DATA);
+        vector.copy_to_as(fixture.root_dir_path(), "a.lz");
+        vector.copy_to_as(fixture.root_dir_path(), "b.xz");
+        let args = [
+            "-dk",
+            "-F",
+            "lzip",
+            &fixture.path("a.lz"),
+            &fixture.path("b.xz"),
+        ];
+        let output = fixture
+            .run_with_stdin_raw_env(binary, &args, NOTHING, &[])
+            .await;
+        assert_eq!(output.status.code(), Some(0), "{}", output.stderr);
+        assert_eq!(output.stderr, "");
+        fixture.assert_files(&["a", "b"], &[expected, expected]);
+        assert!(fixture.file_exists("a.lz") && fixture.file_exists("b.xz"));
     }
 });
 

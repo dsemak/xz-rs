@@ -76,6 +76,7 @@ impl InputFormat {
             DecodeMode::Auto => detect_decode_format(prefix).unwrap_or(Self::Xz),
             DecodeMode::Xz => Self::Xz,
             DecodeMode::Lzma => Self::Lzma,
+            DecodeMode::Lzip => Self::Lzip,
             DecodeMode::Raw => Self::Raw,
         }
     }
@@ -110,6 +111,7 @@ pub fn is_decode_format_for_mode(prefix: &[u8], mode: DecodeMode) -> bool {
         DecodeMode::Auto => is_known_decode_format(prefix),
         DecodeMode::Xz => prefix.starts_with(&XZ_STREAM_HEADER_MAGIC),
         DecodeMode::Lzma => is_lzma_alone_header(prefix),
+        DecodeMode::Lzip => prefix.starts_with(&LZIP_HEADER_MAGIC),
         DecodeMode::Raw => true,
     }
 }
@@ -257,9 +259,17 @@ mod tests {
         assert!(is_decode_format_for_mode(&lzma, DecodeMode::Lzma));
         assert!(!is_decode_format_for_mode(&xz, DecodeMode::Lzma));
         assert!(!is_decode_format_for_mode(&lzip, DecodeMode::Lzma));
+        assert!(is_decode_format_for_mode(&lzip, DecodeMode::Lzip));
+        assert!(!is_decode_format_for_mode(&xz, DecodeMode::Lzip));
+        assert!(!is_decode_format_for_mode(&lzma, DecodeMode::Lzip));
         assert!(is_decode_format_for_mode(b"foo", DecodeMode::Raw));
 
-        for mode in [DecodeMode::Auto, DecodeMode::Xz, DecodeMode::Lzma] {
+        for mode in [
+            DecodeMode::Auto,
+            DecodeMode::Xz,
+            DecodeMode::Lzma,
+            DecodeMode::Lzip,
+        ] {
             assert!(!is_decode_format_for_mode(b"", mode));
             assert!(!is_decode_format_for_mode(b"foo", mode));
         }
@@ -292,6 +302,12 @@ mod tests {
             (DecodeMode::Raw, InputFormat::Raw),
         ] {
             assert_eq!(InputFormat::of_input(mode, &lzip), format);
+        }
+        for prefix in [xz.as_slice(), &lzip, &lzma, b""] {
+            assert_eq!(
+                InputFormat::of_input(DecodeMode::Lzip, prefix),
+                InputFormat::Lzip
+            );
         }
     }
 
