@@ -66,7 +66,9 @@ fn run() -> Result<Option<i32>, String> {
         return Ok(Some(0));
     }
 
-    let files = if parsed.files.is_empty() {
+    // Like `less`, read standard input if there are no files, unless an option lacks its
+    // value, which the pager reports.
+    let files = if parsed.files.is_empty() && !parsed.missing_option_value {
         vec![PathBuf::from("-")]
     } else {
         parsed.files.clone()
@@ -93,7 +95,6 @@ fn run() -> Result<Option<i32>, String> {
 
     let mut cmd = Command::new(&parsed.pager_program);
     cmd.args(&parsed.pager_args);
-    cmd.arg("--");
     cmd.args(&pager_inputs);
     cmd.stdin(Stdio::inherit());
     cmd.stdout(Stdio::inherit());
