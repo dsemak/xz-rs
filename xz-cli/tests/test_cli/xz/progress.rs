@@ -7,6 +7,8 @@
 //! is given explicitly, so that the statistics don't depend on the number of processors.
 
 use crate::add_test;
+#[cfg(unix)]
+use crate::common::{find_upstream_binary, generated_random, strip_program_names, BinaryType};
 use crate::common::{Fixture, Vector};
 
 /// Data of the file `hello`, which upstream `xz -T1` compresses to 72 bytes.
@@ -209,6 +211,127 @@ add_test!(
                 ),
                 "{threads}"
             );
+        }
+    }
+);
+
+/// Runs the `xz` at `program` with `options` followed by the file `name` of `fixture` in
+/// the C locale like [`run_xz`], with standard output written to the file `out` of
+/// `fixture`, and with the size of the files it writes limited to `limit` bytes and `SIGXFSZ`
+/// ignored, so that writing more fails with `EFBIG`.
+///
+/// Returns the exit code and the diagnostics with the directory of the fixture and the
+/// program name removed.
+#[cfg(unix)]
+async fn run_with_file_size_limit(
+    program: &str,
+    fixture: &Fixture,
+    options: &[&str],
+    name: &str,
+    limit: libc::rlim_t,
+) -> (Option<i32>, String) {
+    let stdout = std::fs::File::create(fixture.path("out")).unwrap();
+    let mut command = tokio::process::Command::new(program);
+    command
+        .args(options)
+        .arg(fixture.path(name))
+        .env_remove("XZ_DEFAULTS")
+        .env_remove("XZ_OPT")
+        .env_remove("POSIXLY_CORRECT")
+        .env("LC_ALL", "C")
+        .stdin(std::process::Stdio::null())
+        .stdout(stdout)
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    // SAFETY: signal(), getrlimit() and setrlimit() are async-signal-safe, and `rlimit` is
+    // valid for writing. Only the soft limit is set, since lowering the hard limit isn't
+    // needed.
+    unsafe {
+        command.pre_exec(move || {
+            let mut rlimit = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            if libc::signal(libc::SIGXFSZ, libc::SIG_IGN) == libc::SIG_ERR
+                || libc::getrlimit(libc::RLIMIT_FSIZE, &mut rlimit) != 0
+            {
+                return Err(std::io::Error::last_os_error());
+            }
+            rlimit.rlim_cur = limit;
+            if libc::setrlimit(libc::RLIMIT_FSIZE, &rlimit) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let output = command.spawn().unwrap().wait_with_output().await.unwrap();
+    let dir = format!("{}/", fixture.root_dir_path().display());
+    let stderr = String::from_utf8_lossy(&output.stderr).replace(&dir, "");
+    (
+        output.status.code(),
+        strip_program_names(&stderr, &["xz", program]),
+    )
+}
+
+// Like upstream, the statistics shown before and after an error writing the output count the
+// output until the write that failed and the input processed to produce it, not output that
+// a buffer would have held when it was lost. Writing fails once the output reaches the file
+// size limit. Like upstream, the encoder writes its output in chunks of 8 KiB and the decoder
+// the output of each of its steps, whether to a file or to standard output.
+#[cfg(unix)]
+add_test!(
+    verbose_statistics_after_write_error_count_output_written,
+    async {
+        let mut fixture = Fixture::with_file("random", &generated_random());
+        let data: String = (0..10_000_u32)
+            .map(|i| format!("line {} of the test data\n", i * i % 997))
+            .collect();
+        let input = fixture.path("text");
+        std::fs::write(&input, data).unwrap();
+        let output = fixture.run_cargo("xz", &["-zc", "-T1", &input]).await;
+        assert_eq!(output.status.code(), Some(0));
+        std::fs::write(fixture.path("text.xz"), output.stdout_raw).unwrap();
+        fixture.remove_file("text");
+
+        let xz = BinaryType::cargo("xz").get_path();
+        let upstream = find_upstream_binary("xz").await;
+        let decompressing = "text.xz: 96.9 %, 1939 B / 104.0 KiB = 0.018";
+        let compressing = "random: 71.3 %, 208.0 KiB / 344.0 KiB = 0.605";
+        for (options, name, limit, output, statistics) in [
+            (&["-dkv", "-T1"][..], "text.xz", 100, "text", decompressing),
+            (
+                &["-dcv", "-T1"][..],
+                "text.xz",
+                100,
+                "(stdout)",
+                decompressing,
+            ),
+            (
+                &["-kv", "-0", "-T1"][..],
+                "random",
+                200,
+                "random.xz",
+                compressing,
+            ),
+            (
+                &["-cv", "-0", "-T1"][..],
+                "random",
+                200,
+                "(stdout)",
+                compressing,
+            ),
+        ] {
+            let expected = (
+                Some(1),
+                format!("{statistics}\n{output}: Write error: File too large\n{statistics}"),
+            );
+            for program in std::iter::once(&xz).chain(upstream.as_ref()) {
+                let result =
+                    run_with_file_size_limit(program, &fixture, options, name, limit * 1024).await;
+                assert_eq!(result, expected, "{program} {options:?}");
+                assert!(!fixture.file_exists("text"), "{program} {options:?}");
+                assert!(!fixture.file_exists("random.xz"), "{program} {options:?}");
+            }
         }
     }
 );

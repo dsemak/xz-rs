@@ -486,10 +486,13 @@ fn open_input_nofollow(path: &Path, follow_symlinks: bool, _nonblocking: bool) -
 ///
 /// A trait object implementing [`io::Write`] that wraps either:
 ///
-/// - A buffered file writer for file output
-/// - A buffered stdout writer for stdout output
+/// - A file writer for file output
+/// - A stdout writer for stdout output
 ///
-/// Writing to stdout fails once a signal that aborts the operation has been caught (see
+/// Like upstream, neither buffers the output, so that the progress indicator counts no
+/// output that a write error would lose (except on platforms other than Unix, where
+/// [`io::Stdout`] keeps the data after the last newline written). Writing to stdout fails
+/// once a signal that aborts the operation has been caught (see
 /// [`crate::install_signal_handlers`]).
 ///
 /// # Errors
@@ -503,21 +506,12 @@ pub fn open_output(path: Option<&Path>, config: &CliConfig) -> Result<Box<dyn io
     let use_stdout = config.stdout || path.is_none_or(|p| p.as_os_str().is_empty());
 
     if use_stdout {
-        Ok(Box::new(io::BufWriter::with_capacity(
-            DEFAULT_BUFFER_SIZE,
-            AbortOnSignal::new(stdout()),
-        )))
+        Ok(Box::new(AbortOnSignal::new(stdout())))
     } else if let Some(path) = path {
-        Ok(Box::new(io::BufWriter::with_capacity(
-            DEFAULT_BUFFER_SIZE,
-            open_output_file(path, config)?,
-        )))
+        Ok(Box::new(open_output_file(path, config)?))
     } else {
         // Fallback to stdout if no path is provided
-        Ok(Box::new(io::BufWriter::with_capacity(
-            DEFAULT_BUFFER_SIZE,
-            AbortOnSignal::new(stdout()),
-        )))
+        Ok(Box::new(AbortOnSignal::new(stdout())))
     }
 }
 

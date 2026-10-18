@@ -937,10 +937,11 @@ mod tests {
             ..CliConfig::default()
         };
 
-        // Writing the buffered data fails because the output is open only for reading.
+        // Writing out the zeros that the sparse output keeps pending fails because the output
+        // is open only for reading.
         std::fs::write(&output, b"").unwrap();
         let mut file = OutputFile::open_read_only_for_test(&output);
-        file.write_all(b"compressed").unwrap();
+        file.write_all(&[0; 4]).unwrap();
         let mut warnings = Vec::new();
         let failure = match complete_file(
             Ok(()),

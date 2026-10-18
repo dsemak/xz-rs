@@ -1,7 +1,7 @@
 //! Compression and decompression operations for XZ CLI.
 
 use std::io;
-use std::num::NonZeroU64;
+use std::num::{NonZeroU64, NonZeroUsize};
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -249,6 +249,14 @@ fn compression_memory_limit(config: &CliConfig) -> Option<std::num::NonZeroU64> 
 /// have made no progress, so that a caught signal is noticed. Upstream `xz` uses the same.
 const MT_TIMEOUT: Duration = Duration::from_millis(300);
 
+/// Size of the input and output buffers of the encoder and the decoder, like upstream
+/// `IO_BUFFER_SIZE`.
+///
+/// Like upstream, the encoder writes its output in chunks of this size and the decoder writes
+/// the output of each of its steps, so the output that the progress indicator counts when
+/// writing it fails runs ahead of the output that has been written by at most this.
+const IO_BUFFER_SIZE: NonZeroUsize = NonZeroUsize::new(8192).unwrap();
+
 /// Build the compression options from the CLI configuration.
 ///
 /// Like upstream, compression stops soon after a signal has been caught (see
@@ -273,6 +281,8 @@ fn build_compression_options(config: &CliConfig) -> Result<CompressionOptions> {
         .with_block_size(config.block_size.filter(|_| xz))
         .with_block_list(config.block_list.clone())
         .with_flush_on_timeout(config.flush_timeout.is_some())
+        .with_input_buffer_size(IO_BUFFER_SIZE)
+        .with_output_buffer_size(IO_BUFFER_SIZE)
         .with_abort_check(signals::coding_aborted);
     check_filters_for_format(config)?;
     let options = apply_filters(options, config, encode_format);
@@ -756,6 +766,8 @@ fn build_raw_decompression_options(config: &CliConfig) -> Result<DecompressionOp
         .with_mode(config.format)
         .with_flags(build_decoder_flags(config))
         .with_raw_filters(filters)
+        .with_input_buffer_size(IO_BUFFER_SIZE)
+        .with_output_buffer_size(IO_BUFFER_SIZE)
         .with_abort_check(signals::coding_aborted);
 
     Ok(apply_memlimit(options, config))
@@ -791,9 +803,8 @@ fn report_unsupported_checks(
 /// [`report_unsupported_checks`]).
 ///
 /// So like upstream, which warns as soon as it reaches the Stream Header, the warning
-/// precedes the data that is written after it. The data written before it is still
-/// buffered, so when stdout and stderr refer to the same file, the order of the data and the
-/// warning there matches upstream only while that data fits in upstream's smaller buffer.
+/// precedes the data that is written after it, and the data written before it has already
+/// reached the output.
 struct UnsupportedCheckReporter<'a, W> {
     inner: W,
     unsupported_checks: &'a UnsupportedChecks,
@@ -1039,6 +1050,8 @@ fn build_decompression_options(
         .with_flags(build_decoder_flags(config))
         .with_unknown_input_policy(unknown_input_policy)
         .with_timeout(Some(MT_TIMEOUT))
+        .with_input_buffer_size(IO_BUFFER_SIZE)
+        .with_output_buffer_size(IO_BUFFER_SIZE)
         .with_abort_check(signals::coding_aborted);
     let options = apply_threads_for_decompression(options, config);
     let unsupported_checks = Arc::clone(unsupported_checks);

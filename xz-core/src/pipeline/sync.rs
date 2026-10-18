@@ -84,12 +84,16 @@ impl<R: Read> PreparedCompression<R> {
     /// Compresses the data of the reader into `writer` like [`Self::run`], keeping
     /// `progress` up to date with the number of bytes the encoder has processed and the
     /// number of bytes it has produced (those written to `writer` so far and those it holds
-    /// that haven't been returned yet), also when compression fails.
+    /// that haven't been written yet), also when compression fails.
     ///
-    /// Like the progress indicator of upstream `xz`, which is based on
-    /// `lzma_get_progress()`, this counts the input and output of the threads of the
-    /// multi-threaded encoder, so that it can differ from the returned summary, which counts
-    /// the bytes consumed and written, until compression has finished.
+    /// Like upstream `xz`, the output is written to `writer` in chunks as large as the output
+    /// buffer (see [`CompressionOptions::with_output_buffer_size`]), except when the encoder
+    /// is flushed and at the end of the stream. Like the progress indicator of upstream `xz`,
+    /// which is based on `lzma_get_progress()`, this counts the output held in the output
+    /// buffer and the input and output of the threads of the multi-threaded encoder, so that
+    /// it can differ from the returned summary, which counts the bytes consumed and written,
+    /// until compression has finished. So if writing fails, the output that couldn't be
+    /// written counts as produced.
     ///
     /// # Errors
     ///
@@ -230,8 +234,9 @@ impl<R: Read> PreparedDecompression<R> {
     /// `progress` up to date with the number of bytes the decoder has processed (including
     /// the headers decoded by [`prepare_decompress`]) and the number of bytes it has
     /// produced (those written to `writer` so far and those it holds that haven't been
-    /// returned yet), also when decompression fails. Input passed through unchanged counts
-    /// as processed once it has been written.
+    /// returned yet), also when decompression fails. If writing fails, the output that
+    /// couldn't be written counts as produced too. Input passed through unchanged counts as
+    /// processed once it has been written.
     ///
     /// Like the progress indicator of upstream `xz`, which is based on
     /// `lzma_get_progress()`, this counts the input and output of the threads of the
@@ -283,6 +288,26 @@ fn read_first_chunk<R: Read>(
     session.commit_read(options, ReadMode::Replace, filled)
 }
 
+/// Writes `output`, which a step of the decoder whose progress is `progress` has produced,
+/// to `writer`.
+///
+/// Like `lzma_get_progress()` in upstream `xz`, where the coder has produced the output that
+/// it fails to write, the output counts as produced in `progress` if writing fails.
+///
+/// # Errors
+///
+/// Returns [`Error::Write`] with the error of `writer`.
+fn write_output<W: Write>(
+    writer: &mut W,
+    output: &[u8],
+    progress: &mut StreamSummary,
+) -> Result<()> {
+    writer.write_all(output).map_err(|err| {
+        progress.bytes_written += output.len() as u64;
+        Error::Write(err)
+    })
+}
+
 /// Drives `session` over the input of `reader` until the end of the decoded data, writing
 /// the decoded output to `writer` and keeping `progress` up to date with the progress of
 /// `session` (see [`DecoderSession::progress`]).
@@ -306,9 +331,7 @@ where
         *progress = session.progress();
         let outcome = outcome?;
         if outcome.written > 0 {
-            writer
-                .write_all(session.output_chunk(outcome.written))
-                .map_err(Error::Write)?;
+            write_output(&mut writer, session.output_chunk(outcome.written), progress)?;
             session.record_output(outcome.written);
             *progress = session.progress();
         }
@@ -1744,6 +1767,53 @@ mod tests {
             progress,
             StreamSummary::new(copied.len() as u64, copied.len() as u64)
         );
+    }
+
+    /// Test that, like `lzma_get_progress()` in upstream `xz`, the progress after writing has
+    /// failed counts the output that the coder has produced but couldn't be written, together
+    /// with the input processed to produce it.
+    #[test]
+    fn progress_counts_output_that_failed_to_be_written() {
+        // Like upstream, the encoder collects its output, starting with the Stream Header, in
+        // its output buffer of 4096 bytes, which is written once it is full. Writing the third
+        // one fails.
+        let data = pseudo_random_text(100_000);
+        let options = CompressionOptions::default()
+            .with_threads(Threading::Exact(1))
+            .with_output_buffer_size(NonZeroUsize::new(4096).unwrap());
+        let mut progress = StreamSummary::default();
+        let result = prepare_compress(data.as_slice(), &options)
+            .unwrap()
+            .run_tracked(FailingWriter::new(10_000), &mut progress);
+        assert!(matches!(result, Err(Error::Write(_))), "{:?}", result.err());
+        assert_eq!(progress.bytes_written, 3 * 4096);
+        assert!(progress.bytes_read > 0 && progress.bytes_read <= data.len() as u64);
+
+        // The output that fails to be written is the rest of the stream.
+        let options = CompressionOptions::default().with_threads(Threading::Exact(1));
+        let mut compressed = Vec::new();
+        let summary = compress(SAMPLE, &mut compressed, &options).unwrap();
+        let mut progress = StreamSummary::default();
+        let result = prepare_compress(SAMPLE, &options)
+            .unwrap()
+            .run_tracked(FailingWriter::new(30), &mut progress);
+        assert!(matches!(result, Err(Error::Write(_))), "{:?}", result.err());
+        assert_eq!(progress, summary);
+
+        // The decoder fills its output buffer of 4096 bytes in each step. The third step is
+        // written only in part.
+        let mut compressed = Vec::new();
+        compress(LARGE_SAMPLE, &mut compressed, &options).unwrap();
+        let options = DecompressionOptions::default()
+            .with_threads(Threading::Exact(1))
+            .with_output_buffer_size(NonZeroUsize::new(4096).unwrap());
+        let mut progress = StreamSummary::default();
+        let result = prepare_decompress(compressed.as_slice(), &options)
+            .unwrap()
+            .run_tracked(FailingWriter::new(10_000), &mut progress);
+        assert!(matches!(result, Err(Error::Write(_))), "{:?}", result.err());
+        assert_eq!(progress.bytes_written, 3 * 4096);
+        assert!(progress.bytes_read > 0 && progress.bytes_read <= compressed.len() as u64);
     }
 
     /// Test that the progress of decompression that fails counts the input that the threads

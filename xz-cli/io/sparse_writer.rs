@@ -9,6 +9,10 @@ use crate::config::DEFAULT_BUFFER_SIZE;
 /// A writer that attempts to create sparse files by turning long runs of zeros into holes.
 ///
 /// This is used to mimic upstream `xz` behavior when decompressing to a regular file.
+///
+/// Like upstream, the data of each write reaches the file before the write returns, except
+/// for the zeros at its end that may still become a hole. The buffer only joins the parts of
+/// a write between short runs of zeros.
 pub(crate) struct SparseFileWriter {
     inner: io::BufWriter<File>,
     pending_zeros: usize,
@@ -144,7 +148,8 @@ impl io::Write for SparseFileWriter {
                 .ok_or_else(|| io::Error::other("Sparse write overflow"))?;
         }
 
-        Ok(())
+        // Write the data out now, so that an error is reported for the write that lost it.
+        self.inner.flush()
     }
 
     fn flush(&mut self) -> io::Result<()> {

@@ -163,9 +163,9 @@ pub enum EncodeAction {
     /// Fill [`EncoderSession::read_buffer_mut`] and commit it with
     /// [`EncoderSession::commit_read`].
     Read,
-    /// The encoder has been flushed: flush the writer once the output of this step has been
-    /// written, so that all input read so far can be decompressed, and advance the encoder
-    /// again.
+    /// The encoder has been flushed: flush the writer once the output returned by this step
+    /// has been written, so that all input read so far can be decompressed, and advance the
+    /// encoder again.
     Flushed,
     /// The encoder has written the whole stream.
     Finished,
@@ -174,7 +174,8 @@ pub enum EncodeAction {
 /// Result of one encoder state-machine step.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct EncodeOutcome {
-    /// Bytes written into the output buffer by this step.
+    /// Bytes of output returned by this step, at the start of the output buffer (see
+    /// [`EncoderSession::output_chunk`]).
     pub written: usize,
     /// What the wrapper should do next.
     pub action: EncodeAction,
@@ -192,6 +193,9 @@ pub struct EncoderSession {
     abort_check: Option<AbortCheck>,
     input: Buffer,
     output: Buffer,
+    /// Bytes at the start of `output` that the encoder has produced and that haven't been
+    /// recorded with [`Self::record_output`] yet.
+    buffered: usize,
     pending_len: usize,
     consumed: usize,
     finishing: bool,
@@ -224,6 +228,7 @@ impl EncoderSession {
             abort_check: options.abort_check(),
             input: Buffer::new(options.input_capacity())?,
             output: Buffer::new(options.output_capacity())?,
+            buffered: 0,
             pending_len: 0,
             consumed: 0,
             finishing: false,
@@ -237,6 +242,11 @@ impl EncoderSession {
 
     /// Advances the encoder by one call, asking for more input only once all pending input
     /// has been consumed.
+    ///
+    /// Like upstream `xz` does with its output buffer, the output of the calls is collected in
+    /// the output buffer, which is returned only once it is full, the encoder has been
+    /// flushed or the stream has been finished. The returned output must be recorded with
+    /// [`Self::record_output`] before the next call.
     ///
     /// A call that makes no progress is retried instead of being taken as a request for
     /// more input or as the end of the stream: the multithreaded encoder returns without
@@ -274,7 +284,9 @@ impl EncoderSession {
         };
 
         let input = &self.input[self.consumed..self.pending_len];
-        let progress = self.encoder.process(input, &mut self.output, action)?;
+        let output = &mut self.output[self.buffered..];
+        let progress = self.encoder.process(input, output, action)?;
+        self.buffered += progress.bytes_written;
         self.consumed += progress.bytes_read;
         self.total_in += progress.bytes_read as u64;
 
@@ -293,7 +305,12 @@ impl EncoderSession {
             }
             _ => EncodeAction::Continue,
         };
-        Ok(EncodeOutcome::new(progress.bytes_written, next))
+        let returned = match next {
+            EncodeAction::Flushed | EncodeAction::Finished => self.buffered,
+            _ if self.buffered == self.output.len() => self.buffered,
+            _ => 0,
+        };
+        Ok(EncodeOutcome::new(returned, next))
     }
 
     /// Returns the buffer that the next read should fill.
@@ -336,14 +353,15 @@ impl EncoderSession {
         Ok(())
     }
 
-    /// Returns the output bytes produced by the last encoder step.
+    /// Returns the output bytes returned by the last encoder step.
     pub fn output_chunk(&self, written: usize) -> &[u8] {
         &self.output[..written]
     }
 
-    /// Records bytes successfully written by the wrapper.
+    /// Records the output returned by the last encoder step as written by the wrapper.
     pub fn record_output(&mut self, written: usize) {
         self.total_out += written as u64;
+        self.buffered = self.buffered.saturating_sub(written);
     }
 
     /// Builds the final stream summary.
@@ -354,13 +372,16 @@ impl EncoderSession {
     /// Returns the input the encoder has processed and the output it has produced so far,
     /// like upstream `xz` shows in its progress indicator with `lzma_get_progress()`.
     ///
-    /// This differs from [`Self::summary`] only with the multi-threaded encoder, whose
-    /// threads compress the input after it has been consumed and whose output is returned
-    /// after it has been produced. Output that has been returned but not recorded with
-    /// [`Self::record_output`] yet doesn't count.
+    /// Unlike [`Self::summary`], this counts the output that hasn't been recorded with
+    /// [`Self::record_output`] yet, and with the multi-threaded encoder, the input and output
+    /// of its threads, which compress the input after it has been consumed and whose output
+    /// is returned after it has been produced.
     pub fn progress(&mut self) -> StreamSummary {
         let (progress_in, unreturned_out) = self.encoder.progress();
-        StreamSummary::new(progress_in, self.total_out + unreturned_out)
+        StreamSummary::new(
+            progress_in,
+            self.total_out + self.buffered as u64 + unreturned_out,
+        )
     }
 }
 

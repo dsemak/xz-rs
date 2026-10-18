@@ -465,7 +465,7 @@ pub enum Error {
         source: IoErrorNoCode,
     },
 
-    /// Buffered data could not be written to the output file
+    /// Data could not be written to the output file
     #[error("Write error: {source}")]
     WriteOutputFile {
         /// Path to the output file

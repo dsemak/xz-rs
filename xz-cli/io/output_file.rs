@@ -5,7 +5,7 @@ use std::io;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use crate::config::{CliConfig, DEFAULT_BUFFER_SIZE};
+use crate::config::CliConfig;
 use crate::error::{
     DiagnosticCause, Error, FileFailure, IoErrorNoCode, Result, Warning, WarningSink,
 };
@@ -60,7 +60,7 @@ impl OutputFile {
         let writer = if sparse {
             OutputFileWriter::Sparse(SparseFileWriter::new(file))
         } else {
-            OutputFileWriter::Buffered(io::BufWriter::with_capacity(DEFAULT_BUFFER_SIZE, file))
+            OutputFileWriter::Plain(file)
         };
 
         Ok(Self {
@@ -73,7 +73,7 @@ impl OutputFile {
 
     /// Completes the output file after all data has been written to it.
     ///
-    /// Mirrors `io_close()` from upstream xz: buffered data is written out, the attributes
+    /// Mirrors `io_close()` from upstream xz: pending data is written out, the attributes
     /// of the input are copied, the file and its directory are synchronized if requested and
     /// the file is closed. The input must not be removed unless this succeeds, so if any step
     /// fails the output file is removed, since its contents cannot be trusted.
@@ -135,7 +135,7 @@ impl OutputFile {
         } = self;
 
         // Close the files before removing the output; there is no point in writing out
-        // buffered data that is going to be removed.
+        // pending data that is going to be removed.
         writer.discard();
         drop(directory);
 
@@ -153,14 +153,14 @@ impl OutputFile {
         }
     }
 
-    /// Opens the existing file `path` like [`OutputFile::create`] would create it, but only
-    /// for reading, so that writing to it fails.
+    /// Opens the existing file `path` like [`OutputFile::create`] would create sparse output,
+    /// but only for reading, so that writing to it fails.
     #[cfg(test)]
     pub(crate) fn open_read_only_for_test(path: &Path) -> Self {
         let file = File::open(path).unwrap();
         Self {
             created: CreatedFile::new(path, FileIdentity::of(&file), false),
-            writer: OutputFileWriter::Buffered(io::BufWriter::new(file)),
+            writer: OutputFileWriter::Sparse(SparseFileWriter::new(file)),
             directory: None,
             write_error: None,
         }
@@ -361,27 +361,30 @@ fn dev_ino(metadata: &Metadata) -> (u64, u64) {
     (metadata.dev(), metadata.ino())
 }
 
-/// Buffered writer for an output file that gives the file back once the output is complete.
+/// Writer for an output file that gives the file back once the output is complete.
+///
+/// Like upstream, each write reaches the file before it returns, so that the progress
+/// indicator counts no output that a write error would lose.
 enum OutputFileWriter {
     /// Writes all data as is.
-    Buffered(io::BufWriter<File>),
+    Plain(File),
     /// Turns long runs of zeros into holes.
     Sparse(SparseFileWriter),
 }
 
 impl OutputFileWriter {
-    /// Writes out all buffered data and returns the file.
+    /// Writes out all pending data and returns the file.
     fn into_file(self) -> io::Result<File> {
         match self {
-            Self::Buffered(writer) => writer.into_inner().map_err(io::IntoInnerError::into_error),
+            Self::Plain(file) => Ok(file),
             Self::Sparse(writer) => writer.into_inner(),
         }
     }
 
-    /// Closes the file without writing out buffered data.
+    /// Closes the file without writing out pending data.
     fn discard(self) {
         match self {
-            Self::Buffered(writer) => drop(writer.into_parts()),
+            Self::Plain(file) => drop(file),
             Self::Sparse(writer) => writer.discard(),
         }
     }
@@ -390,21 +393,21 @@ impl OutputFileWriter {
 impl Write for OutputFileWriter {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         match self {
-            Self::Buffered(writer) => writer.write(buf),
+            Self::Plain(file) => file.write(buf),
             Self::Sparse(writer) => writer.write(buf),
         }
     }
 
     fn write_all(&mut self, buf: &[u8]) -> io::Result<()> {
         match self {
-            Self::Buffered(writer) => writer.write_all(buf),
+            Self::Plain(file) => file.write_all(buf),
             Self::Sparse(writer) => writer.write_all(buf),
         }
     }
 
     fn flush(&mut self) -> io::Result<()> {
         match self {
-            Self::Buffered(writer) => writer.flush(),
+            Self::Plain(file) => file.flush(),
             Self::Sparse(writer) => writer.flush(),
         }
     }
@@ -656,9 +659,10 @@ mod tests {
         let path = dir.path().join("out");
         std::fs::write(&path, b"").unwrap();
 
-        // Writing the buffered data fails because the file is open only for reading.
+        // Writing out the zeros that the sparse output keeps pending fails because the file
+        // is open only for reading.
         let mut output = OutputFile::open_read_only_for_test(&path);
-        output.write_all(b"data").unwrap();
+        output.write_all(&[0; 4]).unwrap();
 
         let mut warnings = Vec::new();
         let failure = match output.finish(&metadata, &mut warnings) {
@@ -710,8 +714,8 @@ mod tests {
         assert!(failure.warnings.is_empty(), "{:?}", failure.warnings);
         assert!(!path.exists());
 
-        // Writing more than the buffer holds fails right away because the file is open only
-        // for reading.
+        // Writing data other than zeros fails right away because the file is open only for
+        // reading.
         std::fs::write(&path, b"").unwrap();
         let mut output = OutputFile::open_read_only_for_test(&path);
         assert!(output.write_all(&[1; 1024 * 1024]).is_err());
