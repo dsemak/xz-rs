@@ -12,7 +12,7 @@ add_test!(system_xz_lzma_to_our_unlzma, async {
     let lzma_path = fixture.lzma_path(FILE_NAME);
 
     let Some(system_out) = fixture
-        .run_system("xz", &["--format=lzma", "-k", &file_path])
+        .run_upstream("xz", &["--format=lzma", "-k", &file_path])
         .await
     else {
         return;

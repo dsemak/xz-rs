@@ -144,7 +144,10 @@ add_test!(attributes_match_upstream, async {
 
     let output = fixture.run_cargo("xz", &[&fixture.path("ours")]).await;
     assert!(output.status.success(), "xz failed: {}", output.stderr);
-    let Some(upstream) = fixture.run_system("xz", &[&fixture.path("upstream")]).await else {
+    let Some(upstream) = fixture
+        .run_upstream("xz", &[&fixture.path("upstream")])
+        .await
+    else {
         return;
     };
     assert!(

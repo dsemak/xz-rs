@@ -294,7 +294,7 @@ add_test!(
         fixture.remove_file("text");
 
         let xz = BinaryType::cargo("xz").get_path();
-        let upstream = find_upstream_binary("xz").await;
+        let upstream = find_upstream_binary("xz");
         let decompressing = "text.xz: 96.9 %, 1939 B / 104.0 KiB = 0.018";
         let compressing = "random: 71.3 %, 208.0 KiB / 344.0 KiB = 0.605";
         for (options, name, limit, output, statistics) in [

@@ -208,19 +208,19 @@ fn cpucores_has_no_method_where_tuklib_detects_the_os_or_none_exists() {
 
 #[test]
 fn arm64_crc32_detection_matches_upstream_probes() {
-    assert_eq!(android().arm64_crc32_detection(), Some("HAVE_GETAUXVAL"));
+    let getauxval: &[&str] = &["HAVE_GETAUXVAL", "HAVE_HWCAP_CRC32"];
+    assert_eq!(android().arm64_crc32_detection(), getauxval);
     assert_eq!(
         target("linux", "unknown", "aarch64", "unix").arm64_crc32_detection(),
-        Some("HAVE_GETAUXVAL")
+        getauxval
     );
     assert_eq!(
         target("freebsd", "unknown", "aarch64", "unix").arm64_crc32_detection(),
-        Some("HAVE_ELF_AUX_INFO")
+        ["HAVE_ELF_AUX_INFO"]
     );
-    assert_eq!(macos().arm64_crc32_detection(), Some("HAVE_SYSCTLBYNAME"));
-    assert_eq!(windows().arm64_crc32_detection(), None);
-    assert_eq!(
-        target("openbsd", "unknown", "aarch64", "unix").arm64_crc32_detection(),
-        None
-    );
+    assert_eq!(macos().arm64_crc32_detection(), ["HAVE_SYSCTLBYNAME"]);
+    assert!(windows().arm64_crc32_detection().is_empty());
+    assert!(target("openbsd", "unknown", "aarch64", "unix")
+        .arm64_crc32_detection()
+        .is_empty());
 }

@@ -431,10 +431,6 @@ add_test!(first_invalid_option_is_reported, async {
     }
 });
 
-/// First upstream release that masks non-printable characters in the filter chain string
-/// of an error in `--filters`, which earlier ones print as is.
-const MASKED_FILTER_CHAIN_VERSION: (u32, u32, u32) = (5, 8, 4);
-
 // Like upstream since 5.8.4, non-printable characters in a filter chain string with an
 // error are printed as question marks, so that a newline does not split the string over
 // lines.
@@ -455,13 +451,7 @@ add_test!(filter_chain_string_masks_nonprint, async {
     for &(option, message) in cases {
         let mut fixture = Fixture::with_file("unused", b"");
         let output = fixture
-            .run_cargo_like_upstream_since(
-                "xz",
-                &["-c", option],
-                b"data",
-                &[],
-                MASKED_FILTER_CHAIN_VERSION,
-            )
+            .run_cargo_like_upstream("xz", &["-c", option], b"data")
             .await;
         assert_eq!(output.status.code(), Some(1), "{option:?}");
         assert_eq!(output.stderr, message, "{option:?}");

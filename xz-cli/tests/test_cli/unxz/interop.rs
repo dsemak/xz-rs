@@ -13,7 +13,7 @@ add_test!(decompress_system_files, async {
     let compressed_path = fixture.compressed_path(FILE_NAME);
 
     // Compress with system xz if available
-    if let Some(output) = fixture.run_system("xz", &[&file_path]).await {
+    if let Some(output) = fixture.run_upstream("xz", &[&file_path]).await {
         assert!(output.status.success());
 
         // Decompress with our unxz
@@ -39,7 +39,7 @@ add_test!(system_decompress_our_files, async {
     assert!(output.status.success());
 
     // Decompress with system unxz if available
-    if let Some(output) = fixture.run_system("unxz", &[&compressed_path]).await {
+    if let Some(output) = fixture.run_upstream("unxz", &[&compressed_path]).await {
         assert!(output.status.success());
 
         fixture.assert_files(&[FILE_NAME], &[data]);
@@ -57,7 +57,7 @@ add_test!(stdout_cross_compatibility, async {
     let compressed_path = fixture.compressed_path(FILE_NAME);
 
     // Compress with system xz if available
-    if let Some(output) = fixture.run_system("xz", &["-k", &file_path]).await {
+    if let Some(output) = fixture.run_upstream("xz", &["-k", &file_path]).await {
         assert!(output.status.success());
 
         // Decompress to stdout with our unxz
@@ -81,7 +81,7 @@ add_test!(different_levels_compatibility, async {
 
         // Compress with system xz at specific level if available
         if let Some(output) = fixture
-            .run_system("xz", &[&format!("-{level}"), &file_path])
+            .run_upstream("xz", &[&format!("-{level}"), &file_path])
             .await
         {
             assert!(
@@ -112,7 +112,7 @@ add_test!(extreme_compression_compatibility, async {
     let compressed_path = fixture.compressed_path(FILE_NAME);
 
     // Compress with system xz using extreme mode if available
-    if let Some(output) = fixture.run_system("xz", &["-e", "-9", &file_path]).await {
+    if let Some(output) = fixture.run_upstream("xz", &["-e", "-9", &file_path]).await {
         assert!(output.status.success());
 
         // Decompress with our unxz
@@ -134,7 +134,7 @@ add_test!(large_file_compatibility, async {
     let compressed_path = fixture.compressed_path(FILE_NAME);
 
     // Compress with system xz if available
-    if let Some(output) = fixture.run_system("xz", &[&file_path]).await {
+    if let Some(output) = fixture.run_upstream("xz", &[&file_path]).await {
         assert!(output.status.success());
 
         // Decompress with our unxz
@@ -159,7 +159,7 @@ add_test!(bidirectional_keep_compatibility, async {
     let compressed_path_2 = fixture.compressed_path(FILE_NAME_2);
 
     // Compress with system xz if available
-    if let Some(output) = fixture.run_system("xz", &["-k", &file_path_1]).await {
+    if let Some(output) = fixture.run_upstream("xz", &["-k", &file_path_1]).await {
         assert!(output.status.success());
 
         // Decompress with our unxz with keep
@@ -176,7 +176,7 @@ add_test!(bidirectional_keep_compatibility, async {
 
         // Decompress with system unxz if available
         if let Some(output) = fixture
-            .run_system("unxz", &["-k", "-f", &compressed_path_2])
+            .run_upstream("unxz", &["-k", "-f", &compressed_path_2])
             .await
         {
             assert!(output.status.success());
@@ -199,7 +199,7 @@ add_test!(format_compatibility, async {
         let compressed_path = fixture.compressed_path(file_name);
 
         // Compress with system xz if available
-        if let Some(output) = fixture.run_system("xz", &[&file_path]).await {
+        if let Some(output) = fixture.run_upstream("xz", &[&file_path]).await {
             assert!(output.status.success(), "System xz failed for {file_name}");
 
             // Decompress with our unxz
@@ -222,7 +222,7 @@ add_test!(test_integrity_compatibility, async {
     let compressed_path = fixture.compressed_path(FILE_NAME);
 
     // Compress with system xz if available
-    if let Some(output) = fixture.run_system("xz", &[&file_path]).await {
+    if let Some(output) = fixture.run_upstream("xz", &[&file_path]).await {
         assert!(output.status.success());
 
         // Test integrity with our unxz

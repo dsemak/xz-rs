@@ -4,7 +4,7 @@
 //! thousands separators. If upstream `xz` is installed, the output is also compared with it.
 
 use crate::add_test;
-use crate::common::{Fixture, Vector, UPSTREAM_MIN_VERSION};
+use crate::common::{Fixture, Vector};
 
 /// Creates a fixture with the bundled test vectors `names`.
 fn fixture_with(names: &[&str]) -> Fixture {
@@ -20,17 +20,6 @@ async fn run_list(
     options: &[&str],
     names: &[&str],
 ) -> (Option<i32>, String, String) {
-    run_list_since(fixture, options, names, UPSTREAM_MIN_VERSION).await
-}
-
-/// Like [`run_list`], but compares with upstream only if release `min_version` or a later
-/// one is installed.
-async fn run_list_since(
-    fixture: &mut Fixture,
-    options: &[&str],
-    names: &[&str],
-    min_version: (u32, u32, u32),
-) -> (Option<i32>, String, String) {
     let paths: Vec<String> = names.iter().map(|name| fixture.path(name)).collect();
     let args: Vec<&str> = options
         .iter()
@@ -38,7 +27,7 @@ async fn run_list_since(
         .chain(paths.iter().map(String::as_str))
         .collect();
     let output = fixture
-        .run_cargo_like_upstream_since("xz", &args, b"", &[("LC_ALL", "C")], min_version)
+        .run_cargo_like_upstream_with_env("xz", &args, b"", &[("LC_ALL", "C")])
         .await;
     let dir = format!("{}/", fixture.root_dir_path().display());
     (
@@ -599,10 +588,6 @@ add_test!(list_shows_totals_beyond_vli_max, async {
     );
 });
 
-/// First upstream release in which a total that doesn't fit in 64 bits is an error, which
-/// earlier ones let wrap around.
-const TOTALS_OVERFLOW_VERSION: (u32, u32, u32) = (5, 8, 4);
-
 // Like upstream since 5.8.4, a total that doesn't fit in 64 bits is a fatal error after the
 // file that makes it overflow has been listed: no more files are listed, and no totals are
 // written.
@@ -612,13 +597,7 @@ add_test!(list_fails_when_totals_overflow, async {
     let diagnostics =
         "xz: Error: The total compressed or uncompressed size of the files is too large\n";
 
-    let (code, stdout, stderr) = run_list_since(
-        &mut fixture,
-        &["--robot", "-l"],
-        &names,
-        TOTALS_OVERFLOW_VERSION,
-    )
-    .await;
+    let (code, stdout, stderr) = run_list(&mut fixture, &["--robot", "-l"], &names).await;
     assert_eq!(code, Some(1));
     assert_eq!(stderr, diagnostics);
     assert_eq!(
@@ -633,8 +612,7 @@ add_test!(list_fails_when_totals_overflow, async {
         )
     );
 
-    let (code, stdout, stderr) =
-        run_list_since(&mut fixture, &["-l"], &names, TOTALS_OVERFLOW_VERSION).await;
+    let (code, stdout, stderr) = run_list(&mut fixture, &["-l"], &names).await;
     assert_eq!(code, Some(1));
     assert_eq!(stderr, diagnostics);
     assert_eq!(
@@ -647,3 +625,24 @@ add_test!(list_fails_when_totals_overflow, async {
         )
     );
 });
+
+// Like upstream since 5.8.4, listing the upstream test file whose Index claims a third of
+// the 64-bit range three times is an error rather than showing totals that wrapped around.
+add_test!(
+    list_fails_when_totals_of_upstream_test_file_overflow,
+    async {
+        let name = "bad-1-index-huge-uncomp.xz";
+        let mut fixture = fixture_with(&[name]);
+
+        let (code, stdout, stderr) =
+            run_list(&mut fixture, &["--robot", "-l"], &[name, name, name]).await;
+        assert_eq!(code, Some(1));
+        assert_eq!(
+            stderr,
+            "xz: Error: The total compressed or uncompressed size of the files is too large\n"
+        );
+        let file = "name\tbad-1-index-huge-uncomp.xz\n\
+                file\t1\t1\t72\t6148914691236517206\t0.000\tNone\t0\n";
+        assert_eq!(stdout, file.repeat(3));
+    }
+);

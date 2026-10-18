@@ -551,7 +551,7 @@ fn configure_cpu_features(build: &mut cc::Build, target: &Target) {
             build.define("HAVE___BUILTIN_ASSUME_ALIGNED", "1");
             build.define("HAVE_ARM64_CRC32", "1");
 
-            if let Some(detection) = target.arm64_crc32_detection() {
+            for detection in target.arm64_crc32_detection() {
                 build.define(detection, "1");
             }
         }
@@ -767,6 +767,17 @@ fn ensure_version_safe(version: &Version, allow_unsafe: bool, origin: &str) -> R
         }
     };
 
+    // Check for CVE-2024-3094 (backdoored releases) first, since these
+    // releases are also covered by the ranges below
+    let bad_2024_a = Version::new(5, 6, 0, Stability::Stable);
+    let bad_2024_b = Version::new(5, 6, 1, Stability::Stable);
+    if version == &bad_2024_a || version == &bad_2024_b {
+        return report(
+            "CVE-2024-3094",
+            "5.6.0/5.6.1 release artifacts were backdoored; do not use these builds",
+        );
+    }
+
     // Check for CVE-2025-31115 (multi-threaded decoder use-after-free)
     let cve_2025_start = Version::new(5, 3, 3, Stability::Alpha);
     let cve_2025_fixed = Version::new(5, 8, 1, Stability::Stable);
@@ -777,13 +788,24 @@ fn ensure_version_safe(version: &Version, allow_unsafe: bool, origin: &str) -> R
         );
     }
 
-    // Check for CVE-2024-3094 (backdoored releases)
-    let bad_2024_a = Version::new(5, 6, 0, Stability::Stable);
-    let bad_2024_b = Version::new(5, 6, 1, Stability::Stable);
-    if version == &bad_2024_a || version == &bad_2024_b {
+    // Check for CVE-2026-34743 (lzma_index_append() buffer overflow)
+    let cve_2026_start = Version::new(5, 0, 0, Stability::Stable);
+    let cve_2026_fixed = Version::new(5, 8, 3, Stability::Stable);
+    if version >= &cve_2026_start && version < &cve_2026_fixed {
         return report(
-            "CVE-2024-3094",
-            "5.6.0/5.6.1 release artifacts were backdoored; do not use these builds",
+            "CVE-2026-34743",
+            "lzma_index_append() buffer overflow after decoding an empty Index; upgrade to >= 5.8.3 or apply upstream patch",
+        );
+    }
+
+    // Check for GHSA-5qpq-xqfv-j9pg (invalid memory access when a decoder is
+    // reinitialized after a memory allocation failure)
+    let ghsa_5qpq_start = Version::new(5, 0, 0, Stability::Stable);
+    let ghsa_5qpq_fixed = Version::new(5, 8, 4, Stability::Stable);
+    if version >= &ghsa_5qpq_start && version < &ghsa_5qpq_fixed {
+        return report(
+            "GHSA-5qpq-xqfv-j9pg",
+            ".lzma/.lz/auto/MicroLZMA decoder reinitialization after an allocation failure accesses invalid memory; upgrade to >= 5.8.4 or apply upstream patch",
         );
     }
 

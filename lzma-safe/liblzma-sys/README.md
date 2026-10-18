@@ -66,6 +66,11 @@ scripts of dependent crates.
 Tracked CVEs
 ------------
 
+- **GHSA-5qpq-xqfv-j9pg** – invalid memory access when the `.lzma`, `.lz`,
+  automatic or MicroLZMA decoder is reinitialized after a memory allocation
+  failure, in 5.0.0 through 5.8.3; fixed in 5.8.4 / backports.
+- **CVE-2026-34743** – `lzma_index_append()` buffer overflow after decoding an
+  Index without Records, in 5.0.0 through 5.8.2; fixed in 5.8.3 / backports.
 - **CVE-2025-31115** – multithreaded decoder use-after-free in 5.3.3alpha through
   5.8.0; fixed in 5.8.1 / backports.
 - **CVE-2024-3094** – supply-chain backdoor in the 5.6.0/5.6.1 release tarballs.
@@ -108,7 +113,7 @@ Updating XZ Utils
 -----------------
 
 1. Decide which upstream git tag or commit to use.
-2. Run `./scripts/update-vendored.sh --tag v5.8.1` (or `--commit <sha>`).
+2. Run `./scripts/update-vendored.sh --tag v5.8.4` (or `--commit <sha>`).
 3. Inspect the diff (vendored sources, bindings, `Cargo.toml`).
 4. Update the top-level workspace crates if desired, then run
    `./scripts/check-builds.sh` for sanity.

@@ -19,7 +19,7 @@ add_test!(our_lzma_to_system_xz, async {
 
     fixture.remove_file(FILE_NAME);
 
-    let Some(system_out) = fixture.run_system("xz", &["-d", &lzma_path]).await else {
+    let Some(system_out) = fixture.run_upstream("xz", &["-d", &lzma_path]).await else {
         return;
     };
     assert!(
@@ -71,7 +71,7 @@ add_test!(lzma1_interop_matrix, async {
 
         fixture.remove_file(FILE_NAME);
 
-        let Some(system_out) = fixture.run_system("xz", &["-d", &lzma_path]).await else {
+        let Some(system_out) = fixture.run_upstream("xz", &["-d", &lzma_path]).await else {
             continue;
         };
         assert!(
@@ -88,7 +88,7 @@ add_test!(lzma1_interop_matrix, async {
 
         let lzma1_arg = format!("--lzma1={opts}");
         let Some(system_out) = fixture
-            .run_system("xz", &["--format=lzma", &lzma1_arg, "-k", &file_path])
+            .run_upstream("xz", &["--format=lzma", &lzma1_arg, "-k", &file_path])
             .await
         else {
             continue;
@@ -122,7 +122,7 @@ add_test!(decompress_system_xz, async {
     let compressed_path = fixture.compressed_path(FILE_NAME);
 
     // Compress with system xz if available
-    if let Some(output) = fixture.run_system("xz", &["--keep", &file_path]).await {
+    if let Some(output) = fixture.run_upstream("xz", &["--keep", &file_path]).await {
         assert!(output.status.success());
 
         fixture.remove_file(FILE_NAME);
@@ -152,7 +152,7 @@ add_test!(system_decompress_our_xz, async {
     fixture.remove_file(FILE_NAME);
 
     // Decompress with system xz if available
-    if let Some(output) = fixture.run_system("xz", &["-d", &compressed_path]).await {
+    if let Some(output) = fixture.run_upstream("xz", &["-d", &compressed_path]).await {
         assert!(output.status.success());
 
         fixture.assert_files(&[FILE_NAME], &[data]);
@@ -173,7 +173,7 @@ add_test!(bidirectional_compatibility, async {
     let compressed_path_2 = fixture.compressed_path(FILE_NAME_2);
 
     // Try to compress with system xz
-    if let Some(output) = fixture.run_system("xz", &["--keep", &file_path_1]).await {
+    if let Some(output) = fixture.run_upstream("xz", &["--keep", &file_path_1]).await {
         assert!(output.status.success());
 
         // Decompress with our xz using stdout
@@ -189,7 +189,7 @@ add_test!(bidirectional_compatibility, async {
 
         // Decompress with system xz using stdout
         if let Some(output) = fixture
-            .run_system("xz", &["--decompress", "--stdout", &compressed_path_2])
+            .run_upstream("xz", &["--decompress", "--stdout", &compressed_path_2])
             .await
         {
             assert!(output.status.success());
@@ -222,7 +222,7 @@ add_test!(system_compatibility_levels, async {
         fixture.remove_file(FILE_NAME);
 
         // Decompress with system xz if available
-        if let Some(output) = fixture.run_system("xz", &["-d", &compressed_path]).await {
+        if let Some(output) = fixture.run_upstream("xz", &["-d", &compressed_path]).await {
             assert!(
                 output.status.success(),
                 "System decompression of level {level} failed"
@@ -246,7 +246,7 @@ add_test!(system_format_compatibility, async {
         let compressed_path = fixture.compressed_path(file_name);
 
         // Compress with system xz if available
-        if let Some(output) = fixture.run_system("xz", &["--keep", &file_path]).await {
+        if let Some(output) = fixture.run_upstream("xz", &["--keep", &file_path]).await {
             assert!(output.status.success(), "System xz failed for {file_name}");
 
             fixture.remove_file(file_name);
@@ -280,7 +280,7 @@ add_test!(large_file_backward_compat, async {
     fixture.remove_file(FILE_NAME);
 
     // Decompress with system xz if available
-    if let Some(output) = fixture.run_system("xz", &["-d", &compressed_path]).await {
+    if let Some(output) = fixture.run_upstream("xz", &["-d", &compressed_path]).await {
         assert!(output.status.success());
 
         fixture.assert_files(&[FILE_NAME], &[&data]);
@@ -301,7 +301,7 @@ add_test!(stdout_compatibility, async {
     assert!(our_output.status.success());
 
     // Compress with system xz to stdout if available
-    if let Some(system_output) = fixture.run_system("xz", &["--stdout", &file_path]).await {
+    if let Some(system_output) = fixture.run_upstream("xz", &["--stdout", &file_path]).await {
         assert!(system_output.status.success());
 
         // Both compressed outputs should decompress to the same data

@@ -19,6 +19,10 @@ const MIB: u32 = 1 << 20;
 /// upstream's `--enable-assume-ram` configure option.
 const ASSUME_RAM: u64 = 128 << 20;
 
+/// Amount of memory that upstream `xz` keeps free below a resource limit for itself, the
+/// allocation overhead and, in the address space, the code.
+const RESOURCE_LIMIT_MARGIN: u64 = 64 << 20;
+
 /// A change made to the compression settings to keep the memory usage of the encoder within
 /// the limit set with [`CompressionOptions::with_memlimit`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -398,7 +402,8 @@ pub fn total_ram() -> u64 {
 }
 
 /// Returns the default memory usage limit of multi-threaded coding, a quarter of the
-/// physical memory (see [`total_ram`]) like in upstream `xz`.
+/// physical memory (see [`total_ram`]) like in upstream `xz`, lowered to stay within the
+/// resource limits of the process on Unix like since XZ Utils 5.8.2.
 ///
 /// Upstream uses it as the limit of the multi-threaded encoder with an automatic number of
 /// threads and as the default of `--memlimit-mt-decompress`, the soft limit of the
@@ -406,7 +411,7 @@ pub fn total_ram() -> u64 {
 ///
 /// [`DecompressionOptions::with_memlimit`]: super::DecompressionOptions::with_memlimit
 pub fn default_mt_memlimit() -> u64 {
-    let limit = total_ram() / 4;
+    let limit = fit_to_resource_limits(total_ram() / 4, &resource_limits());
 
     // A too high value may make a 32-bit process run out of address space.
     if cfg!(target_pointer_width = "32") {
@@ -414,6 +419,74 @@ pub fn default_mt_memlimit() -> u64 {
     } else {
         limit
     }
+}
+
+/// Lowers `limit` so that it stays [`RESOURCE_LIMIT_MARGIN`] below each of the resource
+/// limits `resource_limits`, like upstream `xz`.
+///
+/// Exceeding a resource limit makes memory allocations fail, which makes liblzma fail
+/// instead of using fewer threads. A resource limit that leaves no room at all lowers the
+/// limit to one byte rather than to zero, which `--info-memory` treats specially.
+fn fit_to_resource_limits(limit: u64, resource_limits: &[u64]) -> u64 {
+    resource_limits
+        .iter()
+        .fold(limit, |limit, &resource_limit| {
+            let available = if resource_limit > RESOURCE_LIMIT_MARGIN {
+                resource_limit - RESOURCE_LIMIT_MARGIN
+            } else {
+                1
+            };
+            limit.min(available)
+        })
+}
+
+/// Returns the soft limits of the data segment and the address space of the process that
+/// are set, which upstream `xz` takes into account in the default memory usage limit of
+/// multi-threaded coding (see [`default_mt_memlimit`]).
+///
+/// Upstream also checks `RLIMIT_VMEM` where it differs from `RLIMIT_AS`, but on all the
+/// platforms that define it, it is the same limit. OpenBSD has no `RLIMIT_AS`.
+#[cfg(unix)]
+// `rlim_t` is `u64` only on some platforms: it is `u32` on 32-bit Linux and `i64` on FreeBSD.
+#[allow(clippy::unnecessary_cast)]
+fn resource_limits() -> Vec<u64> {
+    let resources = [
+        libc::RLIMIT_DATA,
+        #[cfg(not(target_os = "openbsd"))]
+        libc::RLIMIT_AS,
+    ];
+
+    // `RLIM_SAVED_CUR` and `RLIM_SAVED_MAX` mean that the limit doesn't fit in `rlim_t`,
+    // which is no limit for us. They differ from `RLIM_INFINITY` only on AIX.
+    let unlimited = [
+        libc::RLIM_INFINITY,
+        #[cfg(target_os = "aix")]
+        libc::RLIM_SAVED_CUR,
+        #[cfg(target_os = "aix")]
+        libc::RLIM_SAVED_MAX,
+    ];
+
+    resources
+        .into_iter()
+        .filter_map(|resource| {
+            let mut rlimit = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            // SAFETY: `rlimit` is valid for writing.
+            let result = unsafe { libc::getrlimit(resource, &mut rlimit) };
+            // A limit that is set is never negative, even on FreeBSD, where `rlim_t` is
+            // signed.
+            (result == 0 && !unlimited.contains(&rlimit.rlim_cur)).then_some(rlimit.rlim_cur as u64)
+        })
+        .collect()
+}
+
+/// Returns the resource limits of the process that upstream `xz` takes into account,
+/// none outside Unix.
+#[cfg(not(unix))]
+fn resource_limits() -> Vec<u64> {
+    Vec::new()
 }
 
 /// Reduces the dictionary size of the LZMA1 or LZMA2 filter in the filter chain `chain`,
@@ -817,6 +890,33 @@ mod tests {
                 })
             ))
         );
+    }
+
+    /// Like upstream, the default limit of multi-threaded coding stays 64 MiB below each
+    /// resource limit, but never drops to zero.
+    #[test]
+    fn default_limit_fits_resource_limits() {
+        const GIB: u64 = 1 << 30;
+        assert_eq!(fit_to_resource_limits(4 * GIB, &[]), 4 * GIB);
+        assert_eq!(fit_to_resource_limits(4 * GIB, &[8 * GIB]), 4 * GIB);
+        assert_eq!(
+            fit_to_resource_limits(4 * GIB, &[4 * GIB + RESOURCE_LIMIT_MARGIN]),
+            4 * GIB
+        );
+        assert_eq!(
+            fit_to_resource_limits(4 * GIB, &[GIB]),
+            GIB - RESOURCE_LIMIT_MARGIN
+        );
+        assert_eq!(
+            fit_to_resource_limits(4 * GIB, &[2 * GIB, GIB, 3 * GIB]),
+            GIB - RESOURCE_LIMIT_MARGIN
+        );
+        assert_eq!(
+            fit_to_resource_limits(4 * GIB, &[RESOURCE_LIMIT_MARGIN + 1]),
+            1
+        );
+        assert_eq!(fit_to_resource_limits(4 * GIB, &[RESOURCE_LIMIT_MARGIN]), 1);
+        assert_eq!(fit_to_resource_limits(4 * GIB, &[0]), 1);
     }
 
     /// Returns the LZMA2 filter with the options of `level` and the dictionary size `dict`.

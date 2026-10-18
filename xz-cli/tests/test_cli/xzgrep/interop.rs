@@ -14,7 +14,7 @@ add_test!(system_xzgrep_matches_output_when_available, async {
     let file_xz = fixture.compressed_path(FILE);
 
     let ours = fixture.run_cargo("xzgrep", &["beta", &file_xz]).await;
-    if let Some(sys) = fixture.run_system("xzgrep", &["beta", &file_xz]).await {
+    if let Some(sys) = fixture.run_upstream("xzgrep", &["beta", &file_xz]).await {
         assert!(ours.status.code() == sys.status.code());
         assert!(ours.stdout_raw == sys.stdout_raw);
     }

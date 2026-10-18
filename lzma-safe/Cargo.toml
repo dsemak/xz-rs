@@ -1,6 +1,6 @@
 [package]
 name = "lzma-safe"
-version = "0.1.1+xz.5.8.1"
+version = "0.1.1+xz.5.8.4"
 edition.workspace = true
 authors.workspace = true
 license.workspace = true

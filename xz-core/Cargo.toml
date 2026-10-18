@@ -18,6 +18,9 @@ async = ["dep:tokio"]
 lzma-safe = { path = "../lzma-safe" }
 tokio = { workspace = true, optional = true }
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 
 [package.metadata.docs.rs]

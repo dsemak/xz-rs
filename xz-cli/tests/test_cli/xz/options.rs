@@ -6,6 +6,7 @@
 use crate::add_test;
 use crate::common::{
     find_upstream_binary, strip_program_names, BinaryType, Fixture, Output, Vector,
+    UPSTREAM_VERSION,
 };
 
 /// Uncompressed contents of the test file.
@@ -87,7 +88,7 @@ async fn check(
     );
     assert_eq!(output.stderr, expected.2.replace("{}", &dir), "{what}");
 
-    if let Some(path) = find_upstream_binary(program).await {
+    if let Some(path) = find_upstream_binary(program) {
         let upstream = fixture
             .run_with_stdin_raw_env(BinaryType::system(program), &args, NOTHING, env)
             .await;
@@ -228,7 +229,7 @@ add_test!(lzip_format_decompresses_to_files, async {
     let expected: &[u8] = b"Hello\nWorld!\n";
     let vector = Vector::bundled("good-1-v1.lz");
     let mut binaries = vec![BinaryType::cargo("xz")];
-    if find_upstream_binary("xz").await.is_some() {
+    if find_upstream_binary("xz").is_some() {
         binaries.push(BinaryType::system("xz"));
     }
     for binary in binaries {
@@ -526,6 +527,37 @@ add_test!(info_memory_shows_limits_like_upstream, async {
     );
 });
 
+// The vendored liblzma is that of the reference release of upstream XZ Utils, and a system
+// liblzma is only used if it isn't older, so `--robot --version` reports at least that
+// release as the version of both `xz` and liblzma.
+add_test!(robot_version_is_at_least_reference_release, async {
+    let mut parts = UPSTREAM_VERSION
+        .split('.')
+        .map(|part| part.parse::<u32>().unwrap());
+    let (major, minor, patch) = (
+        parts.next().unwrap(),
+        parts.next().unwrap(),
+        parts.next().unwrap(),
+    );
+    // The `LZMA_VERSION` format of a stable release: `MMMmmmmpps` with stability 2.
+    let reference = major * 10_000_000 + minor * 10_000 + patch * 10 + 2;
+
+    let mut fixture = Fixture::with_file("unused", b"");
+    let output = fixture.run_cargo("xz", &["--robot", "--version"]).await;
+    assert_eq!(output.status.code(), Some(0), "{}", output.stderr);
+    let lines: Vec<&str> = output.stdout.lines().collect();
+    assert_eq!(lines.len(), 2, "{}", output.stdout);
+    for (line, name) in lines.iter().zip(["XZ_VERSION", "LIBLZMA_VERSION"]) {
+        let (key, version) = line.split_once('=').unwrap();
+        assert_eq!(key, name, "{}", output.stdout);
+        assert!(
+            version.parse::<u32>().unwrap() >= reference,
+            "{name} is older than XZ Utils {UPSTREAM_VERSION}: {}",
+            output.stdout
+        );
+    }
+});
+
 // Test that `--help` and `--long-help` show the options like upstream, under the name of
 // the program, up to the addresses of upstream that follow them.
 add_test!(help_is_like_upstream, async {
@@ -548,7 +580,7 @@ add_test!(help_is_like_upstream, async {
         );
         assert!(output.stdout.ends_with("read standard input.\n"));
 
-        if let Some(upstream) = find_upstream_binary(program).await {
+        if let Some(upstream) = find_upstream_binary(program) {
             let upstream_output = fixture
                 .run_with_stdin_raw(BinaryType::system(program), &[option], NOTHING)
                 .await;
@@ -646,7 +678,7 @@ add_test!(debug_output_shows_compression_settings, async {
         let lines = program_lines(&output, &["xz"]);
         assert_eq!(lines, expected, "{args:?}");
 
-        if let Some(upstream) = find_upstream_binary("xz").await {
+        if let Some(upstream) = find_upstream_binary("xz") {
             let upstream_output = fixture
                 .run_with_stdin_raw(BinaryType::system("xz"), &args, NOTHING)
                 .await;

@@ -795,3 +795,159 @@ add_test!(last_threads_option_wins, async {
         assert!(output.stdout_raw == expected.stdout_raw, "{args:?}");
     }
 });
+
+/// Resource limit of the process that bounds its memory usage.
+#[cfg(all(unix, not(target_os = "openbsd")))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MemoryResource {
+    /// `RLIMIT_DATA`
+    Data,
+    /// `RLIMIT_AS`
+    AddressSpace,
+}
+
+#[cfg(all(unix, not(target_os = "openbsd")))]
+impl MemoryResource {
+    /// The resource limits that upstream `xz` takes into account.
+    const ALL: [Self; 2] = [Self::Data, Self::AddressSpace];
+
+    /// Returns the current limits of this resource for the test process.
+    fn get(self) -> libc::rlimit {
+        let mut rlimit = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: `rlimit` is valid for writing.
+        let result = unsafe { libc::getrlimit(self.id() as _, &mut rlimit) };
+        assert_eq!(result, 0, "getrlimit({self:?}) failed");
+        rlimit
+    }
+
+    /// Returns the libc identifier of this resource, whose type differs between platforms.
+    #[allow(clippy::unnecessary_cast)]
+    fn id(self) -> i32 {
+        (match self {
+            Self::Data => libc::RLIMIT_DATA,
+            Self::AddressSpace => libc::RLIMIT_AS,
+        }) as i32
+    }
+}
+
+/// Resolves the soft limits `limits`, in bytes, into limits for all of
+/// [`MemoryResource::ALL`]: a resource that `limits` leaves out gets its hard limit as the
+/// soft limit, so that a lower soft limit inherited by the test process doesn't apply.
+///
+/// Returns `None` if a limit doesn't fit in `rlim_t`.
+#[cfg(all(unix, not(target_os = "openbsd")))]
+fn resolve_soft_limits(
+    limits: &[(MemoryResource, u64)],
+) -> Option<Vec<(MemoryResource, libc::rlimit)>> {
+    MemoryResource::ALL
+        .into_iter()
+        .map(|resource| {
+            let mut rlimit = resource.get();
+            rlimit.rlim_cur = match limits.iter().find(|&&(other, _)| other == resource) {
+                Some(&(_, limit)) => libc::rlim_t::try_from(limit).ok()?,
+                None => rlimit.rlim_max,
+            };
+            Some((resource, rlimit))
+        })
+        .collect()
+}
+
+/// Runs `program` with `--robot --info-memory` and the resource limits `limits`, and returns
+/// its standard output.
+///
+/// Returns `None` if the system refuses to set the limits, as macOS does for lowering them.
+#[cfg(all(unix, not(target_os = "openbsd")))]
+fn robot_info_memory_with_limits(
+    program: &str,
+    limits: &[(MemoryResource, libc::rlimit)],
+) -> Option<String> {
+    use std::os::unix::process::CommandExt;
+
+    let limits: Vec<_> = limits
+        .iter()
+        .map(|&(resource, rlimit)| (resource.id(), rlimit))
+        .collect();
+    let mut command = std::process::Command::new(program);
+    command
+        .args(["--robot", "--info-memory"])
+        .env_remove("XZ_DEFAULTS")
+        .env_remove("XZ_OPT")
+        .stdin(std::process::Stdio::null());
+    // SAFETY: setrlimit() is async-signal-safe, and the limits were prepared before forking.
+    // No soft limit exceeds its hard limit, so setting them needs no privileges.
+    unsafe {
+        command.pre_exec(move || {
+            for (resource, rlimit) in &limits {
+                if libc::setrlimit(*resource as _, rlimit) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+            }
+            Ok(())
+        });
+    }
+    let output = match command.output() {
+        Ok(output) => output,
+        Err(err) if err.raw_os_error() == Some(libc::EINVAL) => return None,
+        Err(err) => panic!("failed to run {program}: {err}"),
+    };
+    assert!(output.status.success(), "{program} failed: {output:?}");
+    Some(String::from_utf8(output.stdout).unwrap())
+}
+
+// Like upstream since 5.8.2, the default memory usage limit of multi-threaded coding, shown
+// for `--memlimit-mt-decompress` and `-T0`, stays 64 MiB below the soft limits of the data
+// segment and the address space, but is at least one byte.
+#[cfg(all(unix, not(target_os = "openbsd")))]
+add_test!(default_mt_memlimit_fits_resource_limits, async {
+    const MIB: u64 = 1 << 20;
+    const MARGIN: u64 = 64 * MIB;
+    let xz = BinaryType::cargo("xz").get_path();
+    let upstream = crate::common::find_upstream_binary("xz");
+
+    for (limits, available) in [
+        (&[(MemoryResource::Data, 512 * MIB)][..], 448 * MIB),
+        (
+            &[
+                (MemoryResource::Data, 1024 * MIB),
+                (MemoryResource::AddressSpace, 768 * MIB),
+            ],
+            704 * MIB,
+        ),
+        (&[(MemoryResource::Data, 48 * MIB)], 1),
+    ] {
+        let Some(resolved) = resolve_soft_limits(limits) else {
+            eprintln!("skipping {limits:?}: the limits don't fit in rlim_t");
+            continue;
+        };
+        let Some(ours) = robot_info_memory_with_limits(&xz, &resolved) else {
+            eprintln!("skipping: the system refuses to lower the resource limits");
+            return;
+        };
+        let fields: Vec<u64> = ours
+            .trim_end()
+            .split('\t')
+            .map(|field| field.parse().unwrap())
+            .collect();
+        let mut expected = (fields[0] / 4).min(available);
+        if cfg!(target_pointer_width = "32") {
+            expected = expected.min(1400 * MIB);
+        }
+        // The hard limits that the test process inherits for the other resources apply too.
+        for (_, rlimit) in &resolved {
+            if rlimit.rlim_cur != libc::RLIM_INFINITY {
+                #[allow(clippy::unnecessary_cast)]
+                let limit = rlimit.rlim_cur as u64;
+                expected = expected.min(limit.saturating_sub(MARGIN).max(1));
+            }
+        }
+        assert_eq!(fields[3..5], [expected, expected], "{limits:?}: {ours}");
+
+        if let Some(upstream) = &upstream {
+            let theirs = robot_info_memory_with_limits(upstream, &resolved);
+            assert_eq!(theirs.as_deref(), Some(ours.as_str()), "{limits:?}");
+        }
+    }
+});

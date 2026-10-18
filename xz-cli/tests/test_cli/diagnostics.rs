@@ -1,8 +1,8 @@
 //! Diagnostics about files and I/O, compared with the texts of upstream XZ Utils.
 //!
 //! Each case is run in a directory of its own, so that file names in the diagnostics are
-//! relative. If a recent upstream binary of the same name is installed, it is run the same way
-//! and its diagnostics and exit status must be the same.
+//! relative. If the upstream binary of the same name is installed in the reference release, it
+//! is run the same way and its diagnostics and exit status must be the same.
 
 use std::fs::{self, File};
 use std::path::Path;
@@ -479,10 +479,10 @@ const CASES: &[Case] = &[
     },
 ];
 
-/// Checks that upstream's diagnostics and exit status for `case` are `ours`, if a recent
-/// upstream binary is installed.
+/// Checks that upstream's diagnostics and exit status for `case` are `ours`, if the upstream
+/// binary is installed in the reference release.
 async fn assert_same_as_upstream(case: &Case, ours: &Outcome) {
-    let Some(upstream_path) = find_upstream_binary(case.program).await else {
+    let Some(upstream_path) = find_upstream_binary(case.program) else {
         return;
     };
     let upstream = run(case, &upstream_path).await;

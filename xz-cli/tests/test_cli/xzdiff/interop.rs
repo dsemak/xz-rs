@@ -29,13 +29,13 @@ add_test!(system_xzdiff_matches_exit_codes_when_available, async {
 
     // Equal.
     let ours = fixture.run_cargo("xzdiff", &[&a_xz, &b_xz]).await;
-    if let Some(sys) = fixture.run_system("xzdiff", &[&a_xz, &b_xz]).await {
+    if let Some(sys) = fixture.run_upstream("xzdiff", &[&a_xz, &b_xz]).await {
         assert!(ours.status.code() == sys.status.code());
     }
 
     // Different.
     let ours = fixture.run_cargo("xzdiff", &[&a_xz, &c_xz]).await;
-    if let Some(sys) = fixture.run_system("xzdiff", &[&a_xz, &c_xz]).await {
+    if let Some(sys) = fixture.run_upstream("xzdiff", &[&a_xz, &c_xz]).await {
         assert!(ours.status.code() == sys.status.code());
     }
 });

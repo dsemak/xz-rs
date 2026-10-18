@@ -487,7 +487,7 @@ dependencies = [
 
 [[package]]
 name = "liblzma-sys"
-version = "0.1.1+xz.5.8.1"
+version = "0.1.1+xz.5.8.4"
 dependencies = [
  "bindgen",
  "cc",
@@ -524,7 +524,7 @@ checksum = "34080505efa8e45a4b816c349525ebe327ceaa8559756f0356cba97ef3bf7432"
 
 [[package]]
 name = "lzma-safe"
-version = "0.1.1+xz.5.8.1"
+version = "0.1.1+xz.5.8.4"
 dependencies = [
  "bitflags",
  "libc",
@@ -1290,6 +1290,7 @@ dependencies = [
 name = "xz-core"
 version = "0.1.1"
 dependencies = [
+ "libc",
  "lzma-safe",
  "tokio",
 ]

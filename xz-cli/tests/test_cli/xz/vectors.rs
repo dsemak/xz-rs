@@ -166,6 +166,7 @@ add_test!(bad_xz_vectors_are_rejected, async {
         Vector::bundled("bad-0-empty-truncated.xz"),
         Vector::bundled("bad-0-footer_magic.xz"),
         Vector::bundled("bad-0-header_magic.xz"),
+        Vector::bundled("bad-0-index-1.xz"),
         Vector::bundled("bad-0-nonempty_index.xz"),
         Vector::bundled("bad-0cat-alone.xz"),
         Vector::bundled("bad-0cat-header_magic.xz"),
@@ -181,6 +182,7 @@ add_test!(bad_xz_vectors_are_rejected, async {
         Vector::bundled("bad-1-check-crc32.xz"),
         Vector::bundled("bad-1-check-crc64.xz"),
         Vector::bundled("bad-1-check-sha256.xz"),
+        Vector::bundled("bad-1-index-huge-uncomp.xz"),
         Vector::bundled("bad-1-lzma2-1.xz"),
         Vector::bundled("bad-1-lzma2-10.xz"),
         Vector::bundled("bad-1-lzma2-11.xz"),
@@ -220,6 +222,35 @@ add_test!(bad_xz_vectors_are_rejected, async {
             !output.stderr.is_empty(),
             "expected diagnostics for {}",
             vector.name()
+        );
+    }
+});
+
+// The Indexes of the test files added in XZ Utils 5.8.4 are rejected like upstream, after
+// the data before them has been written, whether decompressing, testing or listing.
+add_test!(bad_index_vectors_are_rejected_like_upstream, async {
+    let cases: [(&str, &[&str], &str); 5] = [
+        ("bad-0-index-1.xz", &["-dc"], ""),
+        ("bad-0-index-1.xz", &["-t"], ""),
+        ("bad-0-index-1.xz", &["-l"], ""),
+        ("bad-1-index-huge-uncomp.xz", &["-dc"], "Hello\nWorld!\n"),
+        ("bad-1-index-huge-uncomp.xz", &["-t"], ""),
+    ];
+
+    for (name, options, stdout) in cases {
+        let vector = Vector::bundled(name);
+        let mut fixture = Fixture::with_vector(&vector);
+        let path = fixture.path(name);
+        let args = [options, &[path.as_str()]].concat();
+        let output = fixture
+            .run_cargo_like_upstream_with_env("xz", &args, b"", &[("LC_ALL", "C")])
+            .await;
+        assert_eq!(output.status.code(), Some(1), "{name} {options:?}");
+        assert_eq!(output.stdout, stdout, "{name} {options:?}");
+        assert_eq!(
+            output.stderr,
+            format!("xz: {path}: Compressed data is corrupt\n"),
+            "{name} {options:?}"
         );
     }
 });

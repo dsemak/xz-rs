@@ -164,22 +164,27 @@ impl Target {
         }
     }
 
-    /// Select how ARM64 CRC32 support is detected at run time
+    /// Select the macros that enable run-time detection of ARM64 CRC32
+    /// support
     ///
-    /// Without a method only the generic CRC code is built, unless the
-    /// compiler already assumes the instructions (`__ARM_FEATURE_CRC32`).
+    /// Without them only the generic CRC code is built, unless the compiler
+    /// already assumes the instructions (`__ARM_FEATURE_CRC32`). Since XZ
+    /// Utils 5.8.2, `getauxval()` is only used if `<sys/auxv.h>` also
+    /// declares `HWCAP_CRC32`, which glibc 2.24+, musl and Bionic do. Older
+    /// releases used `HWCAP_CRC32` under `HAVE_GETAUXVAL` alone, so they
+    /// needed the same declaration.
     /// Windows is handled by liblzma itself. OpenBSD gained `elf_aux_info()`
     /// only in 7.6, so it is left without detection to keep older releases
     /// building.
-    pub fn arm64_crc32_detection(&self) -> Option<&'static str> {
+    pub fn arm64_crc32_detection(&self) -> &'static [&'static str] {
         if matches!(self.os.as_str(), "linux" | "android") {
-            Some("HAVE_GETAUXVAL")
+            &["HAVE_GETAUXVAL", "HAVE_HWCAP_CRC32"]
         } else if self.os == "freebsd" {
-            Some("HAVE_ELF_AUX_INFO")
+            &["HAVE_ELF_AUX_INFO"]
         } else if self.is_apple() {
-            Some("HAVE_SYSCTLBYNAME")
+            &["HAVE_SYSCTLBYNAME"]
         } else {
-            None
+            &[]
         }
     }
 }

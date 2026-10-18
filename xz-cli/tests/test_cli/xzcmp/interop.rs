@@ -29,13 +29,13 @@ add_test!(system_xzcmp_matches_exit_codes_when_available, async {
 
     // Equal.
     let ours = fixture.run_cargo("xzcmp", &[&a_xz, &b_xz]).await;
-    if let Some(sys) = fixture.run_system("xzcmp", &[&a_xz, &b_xz]).await {
+    if let Some(sys) = fixture.run_upstream("xzcmp", &[&a_xz, &b_xz]).await {
         assert!(ours.status.code() == sys.status.code());
     }
 
     // Different.
     let ours = fixture.run_cargo("xzcmp", &[&a_xz, &c_xz]).await;
-    if let Some(sys) = fixture.run_system("xzcmp", &[&a_xz, &c_xz]).await {
+    if let Some(sys) = fixture.run_upstream("xzcmp", &[&a_xz, &c_xz]).await {
         assert!(ours.status.code() == sys.status.code());
     }
 });

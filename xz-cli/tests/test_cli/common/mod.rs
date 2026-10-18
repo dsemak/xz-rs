@@ -1,6 +1,9 @@
+use std::collections::BTreeMap;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
+use std::sync::{Mutex, PoisonError};
 
 use tokio::io::AsyncWriteExt;
 use tokio::sync::oneshot;
@@ -244,45 +247,74 @@ fn find_system_binary(name: &str) -> Option<String> {
     None
 }
 
-/// Oldest upstream XZ Utils release whose behaviour the upstream comparisons expect.
-pub const UPSTREAM_MIN_VERSION: (u32, u32, u32) = (5, 8, 0);
+/// Upstream XZ Utils release whose behaviour the comparisons with installed upstream binaries
+/// expect.
+pub const UPSTREAM_VERSION: &str = "5.8.4";
 
-/// Returns the `(major, minor, patch)` XZ Utils version of the binary at `path`, where the
-/// patch number is zero if it isn't a number.
+/// Upstream binaries looked up by [`find_upstream_binary`], by name.
+static UPSTREAM_BINARIES: Mutex<BTreeMap<String, Option<String>>> = Mutex::new(BTreeMap::new());
+
+/// Returns the XZ Utils version of the binary at `path`, such as `5.8.4`.
 ///
 /// Returns `None` if the binary cannot be run or is not XZ Utils, such as a BusyBox applet or
 /// one of our own installed binaries.
-async fn xz_utils_version(path: &str) -> Option<(u32, u32, u32)> {
-    let output = tokio::process::Command::new(path)
+fn xz_utils_version(path: &str) -> Option<String> {
+    let output = std::process::Command::new(path)
         .arg("--version")
         .stdin(Stdio::null())
+        .stderr(Stdio::null())
         .output()
-        .await
         .ok()?;
     let stdout = String::from_utf8_lossy(&output.stdout);
     let (_, version) = stdout.lines().next()?.split_once("(XZ Utils) ")?;
-    let mut numbers = version.split('.').map(str::parse::<u32>);
-    let major = numbers.next()?.ok()?;
-    let minor = numbers.next()?.ok()?;
-    let patch = numbers.next().and_then(Result::ok).unwrap_or(0);
-    Some((major, minor, patch))
+    Some(version.trim().to_string())
 }
 
-/// Finds the upstream XZ Utils binary `name` if a release recent enough to compare
-/// diagnostics with is installed.
-pub async fn find_upstream_binary(name: &str) -> Option<String> {
-    find_upstream_binary_since(name, UPSTREAM_MIN_VERSION).await
+/// Finds the upstream XZ Utils binary `name` to compare our behaviour with, if the reference
+/// release [`UPSTREAM_VERSION`] is installed.
+///
+/// The version of each binary is checked once. If another release is installed, a note
+/// saying that the comparisons with it are skipped is written to the standard error of the
+/// test harness, bypassing the output capture of the tests, so that upgrading the system
+/// XZ Utils skips the comparisons instead of failing them.
+pub fn find_upstream_binary(name: &str) -> Option<String> {
+    let cached = UPSTREAM_BINARIES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(name)
+        .cloned();
+    if let Some(binary) = cached {
+        return binary;
+    }
+
+    // The lock is not held while probing, so that a slow binary doesn't hold up the lookups
+    // of the others. Concurrent first lookups of the same name may probe it twice, which is
+    // harmless; the first result is kept.
+    let binary = probe_upstream_binary(name);
+    UPSTREAM_BINARIES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .entry(name.to_string())
+        .or_insert(binary)
+        .clone()
 }
 
-/// Finds the upstream XZ Utils binary `name` if release `min_version` or a later one is
-/// installed, for behaviour that changed after the oldest release compared with.
-pub async fn find_upstream_binary_since(
-    name: &str,
-    min_version: (u32, u32, u32),
-) -> Option<String> {
+/// Returns the path of the system binary `name` if it is upstream XZ Utils
+/// [`UPSTREAM_VERSION`], for [`find_upstream_binary`].
+fn probe_upstream_binary(name: &str) -> Option<String> {
     let path = find_system_binary(name)?;
-    let version = xz_utils_version(&path).await?;
-    (version >= min_version.max(UPSTREAM_MIN_VERSION)).then_some(path)
+    let found = match xz_utils_version(&path) {
+        Some(version) if version == UPSTREAM_VERSION => return Some(path),
+        Some(version) => format!("XZ Utils {version}"),
+        None => "not XZ Utils".to_string(),
+    };
+    // Ignore errors: the note is only informational.
+    let _ = writeln!(
+        std::io::stderr(),
+        "note: skipping comparisons with {path}: it is {found}, but the reference is XZ Utils \
+         {UPSTREAM_VERSION}"
+    );
+    None
 }
 
 /// Removes the `program: ` prefix from each line of `stderr`, where `program` is one of
@@ -428,6 +460,13 @@ impl Fixture {
         } else {
             None
         }
+    }
+
+    /// Run the upstream XZ Utils binary `name` with the specified arguments if the reference
+    /// release is installed (see [`find_upstream_binary`])
+    pub async fn run_upstream(&mut self, name: &str, args: &[&str]) -> Option<Output> {
+        find_upstream_binary(name)?;
+        Some(self.run(BinaryType::system(name), args).await)
     }
 
     /// Assert that files have expected contents
@@ -607,9 +646,9 @@ impl Fixture {
         output
     }
 
-    /// Run our binary `name` with raw stdin bytes and, when a recent upstream XZ Utils binary
-    /// of the same name is installed, run it the same way and check that both behave
-    /// identically.
+    /// Run our binary `name` with raw stdin bytes and, when the upstream XZ Utils binary of
+    /// the same name is installed in the reference release (see [`find_upstream_binary`]),
+    /// run it the same way and check that both behave identically.
     ///
     /// Diagnostics are compared without the program name that prefixes each line, since it
     /// depends on how the binary was invoked. Returns the output of our binary.
@@ -642,30 +681,11 @@ impl Fixture {
         stdin: &[u8],
         env_vars: &[(&str, &str)],
     ) -> Output {
-        self.run_cargo_like_upstream_since(name, args, stdin, env_vars, UPSTREAM_MIN_VERSION)
-            .await
-    }
-
-    /// Like [`Fixture::run_cargo_like_upstream_with_env`], but compares with upstream only
-    /// if release `min_version` or a later one is installed.
-    ///
-    /// # Panics
-    ///
-    /// Panics if a binary cannot be run, or if the exit status, standard output or
-    /// diagnostics of our binary differ from upstream.
-    pub async fn run_cargo_like_upstream_since(
-        &mut self,
-        name: &str,
-        args: &[&str],
-        stdin: &[u8],
-        env_vars: &[(&str, &str)],
-        min_version: (u32, u32, u32),
-    ) -> Output {
         let ours = self
             .run_with_stdin_raw_env(BinaryType::cargo(name), args, stdin, env_vars)
             .await;
 
-        if let Some(upstream_path) = find_upstream_binary_since(name, min_version).await {
+        if let Some(upstream_path) = find_upstream_binary(name) {
             let upstream = self
                 .run_with_stdin_raw_env(BinaryType::system(name), args, stdin, env_vars)
                 .await;
