@@ -252,6 +252,60 @@ add_test!(lzip_format_decompresses_to_files, async {
     }
 });
 
+// Test that `--format=lzip` handles the data after an lzip member like the automatic format
+// detection of upstream: it decodes further members, ignores trailing garbage, reports
+// trailing data that starts with the lzip magic as truncated, and ignores everything after
+// the first member with `--single-stream`.
+add_test!(lzip_format_handles_trailing_data, async {
+    let mut fixture = fixture().await;
+    for name in [
+        "good-2-v1-v0.lz",
+        "good-1-v0-trailing-1.lz",
+        "good-1-v1-trailing-2.lz",
+        "bad-1-v1-trailing-magic.lz",
+    ] {
+        Vector::bundled(name).copy_to(fixture.root_dir_path());
+    }
+    let hello: &[u8] = b"Hello\nWorld!\n";
+    for (args, expected) in [
+        (&["-dc", "{}/good-2-v1-v0.lz"][..], (0, hello, "")),
+        (&["-dc", "{}/good-1-v0-trailing-1.lz"], (0, hello, "")),
+        (&["-dc", "{}/good-1-v1-trailing-2.lz"], (0, hello, "")),
+        (
+            &["-dc", "{}/bad-1-v1-trailing-magic.lz"],
+            (
+                1,
+                hello,
+                "xz: {}/bad-1-v1-trailing-magic.lz: Unexpected end of input\n",
+            ),
+        ),
+        (
+            &["-dc", "--single-stream", "{}/good-2-v1-v0.lz"],
+            (0, &b"Hello\n"[..], ""),
+        ),
+        (
+            &["-dc", "--single-stream", "{}/bad-1-v1-trailing-magic.lz"],
+            (0, hello, ""),
+        ),
+        (&["-t", "{}/good-2-v1-v0.lz"], (0, NOTHING, "")),
+        (
+            &["-t", "{}/bad-1-v1-trailing-magic.lz"],
+            (
+                1,
+                NOTHING,
+                "xz: {}/bad-1-v1-trailing-magic.lz: Unexpected end of input\n",
+            ),
+        ),
+        (
+            &["-t", "--single-stream", "{}/bad-1-v1-trailing-magic.lz"],
+            (0, NOTHING, ""),
+        ),
+    ] {
+        let args = [&["-F", "lzip"][..], args].concat();
+        check(&mut fixture, "xz", &args, &[], expected).await;
+    }
+});
+
 // Test that `-v` and `-q` raise and lower the verbosity like upstream, so that `-qv` cancels
 // out, and that errors are reported with the verbosity of the options before them.
 add_test!(verbose_and_quiet_are_counters, async {
