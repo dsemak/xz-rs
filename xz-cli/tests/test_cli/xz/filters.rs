@@ -431,17 +431,39 @@ add_test!(first_invalid_option_is_reported, async {
     }
 });
 
-// Test that a filter chain string with a newline is printed as is like upstream, with the
-// caret on the line after it.
-add_test!(filter_chain_string_with_newline, async {
-    let mut fixture = Fixture::with_file("unused", b"");
-    let output = fixture
-        .run_cargo_like_upstream("xz", &["-c", "--filters=lzma2:foo=1\nx"], b"data")
-        .await;
-    assert_eq!(output.status.code(), Some(1));
-    assert_eq!(
-        output.stderr,
-        "xz: Error in --filters=FILTERS option:\nxz: lzma2:foo=1\nx\nxz:       ^\n\
-         xz: Unknown option name\n"
-    );
+/// First upstream release that masks non-printable characters in the filter chain string
+/// of an error in `--filters`, which earlier ones print as is.
+const MASKED_FILTER_CHAIN_VERSION: (u32, u32, u32) = (5, 8, 4);
+
+// Like upstream since 5.8.4, non-printable characters in a filter chain string with an
+// error are printed as question marks, so that a newline does not split the string over
+// lines.
+add_test!(filter_chain_string_masks_nonprint, async {
+    let cases: &[(&str, &str)] = &[
+        (
+            "--filters=lzma2:foo=1\nx",
+            "xz: Error in --filters=FILTERS option:\nxz: lzma2:foo=1?x\nxz:       ^\n\
+             xz: Unknown option name\n",
+        ),
+        (
+            "--filters2=x86:\tstart=1\x7f",
+            "xz: Error in --filters2=FILTERS option:\nxz: x86:?start=1?\nxz:     ^\n\
+             xz: Unknown option name\n",
+        ),
+    ];
+
+    for &(option, message) in cases {
+        let mut fixture = Fixture::with_file("unused", b"");
+        let output = fixture
+            .run_cargo_like_upstream_since(
+                "xz",
+                &["-c", option],
+                b"data",
+                &[],
+                MASKED_FILTER_CHAIN_VERSION,
+            )
+            .await;
+        assert_eq!(output.status.code(), Some(1), "{option:?}");
+        assert_eq!(output.stderr, message, "{option:?}");
+    }
 });

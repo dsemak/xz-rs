@@ -649,9 +649,9 @@ pub enum Error {
     InvalidFilterChain {
         /// Number of the filter chain, where 0 is that of `--filters`
         chain: u32,
-        /// The filter chain string
+        /// The filter chain string, with non-printable characters masked
         filters: String,
-        /// Position of the error in the string in bytes
+        /// Position of the error in the original string in bytes
         position: usize,
         /// liblzma's description of the error
         message: String,
@@ -904,8 +904,7 @@ impl Error {
     /// Returns the additional lines upstream `xz` prints after the message of this error, if
     /// any.
     ///
-    /// Like upstream, which prints each line with a message of its own, a line is kept as is
-    /// even if it contains a newline, such as a filter chain string.
+    /// Like upstream, each line is printed with a message of its own.
     pub fn detail(&self) -> Vec<String> {
         match self {
             Error::MemlimitTooLow { required, limit }

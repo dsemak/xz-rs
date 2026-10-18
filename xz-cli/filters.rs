@@ -183,10 +183,12 @@ impl FilterChains {
 
 /// Parses the filter chain string `filters` of `--filters` (`chain` 0) or `--filtersN`
 /// (`chain` N), accepting all filters if `all_filters`.
+///
+/// Like upstream since 5.8.4, the string is reported with non-printable characters masked.
 fn parse_chain(chain: u32, filters: &str, all_filters: bool) -> Result<Vec<FilterConfig>, Error> {
     parse_filter_chain(filters, all_filters).map_err(|err| Error::InvalidFilterChain {
         chain,
-        filters: filters.to_string(),
+        filters: mask_nonprint(filters),
         position: err.position,
         message: err.message,
     })
@@ -579,6 +581,22 @@ mod tests {
         assert_eq!(
             err.detail(),
             ["lzma2:foo=1", "      ^", "Unknown option name"]
+        );
+
+        // Like upstream since 5.8.4, non-printable characters in the string are masked.
+        let err = chains.set_filters("lzma2:\u{85}foo=1\nx").unwrap_err();
+        assert_eq!(
+            err.detail(),
+            ["lzma2:?foo=1?x", "      ^", "Unknown option name"]
+        );
+        let err = chains.set_filters("lzma2:dict=1\t").unwrap_err();
+        assert_eq!(
+            err.detail(),
+            [
+                "lzma2:dict=1?",
+                "            ^",
+                "Invalid multiplier suffix (KiB, MiB, or GiB)"
+            ]
         );
 
         let err = chains.set_block_filters(3, "lzma1").unwrap_err();
