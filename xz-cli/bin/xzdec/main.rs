@@ -14,8 +14,9 @@ mod opts;
 use opts::XzDecOpts;
 
 use xz_cli::{
-    format_diagnostic_for_stderr, format_option_error, progname, restore_default_sigpipe, run_cli,
-    CliConfig, Diagnostic, DiagnosticCause, Error, ExitStatus, IoErrorNoCode, Warning,
+    format_diagnostic_for_stderr, format_option_error, init_locale, progname,
+    restore_default_sigpipe, run_cli, CliConfig, Diagnostic, DiagnosticCause, Error, ExitStatus,
+    IoErrorNoCode, Warning,
 };
 use xz_core::BackendError;
 
@@ -102,6 +103,8 @@ fn decompress(files: &[PathBuf], config: &CliConfig, program: &str) -> bool {
 }
 
 fn main() {
+    // Like upstream, the locale is selected first, which decides what is masked in messages.
+    init_locale();
     // Like upstream, the messages are prefixed with the name the program is invoked with.
     let program = progname(PROGRAM_NAME);
     let opts = XzDecOpts::parse();

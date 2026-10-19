@@ -930,8 +930,8 @@ fn environment_is_split_at_whitespace() {
     assert!(split_environment(OsStr::new(" \t ")).is_empty());
 }
 
-/// Test that a suffix that isn't valid UTF-8 is refused rather than changed, while the names
-/// of the files are kept as they are.
+/// Test that a suffix that isn't valid UTF-8 is refused rather than changed, and reported
+/// with its bytes masked, while the names of the files are kept as they are.
 #[cfg(unix)]
 #[test]
 fn non_unicode_suffix_is_refused() {
@@ -947,11 +947,95 @@ fn non_unicode_suffix_is_refused() {
     match parse_args(Invocation::Xz, "xz", args(b".\xff"), |_| None) {
         Err(Exit::Invalid { error, .. }) => assert_eq!(
             format_option_error("xz", &*error),
-            "xz: .\u{fffd}: Invalid filename suffix"
+            "xz: .?: Invalid filename suffix"
         ),
         other => panic!("the suffix was not refused: {other:?}"),
     }
     let parsed = parse_args(Invocation::Xz, "xz", args(b".x"), |_| None).unwrap();
     assert_eq!(parsed.config.suffix.as_deref(), Some(".x"));
     assert_eq!(parsed.files, [PathBuf::from(OsStr::from_bytes(b"in\xff"))]);
+}
+
+/// Test that non-printable characters in the values of options are masked in the messages
+/// like upstream does, which in the C locale are also the bytes of non-ASCII characters.
+#[test]
+fn option_values_are_masked() {
+    for (args, message) in [
+        (&["-M", "1\n2"][..], "xz: ?2: Invalid multiplier suffix"),
+        (&["-M", "5%\u{2}"], "xz: %?: Invalid multiplier suffix"),
+        (
+            &["-T", "\u{e9}"],
+            "xz: ??: Value is not a non-negative decimal integer",
+        ),
+        (&["--block-size=1\t"], "xz: ?: Invalid multiplier suffix"),
+        (
+            &["--block-list=,\u{1b}"],
+            "xz: ,?: Invalid argument to --block-list",
+        ),
+        (
+            &["--block-list=1:2\u{1}"],
+            "xz: ?: Invalid multiplier suffix",
+        ),
+        (
+            &["--flush-timeout=\r"],
+            "xz: ?: Value is not a non-negative decimal integer",
+        ),
+        (&["-F", "x\ny"], "xz: x?y: Unknown file format type"),
+        (
+            &["-C", "\u{e9}\u{7f}"],
+            "xz: ???: Unsupported integrity check type",
+        ),
+        (&["-S", "\u{1}/"], "xz: ?/: Invalid filename suffix"),
+        (
+            &["--lzma2=dict=\u{85}"],
+            "xz: ??: Value is not a non-negative decimal integer",
+        ),
+    ] {
+        assert_eq!(error(args).lines().next(), Some(message), "{args:?}");
+    }
+}
+
+/// Test that the bytes of the values of options that aren't valid UTF-8 are masked as they
+/// are, and that the error in a filter chain string is shown at its position in the bytes.
+#[cfg(unix)]
+#[test]
+fn non_unicode_option_values_are_masked() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let error = |args: &[&[u8]]| {
+        let args = args
+            .iter()
+            .map(|arg| OsStr::from_bytes(arg).to_owned())
+            .collect();
+        match parse_args(Invocation::Xz, "xz", args, |_| None) {
+            Err(Exit::Invalid { error, .. }) => format_option_error("xz", &*error),
+            other => panic!("{other:?} was not refused"),
+        }
+    };
+    assert_eq!(
+        error(&[b"--lzma2=dict=\xe2\x82b"]),
+        "xz: ??b: Value is not a non-negative decimal integer"
+    );
+    assert_eq!(
+        error(&[b"-M", b"1\xe2\x82"]).lines().next(),
+        Some("xz: ??: Invalid multiplier suffix")
+    );
+    assert_eq!(
+        error(&[b"-F", b"\xff\xfe"]),
+        "xz: ??: Unknown file format type"
+    );
+    assert_eq!(
+        error(&[b"--filters=\xff\xfe lzma2:dict=1\xff"]),
+        "xz: Error in --filters=FILTERS option:\n\
+         xz: ?? lzma2:dict=1?\n\
+         xz: ^\n\
+         xz: Unknown filter name"
+    );
+    assert_eq!(
+        error(&[b"--filters=lzma2:dict=\xff\xfe1"]),
+        "xz: Error in --filters=FILTERS option:\n\
+         xz: lzma2:dict=??1\n\
+         xz:            ^\n\
+         xz: Value is not a non-negative decimal integer"
+    );
 }

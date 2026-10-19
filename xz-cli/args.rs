@@ -7,6 +7,7 @@ use xz_core::options::total_ram;
 pub use xz_core::options::BlockListEntry;
 
 use crate::error::Error;
+use crate::utils::nonprint::mask_arg;
 
 /// Largest number of threads accepted by `--threads`, the limit of liblzma's multi-threaded
 /// coders.
@@ -217,7 +218,7 @@ pub fn parse_block_size(value: &str) -> Result<Option<NonZeroU64>, Error> {
 /// Returns an error worded like upstream if the value is not a valid list.
 pub fn parse_block_list(value: &str) -> Result<Vec<BlockListEntry>, Error> {
     let invalid = || Error::InvalidBlockList {
-        value: value.to_string(),
+        value: mask_arg(value),
     };
     if value.is_empty() || value.starts_with(',') {
         return Err(invalid());
@@ -284,14 +285,17 @@ pub fn parse_flush_timeout(value: &str) -> Result<Option<Duration>, Error> {
 /// # Parameters
 ///
 /// * `name` - Name of the option used in the message about a value out of range
-/// * `value` - The value to parse
+/// * `value` - The value to parse, the text of an argument as [`arg_text`] returns it
 /// * `min` - The smallest valid value
 /// * `max` - The largest valid value
 ///
 /// # Errors
 ///
 /// Returns an error if the value doesn't start with a digit, has an invalid suffix, or is
-/// out of range (including too large for [`u64`]).
+/// out of range (including too large for [`u64`]). Like upstream, the value or its suffix
+/// is reported with non-printable characters masked (see [`mask_arg`]).
+///
+/// [`arg_text`]: crate::utils::nonprint::arg_text
 pub(crate) fn str_to_uint64(
     name: &'static str,
     value: &str,
@@ -309,7 +313,7 @@ pub(crate) fn str_to_uint64(
         .unwrap_or(value.len());
     if digits_len == 0 {
         return Err(Error::NotNonNegativeInteger {
-            value: value.to_string(),
+            value: mask_arg(value),
         });
     }
 
@@ -349,7 +353,7 @@ fn multiplier(suffix: &str) -> Result<u64, Error> {
     shift
         .map(|shift| 1 << shift)
         .ok_or_else(|| Error::InvalidMultiplierSuffix {
-            suffix: suffix.to_string(),
+            suffix: mask_arg(suffix),
         })
 }
 

@@ -19,6 +19,7 @@ use crate::signals::{
 use crate::terminal::check_compressed_output;
 use crate::utils::argfiles::{NameList, Names};
 use crate::utils::getopt;
+use crate::utils::nonprint::init_locale;
 use crate::utils::progname::progname;
 use crate::xz_args::{parse_args, Exit, Invocation, XzArgs};
 
@@ -31,6 +32,8 @@ use crate::xz_args::{parse_args, Exit, Invocation, XzArgs};
 /// so that a link named `unxz` decompresses. `invocation` is the program of this binary,
 /// whose name is used if the arguments of this process lack the program name.
 pub fn xz_main(invocation: Invocation) {
+    // Like upstream, the locale is selected first, which decides what is masked in messages.
+    init_locale();
     let name = progname(invocation.program_name());
     let program = name.as_str();
 

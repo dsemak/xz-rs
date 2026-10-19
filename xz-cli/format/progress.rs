@@ -20,9 +20,9 @@ use xz_core::config::StreamSummary;
 use xz_core::pipeline::FailedCoder;
 
 use crate::config::{CliConfig, OperationMode};
-use crate::format::list::mask_nonprint;
 use crate::signals;
 use crate::utils::bytes::{format_size, format_size_in_mib};
+use crate::utils::nonprint::mask_nonprint;
 
 /// Name of standard input in the messages.
 const STDIN_NAME: &str = "(stdin)";

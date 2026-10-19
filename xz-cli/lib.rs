@@ -44,6 +44,7 @@ pub use signals::{
 };
 pub use terminal::check_compressed_output;
 pub use utils::argfiles;
+pub use utils::nonprint::init_locale;
 pub use utils::progname::progname;
 pub use utils::xz_program::xz_program;
 pub use xz_args::Invocation;

@@ -12,6 +12,7 @@ use xz_core::options::FilterType;
 use crate::config::CliConfig;
 use crate::error::{DiagnosticCause, Error, IoErrorNoCode, Result};
 use crate::utils::bytes::{format_size, round_up_to_mib};
+use crate::utils::nonprint::mask_nonprint;
 
 /// Check names indexed by Check ID, as upstream `xz` shows them.
 const CHECK_NAMES: [&str; 16] = [
@@ -116,42 +117,6 @@ fn format_check_value(check: &[u8]) -> String {
     } else {
         check.iter().map(|byte| format!("{byte:02x}")).collect()
     }
-}
-
-/// Returns `name` with each non-printable character replaced by `?`, like upstream
-/// `tuklib_mask_nonprint()` does in a UTF-8 locale.
-///
-/// Control characters are non-printable, and so is each byte of an invalid UTF-8 sequence,
-/// except that an incomplete sequence at the end is masked as one character.
-pub(crate) fn mask_nonprint(name: &Path) -> String {
-    #[cfg(unix)]
-    let bytes = std::os::unix::ffi::OsStrExt::as_bytes(name.as_os_str());
-    #[cfg(not(unix))]
-    let lossy = name.to_string_lossy();
-    #[cfg(not(unix))]
-    let bytes = lossy.as_bytes();
-
-    let mut masked = String::with_capacity(bytes.len());
-    let mut chunks = bytes.utf8_chunks().peekable();
-    while let Some(chunk) = chunks.next() {
-        masked.extend(
-            chunk
-                .valid()
-                .chars()
-                .map(|c| if c.is_control() { '?' } else { c }),
-        );
-
-        // An invalid part of more than one byte is a truncated sequence, which is an
-        // incomplete character only at the end.
-        let invalid = chunk.invalid().len();
-        let masks = if chunks.peek().is_none() {
-            invalid.min(1)
-        } else {
-            invalid
-        };
-        masked.extend(std::iter::repeat_n('?', masks));
-    }
-    masked
 }
 
 /// Information about one `.xz` file being listed, like upstream `xz_file_info`.
@@ -839,26 +804,5 @@ mod tests {
             "ca963f9d11882eef"
         );
         assert_eq!(format_check_value(&[0x8e; 16]), "8e".repeat(16));
-    }
-
-    /// Test that control characters and invalid UTF-8 in names are masked.
-    #[test]
-    fn mask_nonprint_like_upstream() {
-        assert_eq!(mask_nonprint(Path::new("a\tb\nc.xz")), "a?b?c.xz");
-        assert_eq!(mask_nonprint(Path::new("\u{1b}[0m\u{7f}")), "?[0m?");
-        assert_eq!(mask_nonprint(Path::new("h\u{e9}llo")), "h\u{e9}llo");
-    }
-
-    /// Test that each byte of an invalid UTF-8 sequence is masked, but an incomplete
-    /// sequence at the end as one character.
-    #[cfg(unix)]
-    #[test]
-    fn mask_nonprint_invalid_utf8() {
-        use std::os::unix::ffi::OsStrExt;
-
-        let mask = |bytes: &[u8]| mask_nonprint(Path::new(std::ffi::OsStr::from_bytes(bytes)));
-        assert_eq!(mask(b"a\xffb"), "a?b");
-        assert_eq!(mask(b"a\xe2\x82b"), "a??b");
-        assert_eq!(mask(b"a\xe2\x82"), "a?");
     }
 }

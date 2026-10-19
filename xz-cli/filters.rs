@@ -21,6 +21,7 @@ use xz_core::options::{
 
 use crate::args::str_to_uint64;
 use crate::error::Error;
+use crate::utils::nonprint::{arg_len, mask_arg};
 
 /// Largest number of filters in a filter chain (`LZMA_FILTERS_MAX`).
 const MAX_FILTERS: usize = 4;
@@ -184,12 +185,15 @@ impl FilterChains {
 /// Parses the filter chain string `filters` of `--filters` (`chain` 0) or `--filtersN`
 /// (`chain` N), accepting all filters if `all_filters`.
 ///
-/// Like upstream since 5.8.4, the string is reported with non-printable characters masked.
+/// Like upstream since 5.8.4, the string is reported with non-printable characters masked,
+/// and the error with its position in the bytes of the argument.
 fn parse_chain(chain: u32, filters: &str, all_filters: bool) -> Result<Vec<FilterConfig>, Error> {
     parse_filter_chain(filters, all_filters).map_err(|err| Error::InvalidFilterChain {
         chain,
-        filters: mask_nonprint(filters),
-        position: err.position,
+        filters: mask_arg(filters),
+        // The position is always at a character boundary of the text, so the fallback to
+        // its offset in the text is never taken.
+        position: filters.get(..err.position).map_or(err.position, arg_len),
         message: err.message,
     })
 }
@@ -315,7 +319,7 @@ fn for_each_option(
             Some((name, value)) if !value.is_empty() => set(name, value)?,
             _ => {
                 return Err(Error::FilterOptionsNotPairs {
-                    options: mask_nonprint(options),
+                    options: mask_arg(options),
                 })
             }
         }
@@ -335,7 +339,7 @@ fn parse_u32(name: &'static str, value: &str, min: u32, max: u32) -> Result<u32,
 /// by `e`.
 fn parse_lzma_preset(value: &str) -> Result<Compression, Error> {
     let unsupported = || Error::UnsupportedLzmaPreset {
-        preset: mask_nonprint(value),
+        preset: mask_arg(value),
     };
     let (level, extreme) = match value.as_bytes() {
         [digit @ b'0'..=b'9'] => (digit - b'0', false),
@@ -359,7 +363,7 @@ fn lzma_preset(preset: Compression) -> Result<Lzma1Options, Error> {
 /// Returns the error about the unknown filter option `name`.
 fn invalid_name(name: &str) -> Error {
     Error::InvalidFilterOptionName {
-        name: mask_nonprint(name),
+        name: mask_arg(name),
     }
 }
 
@@ -367,16 +371,8 @@ fn invalid_name(name: &str) -> Error {
 /// certain words.
 fn invalid_value(value: &str) -> Error {
     Error::InvalidFilterOptionValue {
-        value: mask_nonprint(value),
+        value: mask_arg(value),
     }
-}
-
-/// Returns `text` with each control character replaced by `?`, like upstream
-/// `tuklib_mask_nonprint()` does.
-fn mask_nonprint(text: &str) -> String {
-    text.chars()
-        .map(|c| if c.is_control() { '?' } else { c })
-        .collect()
 }
 
 #[cfg(test)]
@@ -583,11 +579,12 @@ mod tests {
             ["lzma2:foo=1", "      ^", "Unknown option name"]
         );
 
-        // Like upstream since 5.8.4, non-printable characters in the string are masked.
+        // Like upstream since 5.8.4, non-printable characters in the string are masked, which
+        // in the C locale are all bytes of non-ASCII characters.
         let err = chains.set_filters("lzma2:\u{85}foo=1\nx").unwrap_err();
         assert_eq!(
             err.detail(),
-            ["lzma2:?foo=1?x", "      ^", "Unknown option name"]
+            ["lzma2:??foo=1?x", "      ^", "Unknown option name"]
         );
         let err = chains.set_filters("lzma2:dict=1\t").unwrap_err();
         assert_eq!(

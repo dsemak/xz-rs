@@ -568,3 +568,184 @@ add_test!(unwritable_output_directory_names_only_output, async {
     );
     assert_same_as_upstream(&case, &ours).await;
 });
+
+/// A command whose diagnostics contain names or option values with non-printable
+/// characters, and the diagnostics that upstream prints for it in the C locale and in a
+/// UTF-8 locale.
+struct MaskCase {
+    /// Program to run
+    program: &'static str,
+    /// Arguments of the program, which need not be valid UTF-8
+    args: &'static [&'static [u8]],
+    /// Creates the files of the case in its directory
+    setup: fn(&Path),
+    /// Expected standard error in the C locale, apart from the program name
+    c_stderr: &'static str,
+    /// Expected standard error in a UTF-8 locale, apart from the program name
+    utf8_stderr: &'static str,
+    /// Expected exit status
+    status: i32,
+}
+
+fn empty_unicode_file(dir: &Path) {
+    File::create(dir.join("\u{e9}.xz")).unwrap();
+}
+
+fn file_with_unicode_suffix(dir: &Path) {
+    fs::write(dir.join("x.\u{e9}"), SAMPLE_TEXT).unwrap();
+}
+
+const MASK_CASES: &[MaskCase] = &[
+    MaskCase {
+        program: "xz",
+        args: &[
+            b"-t",
+            b"n\no",
+            b"t\x1b[31mr.xz",
+            b"\xc3\xa9",
+            b"\xff\xfe",
+            b"a\xe2\x82",
+        ],
+        setup: no_files,
+        c_stderr: "xz: n?o: No such file or directory\n\
+                   xz: t?[31mr.xz: No such file or directory\n\
+                   xz: ??: No such file or directory\n\
+                   xz: ??: No such file or directory\n\
+                   xz: a??: No such file or directory\n",
+        utf8_stderr: "xz: n?o: No such file or directory\n\
+                      xz: t?[31mr.xz: No such file or directory\n\
+                      xz: \u{e9}: No such file or directory\n\
+                      xz: ??: No such file or directory\n\
+                      xz: a?: No such file or directory\n",
+        status: 1,
+    },
+    MaskCase {
+        program: "xzdec",
+        args: &[b"\xc3\xa9\x7f"],
+        setup: no_files,
+        c_stderr: "xzdec: ???: No such file or directory\n",
+        utf8_stderr: "xzdec: \u{e9}?: No such file or directory\n",
+        status: 1,
+    },
+    MaskCase {
+        program: "xz",
+        args: &[b"-l", b"\xc3\xa9.xz"],
+        setup: empty_unicode_file,
+        c_stderr: "xz: ??.xz: File is empty\n",
+        utf8_stderr: "xz: \u{e9}.xz: File is empty\n",
+        status: 1,
+    },
+    MaskCase {
+        program: "xz",
+        args: &[b"-k", b"-S", b"\xc3\xa9", b"x.\xc3\xa9"],
+        setup: file_with_unicode_suffix,
+        c_stderr: "xz: x.??: File already has '??' suffix, skipping\n",
+        utf8_stderr: "xz: x.\u{e9}: File already has '\u{e9}' suffix, skipping\n",
+        status: 2,
+    },
+    MaskCase {
+        program: "xz",
+        args: &[b"--files=l\x01\xc3\xa9"],
+        setup: no_files,
+        c_stderr: "xz: l???: No such file or directory\n",
+        utf8_stderr: "xz: l?\u{e9}: No such file or directory\n",
+        status: 1,
+    },
+    MaskCase {
+        program: "xz",
+        args: &[b"-F", b"\xc3\xa9\x01"],
+        setup: no_files,
+        c_stderr: "xz: ???: Unknown file format type\n",
+        utf8_stderr: "xz: \u{e9}?: Unknown file format type\n",
+        status: 1,
+    },
+    MaskCase {
+        program: "xz",
+        args: &[b"--lzma2=mf=\xc3\xa9\xc2\x85"],
+        setup: no_files,
+        c_stderr: "xz: ????: Invalid option value\n",
+        utf8_stderr: "xz: \u{e9}?: Invalid option value\n",
+        status: 1,
+    },
+];
+
+/// Returns the name of a UTF-8 locale that exists, if any.
+fn utf8_locale() -> Option<&'static str> {
+    [c"C.UTF-8", c"en_US.UTF-8"].into_iter().find_map(|name| {
+        // SAFETY: the name is a valid C string, and the locale is freed only if it exists.
+        let locale =
+            unsafe { libc::newlocale(libc::LC_CTYPE_MASK, name.as_ptr(), std::ptr::null_mut()) };
+        if locale.is_null() {
+            return None;
+        }
+        // SAFETY: the locale exists and isn't used after it is freed.
+        unsafe { libc::freelocale(locale) };
+        name.to_str().ok()
+    })
+}
+
+/// Runs `case` with the binary `binary` in the locale `locale` in a new directory and returns
+/// its standard error and exit status.
+async fn run_masked(case: &MaskCase, binary: &BinaryType, locale: &str) -> Outcome {
+    use std::os::unix::ffi::OsStrExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    (case.setup)(dir.path());
+
+    let mut command = tokio::process::Command::from(binary.command());
+    let output = command
+        .args(case.args.iter().map(|arg| std::ffi::OsStr::from_bytes(arg)))
+        .env("LC_ALL", locale)
+        .current_dir(dir.path())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .output()
+        .await
+        .unwrap();
+    Outcome {
+        stderr: String::from_utf8(output.stderr).unwrap(),
+        status: output.status.code(),
+    }
+}
+
+// Test that non-printable characters in names and option values are masked in diagnostics
+// like upstream does in the C locale, where so are all bytes of non-ASCII characters, and in
+// a UTF-8 locale, if there is one.
+add_test!(nonprintable_characters_are_masked_like_upstream, async {
+    let locales = std::iter::once(("C", false)).chain(utf8_locale().map(|name| (name, true)));
+    for (locale, utf8) in locales {
+        for case in MASK_CASES {
+            let ours = run_masked(case, &BinaryType::cargo(case.program), locale).await;
+            let expected = if utf8 {
+                case.utf8_stderr
+            } else {
+                case.c_stderr
+            };
+            assert_eq!(
+                (ours.stderr.as_str(), ours.status),
+                (expected, Some(case.status)),
+                "{} {:?} in {locale}",
+                case.program,
+                case.args
+            );
+
+            let Some(upstream_path) = find_upstream_binary(case.program) else {
+                continue;
+            };
+            let upstream = run_masked(case, &BinaryType::system(case.program), locale).await;
+            let programs = [case.program, upstream_path.as_str()];
+            assert_eq!(
+                (strip_program_names(&ours.stderr, &programs), ours.status),
+                (
+                    strip_program_names(&upstream.stderr, &programs),
+                    upstream.status
+                ),
+                "{} {:?} in {locale} differs from upstream",
+                case.program,
+                case.args
+            );
+        }
+    }
+});

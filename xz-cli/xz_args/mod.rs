@@ -34,6 +34,7 @@ use crate::filters::{filters_help, FilterChains};
 use crate::io::validate_suffix;
 use crate::utils::argfiles::{Delimiter, ListSource, NameList};
 use crate::utils::getopt::{self, Arg, HasArg, LongOption, Parser, ShortOption};
+use crate::utils::nonprint::{arg_text, mask_arg};
 
 /// Environment variables with options that are parsed before those on the command line, in
 /// this order.
@@ -548,11 +549,12 @@ impl<'a> State<'a> {
     /// Applies the option `opt` with the argument `value`, if any.
     ///
     /// Like upstream, the arguments are text, except for the name of the list of `--files`
-    /// and `--files0`. Bytes that aren't valid UTF-8 are replaced in the others, which then
-    /// are invalid values, except for `--suffix`, which would change the names of the output
-    /// files and so is refused instead. Upstream uses the bytes of such a suffix as they are.
+    /// and `--files0`. The others are parsed as the text that [`arg_text`] returns, in which
+    /// bytes that aren't valid UTF-8 make an invalid value but are reported as they are,
+    /// except for `--suffix`, which would change the names of the output files and so is
+    /// refused instead. Upstream uses the bytes of such a suffix as they are.
     fn apply(&mut self, opt: Opt, value: Option<OsString>) -> Result<(), Exit> {
-        let text = value.as_deref().map(OsStr::to_string_lossy);
+        let text = value.as_deref().map(arg_text);
         // The argument of an option that requires one.
         let arg = text.as_deref().unwrap_or_default();
         match opt {
@@ -605,7 +607,7 @@ impl<'a> State<'a> {
             Opt::Suffix => {
                 let suffix = value.as_deref().and_then(OsStr::to_str).ok_or_else(|| {
                     self.invalid(Error::InvalidSuffix {
-                        suffix: arg.to_owned(),
+                        suffix: mask_arg(arg),
                     })
                 })?;
                 validate_suffix(suffix).map_err(|err| self.invalid(err))?;
@@ -755,7 +757,8 @@ impl<'a> State<'a> {
 ///
 /// # Errors
 ///
-/// Returns an error worded like upstream if the format is unknown.
+/// Returns an error worded like upstream if the format is unknown, which is reported with
+/// non-printable characters masked.
 fn parse_format(format: &str) -> Result<DecodeMode, String> {
     match format {
         "auto" => Ok(DecodeMode::Auto),
@@ -764,7 +767,7 @@ fn parse_format(format: &str) -> Result<DecodeMode, String> {
         "lzma" | "alone" => Ok(DecodeMode::Lzma),
         "lzip" => Ok(DecodeMode::Lzip),
         "raw" => Ok(DecodeMode::Raw),
-        invalid => Err(format!("{invalid}: Unknown file format type")),
+        invalid => Err(format!("{}: Unknown file format type", mask_arg(invalid))),
     }
 }
 
@@ -772,13 +775,17 @@ fn parse_format(format: &str) -> Result<DecodeMode, String> {
 ///
 /// # Errors
 ///
-/// Returns an error worded like upstream if the type of integrity check is unknown.
+/// Returns an error worded like upstream if the type of integrity check is unknown, which is
+/// reported with non-printable characters masked.
 fn parse_check(check: &str) -> Result<IntegrityCheck, String> {
     match check {
         "none" => Ok(IntegrityCheck::None),
         "crc32" => Ok(IntegrityCheck::Crc32),
         "crc64" => Ok(IntegrityCheck::Crc64),
         "sha256" => Ok(IntegrityCheck::Sha256),
-        invalid => Err(format!("{invalid}: Unsupported integrity check type")),
+        invalid => Err(format!(
+            "{}: Unsupported integrity check type",
+            mask_arg(invalid)
+        )),
     }
 }

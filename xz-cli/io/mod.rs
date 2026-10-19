@@ -10,6 +10,7 @@ use xz_core::config::DecodeMode;
 use crate::config::{CliConfig, OperationMode, DEFAULT_BUFFER_SIZE};
 use crate::error::{DiagnosticCause, Error, IoErrorNoCode, Result, Warning};
 use crate::signals::AbortOnSignal;
+use crate::utils::nonprint::mask_nonprint;
 
 #[cfg(unix)]
 mod flush_timeout;
@@ -53,14 +54,15 @@ fn compression_suffixes(format: DecodeMode) -> &'static [&'static str] {
 ///
 /// # Errors
 ///
-/// Returns [`Error::InvalidSuffix`] if the suffix is rejected.
+/// Returns [`Error::InvalidSuffix`] if the suffix is rejected, which is reported with
+/// non-printable characters masked like upstream does.
 pub fn validate_suffix(suffix: &str) -> std::result::Result<(), Error> {
     let has_separator = suffix
         .chars()
         .any(|c| std::path::is_separator(c) || (cfg!(windows) && c == ':'));
     if suffix.is_empty() || has_separator {
         return Err(Error::InvalidSuffix {
-            suffix: suffix.to_string(),
+            suffix: mask_nonprint(suffix),
         });
     }
     Ok(())
@@ -132,7 +134,7 @@ fn compressed_name(input: &Path, suffix: Option<&str>, format: DecodeMode) -> Re
     {
         return Err(DiagnosticCause::from(Warning::AlreadyHasSuffix {
             path: input.to_path_buf(),
-            suffix: existing.to_string(),
+            suffix: mask_nonprint(existing),
         }));
     }
 

@@ -7,6 +7,7 @@ use thiserror::Error;
 use xz_core::config::StreamSummary;
 
 use crate::utils::bytes::round_up_to_mib;
+use crate::utils::nonprint::mask_nonprint;
 
 /// Formats `std::io::Error` similar to `strerror(3)` output, without the trailing
 /// `"(os error N)"` suffix that Rust includes by default.
@@ -310,13 +311,18 @@ impl Diagnostic {
 
     /// Returns the lines of the message, which upstream `xz` prints each with a message of
     /// its own: the message about the error, then each line of [`Error::detail`].
+    ///
+    /// Like upstream, non-printable characters in the name of the file are masked, as they
+    /// are in the locale selected by [`crate::init_locale`], or else in the C locale.
     pub fn lines(&self) -> Vec<String> {
         let error = self.cause.as_error();
         let headline = if error.is_some_and(Error::is_file_independent) {
             format!("{}: {}", self.program, self.cause)
         } else {
             match self.file.as_deref() {
-                Some(file) => format!("{}: {}: {}", self.program, file.display(), self.cause),
+                Some(file) => {
+                    format!("{}: {}: {}", self.program, mask_nonprint(file), self.cause)
+                }
                 None => format!("{}: (stdin): {}", self.program, self.cause),
             }
         };
@@ -422,7 +428,7 @@ pub enum Warning {
     AlreadyHasSuffix {
         /// Path to the input file
         path: PathBuf,
-        /// The suffix that already exists
+        /// The suffix that already exists, with non-printable characters masked
         suffix: String,
     },
 
@@ -544,7 +550,7 @@ pub enum Error {
     /// `--suffix` value is empty or contains a directory separator
     #[error("{suffix}: Invalid filename suffix")]
     InvalidSuffix {
-        /// The rejected suffix
+        /// The rejected suffix, with non-printable characters masked
         suffix: String,
     },
 
@@ -654,14 +660,15 @@ pub enum Error {
     /// The value of a numeric option doesn't start with a decimal digit
     #[error("{value}: Value is not a non-negative decimal integer")]
     NotNonNegativeInteger {
-        /// The value without leading blanks (and the `%` of a percentage)
+        /// The value without leading blanks (and the `%` of a percentage), with
+        /// non-printable characters masked
         value: String,
     },
 
     /// The value of a numeric option has a suffix other than those of KiB, MiB and GiB
     #[error("{suffix}: Invalid multiplier suffix")]
     InvalidMultiplierSuffix {
-        /// The suffix following the digits
+        /// The suffix following the digits, with non-printable characters masked
         suffix: String,
     },
 
@@ -679,7 +686,7 @@ pub enum Error {
     /// The value of `--block-list` is empty or begins with a comma
     #[error("{value}: Invalid argument to --block-list")]
     InvalidBlockList {
-        /// The value of the option
+        /// The value of the option, with non-printable characters masked
         value: String,
     },
 
@@ -887,8 +894,9 @@ pub enum Error {
     },
 
     /// Failed to open the list of input file names given with `--files` or `--files0`,
-    /// which is reported with the name given on the command line like upstream `xz` does
-    #[error("{}: {source}", path.display())]
+    /// which is reported with the name given on the command line, with non-printable
+    /// characters masked, like upstream `xz` does
+    #[error("{}: {source}", mask_nonprint(path))]
     OpenFileList {
         /// Path of the list as given on the command line
         path: PathBuf,
@@ -1249,7 +1257,7 @@ mod tests {
 
     /// Test that the statistics are printed only between the lines of a diagnostic that
     /// upstream prints with messages of their own, not within a file name that contains a
-    /// newline.
+    /// newline, which is masked like upstream does.
     #[test]
     fn progress_is_not_printed_within_file_name() {
         let mut report = Report::default();
@@ -1264,7 +1272,7 @@ mod tests {
         assert_eq!(statistics.next(), Some("a: 2 B"));
         assert_eq!(
             report.stderr_messages(0),
-            ["a: 1 B", "xz: a\nb: File is empty"]
+            ["a: 1 B", "xz: a?b: File is empty"]
         );
     }
 }

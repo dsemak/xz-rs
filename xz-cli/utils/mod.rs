@@ -7,5 +7,6 @@ pub mod argfiles;
 
 pub(crate) mod bytes;
 pub(crate) mod getopt;
+pub(crate) mod nonprint;
 pub(crate) mod progname;
 pub(crate) mod xz_program;
