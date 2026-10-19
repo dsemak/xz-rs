@@ -10,7 +10,7 @@ pub use encode::FlushTimeout;
 #[cfg(feature = "async")]
 pub use r#async::{compress_async, decompress_async};
 pub use sync::{
-    compress, decompress, prepare_compress, prepare_decompress, PreparedCompression,
+    compress, decompress, prepare_compress, prepare_decompress, FailedCoder, PreparedCompression,
     PreparedDecompression, ProgressSink,
 };
 

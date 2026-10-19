@@ -378,6 +378,91 @@ fn signal_during_multi_threaded_decompression_stops_promptly() {
     }
 }
 
+/// Like upstream, which calls `lzma_get_progress()` when it shows the statistics of
+/// `--verbose` after a signal has aborted decompression, they count the data that the
+/// threads of the multi-threaded decoder have decoded while xz waited for more input, as
+/// with one thread, instead of being left out as if nothing had been decoded.
+#[test]
+fn verbose_statistics_after_signal_count_data_decoded_by_threads() {
+    let dir = tempfile::tempdir().unwrap();
+    let compressed = dir.path().join("text.xz");
+    let text: String = (0..100_000_u64)
+        .map(|i| format!("line {} of the test data\n", i * i % 7919))
+        .collect();
+    // The Blocks have their sizes in their headers, so that the threads decode them.
+    write_compressed(
+        "xz",
+        &["-1", "-T2", "--block-size=256KiB"],
+        &compressed,
+        text.as_bytes(),
+    );
+    let data = std::fs::read(&compressed).unwrap();
+
+    let mut statistics = Vec::new();
+    for threads in ["-T1", "-T2"] {
+        let mut command = ChildGuard::command(
+            "xz",
+            &[Path::new("-dcv"), Path::new(threads)],
+            &[],
+            libc::SIGTERM,
+            libc::SIG_DFL,
+        );
+        command.stdin(Stdio::piped());
+        let mut child = ChildGuard::spawn(&mut command);
+        let mut stdin = child.0.stdin.take().unwrap();
+        stdin.write_all(&data[..data.len() / 2]).unwrap();
+        // Give xz time to read the input and its threads time to decode it. Decoding these
+        // few hundred KiB takes a few milliseconds, so a second leaves a wide margin; the
+        // progress requested by a signal can't tell when it is done, since it shows the
+        // sizes only in MiB.
+        std::thread::sleep(Duration::from_secs(1));
+        child.kill(libc::SIGTERM, false);
+
+        let (status, stderr) = child.wait();
+        drop(stdin);
+        assert_eq!(
+            status.signal(),
+            Some(libc::SIGTERM),
+            "{threads}: {status:?}"
+        );
+        let line = stderr.strip_suffix('\n').unwrap_or_default();
+        assert!(!line.contains('\n'), "{threads}: {stderr:?}");
+        // The elapsed time follows the sizes and the ratio.
+        let sizes = line.split(", ").next().unwrap_or_default();
+        assert!(sizes.starts_with("(stdin): "), "{threads}: {stderr:?}");
+        statistics.push(sizes.to_string());
+    }
+    assert_eq!(statistics[0], statistics[1]);
+}
+
+/// Like upstream, the statistics of `--verbose` are shown also when a signal aborts
+/// multi-threaded compression, which waits for more input to fill its Block.
+#[test]
+fn verbose_statistics_after_signal_during_multi_threaded_compression() {
+    let mut command = ChildGuard::command(
+        "xz",
+        &[Path::new("-cv"), Path::new("-T2")],
+        &[],
+        libc::SIGTERM,
+        libc::SIG_DFL,
+    );
+    command.stdin(Stdio::piped());
+    let mut child = ChildGuard::spawn(&mut command);
+    let mut stdin = child.0.stdin.take().unwrap();
+    stdin.write_all(&generate_random_data(MB)).unwrap();
+    // Give xz time to hand the input to its threads, which write the Stream Header.
+    std::thread::sleep(Duration::from_secs(1));
+    child.kill(libc::SIGTERM, false);
+
+    let (status, stderr) = child.wait();
+    drop(stdin);
+    assert_eq!(status.signal(), Some(libc::SIGTERM), "{status:?}");
+    let line = stderr.strip_suffix('\n').unwrap_or_default();
+    assert!(!line.contains('\n'), "{stderr:?}");
+    assert!(line.starts_with("(stdin): "), "{stderr:?}");
+    assert!(line.contains(" / ") && line.contains(" = "), "{stderr:?}");
+}
+
 /// Like upstream, a signal that the parent has left ignored stays ignored.
 #[test]
 fn ignored_signal_does_not_abort_compression() {

@@ -27,7 +27,8 @@ pub use args::{
 pub use config::{CliConfig, OperationMode, DEFAULT_BUFFER_SIZE, LZMA_EXTENSION, XZ_EXTENSION};
 pub use error::{
     format_diagnostic_for_stderr, format_option_error, print_usage_error, Diagnostic,
-    DiagnosticCause, Error, ExitStatus, IoErrorNoCode, Report, Result, Severity, Warning,
+    DiagnosticCause, Error, ExitStatus, IoErrorNoCode, ProgressMessage, Report, Result, Severity,
+    Warning,
 };
 pub use filters::{filters_help, FilterChains};
 pub use io::{

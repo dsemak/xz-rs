@@ -107,9 +107,8 @@ pub struct Report {
     pub status: ExitStatus,
     /// All per-file and invocation-level diagnostics encountered.
     pub diagnostics: Vec<Diagnostic>,
-    /// The messages of the progress indicator of `--verbose`, in order, each with the
-    /// number of [`Self::diagnostics`] that precede it.
-    pub progress: Vec<(usize, String)>,
+    /// The messages of the progress indicator of `--verbose`, in order.
+    pub progress: Vec<ProgressMessage>,
     /// Quiet level with which the diagnostics and the messages of the progress indicator
     /// are printed to stderr as soon as they are recorded, if they are.
     print_quiet: Option<u8>,
@@ -131,13 +130,39 @@ impl Report {
 
     /// Records a diagnostic and updates aggregated status.
     pub fn record(&mut self, cause: DiagnosticCause, program: &str, file: Option<&Path>) {
+        self.record_with_progress(cause, program, file, || None);
+    }
+
+    /// Records a diagnostic like [`Self::record`], preceding each of its lines with the
+    /// message of the progress indicator that `progress` returns then, if any.
+    ///
+    /// Like upstream `xz`, which shows the statistics of its progress indicator so far before
+    /// each message while it processes a file, `progress` is called before each line, as
+    /// upstream prints each additional line (see [`Error::detail`]) with a message of its
+    /// own. It isn't called if the report prints the diagnostics as they are recorded and
+    /// `-q/-qq` suppresses this one; otherwise the messages it returns are kept even if
+    /// [`Self::stderr_messages`] leaves out the diagnostic.
+    pub(crate) fn record_with_progress(
+        &mut self,
+        cause: DiagnosticCause,
+        program: &str,
+        file: Option<&Path>,
+        mut progress: impl FnMut() -> Option<String>,
+    ) {
         self.status.observe_cli_error(&cause);
         let diagnostic = Diagnostic::new(cause, program, file);
-        if let Some(message) = self
+        if self
             .print_quiet
-            .and_then(|quiet| format_diagnostic_for_stderr(quiet, &diagnostic))
+            .is_none_or(|quiet| is_shown(quiet, &diagnostic))
         {
-            self.print(&message);
+            for (lines, line) in diagnostic.lines().iter().enumerate() {
+                if let Some(message) = progress() {
+                    self.push_progress(lines, message);
+                }
+                if self.print_quiet.is_some() {
+                    self.print(line);
+                }
+            }
         }
         self.diagnostics.push(diagnostic);
     }
@@ -145,10 +170,20 @@ impl Report {
     /// Records a message of the progress indicator, which follows the diagnostics recorded
     /// so far.
     pub fn record_progress(&mut self, message: String) {
+        self.push_progress(0, message);
+    }
+
+    /// Records `text` of the progress indicator, which follows the diagnostics recorded so
+    /// far and `lines` lines of the next one.
+    fn push_progress(&mut self, lines: usize, text: String) {
         if self.print_quiet.is_some() {
-            self.print(&message);
+            self.print(&text);
         }
-        self.progress.push((self.diagnostics.len(), message));
+        self.progress.push(ProgressMessage {
+            diagnostics: self.diagnostics.len(),
+            lines,
+            text,
+        });
     }
 
     /// Prints `line` of the progress indicator on a terminal to stderr without ending the
@@ -188,18 +223,51 @@ impl Report {
     /// Returns the diagnostics and the messages of the progress indicator in the order in
     /// which they are printed to stderr, formatting the diagnostics with
     /// [`format_diagnostic_for_stderr`] and leaving out those that `quiet` suppresses.
+    ///
+    /// A diagnostic is split where messages of the progress indicator are printed between its
+    /// lines (see [`ProgressMessage::lines`]).
     pub fn stderr_messages(&self, quiet: u8) -> Vec<String> {
         let mut progress = self.progress.iter().peekable();
         let mut messages = Vec::with_capacity(self.diagnostics.len() + self.progress.len());
         for (index, diagnostic) in self.diagnostics.iter().enumerate() {
-            while let Some((_, message)) = progress.next_if(|(before, _)| *before <= index) {
-                messages.push(message.clone());
+            if !is_shown(quiet, diagnostic) {
+                continue;
             }
-            messages.extend(format_diagnostic_for_stderr(quiet, diagnostic));
+            let mut pending: Option<String> = None;
+            for (lines, line) in diagnostic.lines().into_iter().enumerate() {
+                while let Some(message) = progress.next_if(|message| {
+                    message.diagnostics < index
+                        || message.diagnostics == index && message.lines <= lines
+                }) {
+                    messages.extend(pending.take());
+                    messages.push(message.text.clone());
+                }
+                match &mut pending {
+                    Some(pending) => {
+                        pending.push('\n');
+                        pending.push_str(&line);
+                    }
+                    None => pending = Some(line),
+                }
+            }
+            messages.extend(pending);
         }
-        messages.extend(progress.map(|(_, message)| message.clone()));
+        messages.extend(progress.map(|message| message.text.clone()));
         messages
     }
+}
+
+/// A message of the progress indicator of `--verbose` recorded in a [`Report`], with where
+/// it is printed among the diagnostics.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProgressMessage {
+    /// Number of [`Report::diagnostics`] printed before the message.
+    pub diagnostics: usize,
+    /// Number of lines of the next diagnostic printed before the message, which is nonzero
+    /// if the message is printed between the lines of a diagnostic (see [`Error::detail`]).
+    pub lines: usize,
+    /// The message.
+    pub text: String,
 }
 
 /// A structured CLI diagnostic that preserves the underlying failure and context.
@@ -239,23 +307,33 @@ impl Diagnostic {
             cause,
         }
     }
+
+    /// Returns the lines of the message, which upstream `xz` prints each with a message of
+    /// its own: the message about the error, then each line of [`Error::detail`].
+    pub fn lines(&self) -> Vec<String> {
+        let error = self.cause.as_error();
+        let headline = if error.is_some_and(Error::is_file_independent) {
+            format!("{}: {}", self.program, self.cause)
+        } else {
+            match self.file.as_deref() {
+                Some(file) => format!("{}: {}: {}", self.program, file.display(), self.cause),
+                None => format!("{}: (stdin): {}", self.program, self.cause),
+            }
+        };
+        let detail = error.map(Error::detail).unwrap_or_default();
+        std::iter::once(headline)
+            .chain(
+                detail
+                    .into_iter()
+                    .map(|line| format!("{}: {line}", self.program)),
+            )
+            .collect()
+    }
 }
 
 impl std::fmt::Display for Diagnostic {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let error = self.cause.as_error();
-        if error.is_some_and(Error::is_file_independent) {
-            write!(f, "{}: {}", self.program, self.cause)?;
-        } else {
-            match self.file.as_deref() {
-                Some(file) => write!(f, "{}: {}: {}", self.program, file.display(), self.cause)?,
-                None => write!(f, "{}: (stdin): {}", self.program, self.cause)?,
-            }
-        }
-        for line in error.map(Error::detail).unwrap_or_default() {
-            write!(f, "\n{}: {line}", self.program)?;
-        }
-        Ok(())
+        f.write_str(&self.lines().join("\n"))
     }
 }
 
@@ -278,11 +356,13 @@ impl std::error::Error for Diagnostic {
 /// otherwise returns a formatted message suitable for stderr, which has more lines if
 /// upstream prints them (see [`Error::detail`]).
 pub fn format_diagnostic_for_stderr(quiet: u8, diagnostic: &Diagnostic) -> Option<String> {
-    if quiet >= 2 || quiet >= 1 && diagnostic.cause.severity() == Severity::Warning {
-        return None;
-    }
+    is_shown(quiet, diagnostic).then(|| diagnostic.to_string())
+}
 
-    Some(diagnostic.to_string())
+/// Returns whether `diagnostic` is printed to stderr with quiet level `quiet` (as counted by
+/// `-q` occurrences).
+fn is_shown(quiet: u8, diagnostic: &Diagnostic) -> bool {
+    quiet < 2 && (quiet < 1 || diagnostic.cause.severity() != Severity::Warning)
 }
 
 /// Prints a diagnostic about the use of the command line to stderr, respecting `-q/-qq`.
@@ -1119,6 +1199,72 @@ mod tests {
                 "xz: b: File is empty",
                 "b: 1 B / 1 B = 1.000",
             ]
+        );
+    }
+
+    /// Test that, like upstream, which prints each additional line of a diagnostic with a
+    /// message of its own, the statistics that the progress indicator shows before each line
+    /// are printed between the lines, in the order in which they were recorded.
+    #[test]
+    fn progress_is_printed_between_lines_of_diagnostic() {
+        let mut report = Report::default();
+        let mut statistics = ["m: 1 B / 2 B = 0.500", "m: 1 B / 3 B = 0.333"].into_iter();
+        report.record_with_progress(
+            DiagnosticCause::from(Error::MemlimitExceeded {
+                required: 3 << 20,
+                limit: 2 << 20,
+            }),
+            "xz",
+            Some(Path::new("m")),
+            || statistics.next().map(str::to_string),
+        );
+        report.record_progress("m: 1 B / 4 B = 0.250".into());
+        report.record_with_progress(
+            DiagnosticCause::from(Error::ListFileEmpty),
+            "xz",
+            Some(Path::new("n")),
+            || None,
+        );
+
+        assert_eq!(
+            report.stderr_messages(0),
+            [
+                "m: 1 B / 2 B = 0.500",
+                "xz: m: Memory usage limit reached",
+                "m: 1 B / 3 B = 0.333",
+                "xz: 3 MiB of memory is required. The limit is 2 MiB.",
+                "m: 1 B / 4 B = 0.250",
+                "xz: n: File is empty",
+            ]
+        );
+        assert_eq!(
+            report.stderr_messages(2),
+            [
+                "m: 1 B / 2 B = 0.500",
+                "m: 1 B / 3 B = 0.333",
+                "m: 1 B / 4 B = 0.250",
+            ]
+        );
+    }
+
+    /// Test that the statistics are printed only between the lines of a diagnostic that
+    /// upstream prints with messages of their own, not within a file name that contains a
+    /// newline.
+    #[test]
+    fn progress_is_not_printed_within_file_name() {
+        let mut report = Report::default();
+        let mut statistics = ["a: 1 B", "a: 2 B"].into_iter();
+        report.record_with_progress(
+            DiagnosticCause::from(Error::ListFileEmpty),
+            "xz",
+            Some(Path::new("a\nb")),
+            || statistics.next().map(str::to_string),
+        );
+
+        assert_eq!(statistics.next(), Some("a: 2 B"));
+        assert_eq!(
+            report.stderr_messages(0),
+            ["a: 1 B", "xz: a\nb: File is empty"]
         );
     }
 }

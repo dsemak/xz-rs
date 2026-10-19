@@ -314,6 +314,9 @@ pub struct DecoderSession {
     consumed: usize,
     total_in: u64,
     total_out: u64,
+    /// Bytes of output returned by the last call of [`Self::run`] that haven't been
+    /// recorded with [`Self::record_output`] yet.
+    unwritten: usize,
     /// Format of the input, which the decoder has been built for: the format detected from
     /// the first bytes of the input once the session has bootstrapped, and before that the
     /// format whose decoder [`DecompressionOptions::build_decoder`] builds.
@@ -344,6 +347,7 @@ impl DecoderSession {
             consumed: 0,
             total_in: 0,
             total_out: 0,
+            unwritten: 0,
             format: InputFormat::of_input(options.mode(), &[]),
             bootstrapped: false,
             finishing: false,
@@ -385,6 +389,13 @@ impl DecoderSession {
     /// Returns [`Error::Aborted`] if the abort check asks to stop, or the error of the
     /// decoder.
     pub fn run(&mut self, options: &DecompressionOptions) -> Result<RunOutcome> {
+        let outcome = self.advance(options)?;
+        self.unwritten = outcome.written;
+        Ok(outcome)
+    }
+
+    /// Performs [`Self::run`] apart from keeping track of the output it returns.
+    fn advance(&mut self, options: &DecompressionOptions) -> Result<RunOutcome> {
         if let Some(err) = self.pending_error.take() {
             return Err(err);
         }
@@ -552,6 +563,7 @@ impl DecoderSession {
     /// Records bytes successfully written by the wrapper.
     pub fn record_output(&mut self, written: usize) {
         self.total_out += written as u64;
+        self.unwritten = self.unwritten.saturating_sub(written);
     }
 
     /// Builds the final stream summary.
@@ -562,12 +574,13 @@ impl DecoderSession {
     /// Returns the input the decoder has processed and the output it has produced so far,
     /// like upstream `xz` shows in its progress indicator with `lzma_get_progress()`.
     ///
-    /// This differs from [`Self::summary`] only with the multi-threaded decoder, whose
-    /// threads decode the input after it has been consumed and whose output is returned
-    /// after it has been produced. Output that has been returned but not recorded with
-    /// [`Self::record_output`] yet doesn't count.
+    /// Unlike [`Self::summary`], this counts the output returned by the last call of
+    /// [`Self::run`] that hasn't been recorded with [`Self::record_output`] yet, e.g. because
+    /// writing it has failed, and with the multi-threaded decoder, the input and output of
+    /// its threads, which decode the input after it has been consumed and whose output is
+    /// returned after it has been produced.
     pub fn progress(&mut self) -> StreamSummary {
-        self.decoder_position(self.total_in, self.total_out)
+        self.decoder_position(self.total_in, self.total_out + self.unwritten as u64)
     }
 
     /// Returns the position of the decoder like [`Self::progress`] once `total_in` bytes have

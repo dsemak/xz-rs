@@ -6,7 +6,7 @@ use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 
 use xz_core::config::StreamSummary;
-use xz_core::pipeline::{PreparedCompression, ProgressSink};
+use xz_core::pipeline::{FailedCoder, PreparedCompression, ProgressSink};
 
 use crate::config::{CliConfig, OperationMode};
 use crate::error::{
@@ -171,7 +171,7 @@ trait FileReport: WarningSink {
     /// precede those about completing the output file.
     fn statistics(&mut self, message: String);
 
-    /// Receives the progress that a signal has requested while the data is processed (see
+    /// Receives the progress shown while the data is processed (see
     /// [`FileProgress::update`]).
     fn progress_update(&mut self, update: ProgressUpdate);
 }
@@ -248,7 +248,7 @@ impl FileReport for FileRecorder<'_> {
 }
 
 /// The report of a file whose data is processed, which keeps track of its position and
-/// shows its progress when a signal requests it.
+/// shows its progress while it is processed.
 struct TrackedFile<'a, R> {
     /// Report receiving the warnings and the progress.
     report: &'a mut R,
@@ -272,21 +272,22 @@ impl<R: FileReport> ProgressSink for TrackedFile<'_, R> {
     }
 
     /// Like upstream `message_progress_update()`, the progress is shown after a step of the
-    /// coder once each time a signal has requested it (see
-    /// [`signals::take_progress_request`]).
+    /// coder when it is due (see [`FileProgress::update`]).
     fn step(&mut self) {
-        if signals::take_progress_request() {
-            if let Some(update) = self.report.progress().update(self.position) {
-                self.report.progress_update(update);
-            }
+        if let Some(update) = self.report.progress().update(self.position) {
+            self.report.progress_update(update);
         }
+    }
+
+    fn failed(&mut self, coder: Box<dyn FailedCoder>) {
+        self.report.progress().record_failed_coder(coder);
     }
 }
 
 /// Performs [`process_file`] after standard input has been checked by
 /// [`check_stdin_processing`], passing the warnings and the final statistics of the progress
-/// indicator to `report` as they are produced. The final statistics of processing that has
-/// failed are kept in the progress indicator of `report`.
+/// indicator to `report` as they are produced. The progress indicator of `report` keeps
+/// where processing that has failed has stopped (see [`FileProgress::failure_statistics`]).
 ///
 /// # Errors
 ///
@@ -471,9 +472,9 @@ fn start_operation(
 }
 
 /// Performs the `operation` started by [`start_operation`] for [`process_file`], passing
-/// warnings and the final statistics of the progress indicator to `report`, or recording the
-/// statistics in its progress indicator if the operation fails. The progress indicator has
-/// been started (see [`FileProgress::start`]).
+/// warnings and the final statistics of the progress indicator to `report`, or recording
+/// where the operation has stopped in its progress indicator if it fails. The progress
+/// indicator has been started (see [`FileProgress::start`]).
 ///
 /// # Errors
 ///
@@ -708,12 +709,12 @@ fn process_and_record(
         progress,
     };
     let result = process_file_with_warnings(input, config, &mut recorder);
-    indicator.end_file(&recorder.progress);
+    let mut progress = recorder.progress;
+    indicator.end_file(&progress);
 
-    // Like upstream, the final statistics of processing that has failed come before and
-    // after the error.
+    // Like upstream, the statistics of processing that has failed come before each line of
+    // the error and after it.
     if let Err(FileFailure { error, warnings }) = result {
-        let failed = recorder.progress.take_failed();
         let broken_pipe = is_broken_pipe(&error);
         if broken_pipe && !broken_pipe_is_reported() {
             // Like upstream on Windows, where there is no `SIGPIPE`, the exit status still
@@ -724,12 +725,9 @@ fn process_and_record(
         } else if !signals::io_aborted() {
             // Like upstream, failing because a signal aborted reading or writing is not
             // reported, but another error that occurred meanwhile is.
-            if let Some(statistics) = &failed {
-                report.record_progress(statistics.clone());
-            }
-            report.record(error, program, file);
+            report.record_with_progress(error, program, file, || progress.failure_statistics());
         }
-        if let Some(statistics) = failed {
+        if let Some(statistics) = progress.failure_statistics() {
             report.record_progress(statistics);
         }
         for warning in warnings {

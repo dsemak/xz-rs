@@ -215,6 +215,61 @@ add_test!(
     }
 );
 
+// Like upstream, which prints the memory needed after the error "Memory usage limit
+// reached" as a message of its own, the statistics so far are shown before each line, as
+// they are before every message while a file is processed. The first Stream of `m09.xz`
+// needs less memory than the limit, the second one more.
+//
+// Upstream 5.8.4 shows the compressed size of the statistics instead of the memory needed
+// on the second line ("5332 B MiB of memory is required"), as `progress_sizes()` overwrites
+// the static buffer of `message_mem_needed()` that holds the formatted number. That bug
+// isn't copied: the memory needed is shown as without `--verbose`. So upstream may show
+// either line, in case a later version fixes the bug.
+#[cfg(unix)]
+add_test!(verbose_shows_statistics_before_each_line_of_error, async {
+    let mut fixture = fixture();
+    let data: String = (0..2000_u32)
+        .map(|i| format!("line {} of the test data\n", i * i % 7919))
+        .collect();
+    std::fs::write(fixture.root_dir_path().join("m09"), data).unwrap();
+    let input = fixture.path("m09");
+    let mut compressed = Vec::new();
+    for preset in ["-1", "-9"] {
+        let output = fixture
+            .run_cargo("xz", &["-zc", preset, "-T1", &input])
+            .await;
+        assert_eq!(output.status.code(), Some(0));
+        compressed.extend(output.stdout_raw);
+    }
+    std::fs::write(fixture.root_dir_path().join("m09.xz"), compressed).unwrap();
+
+    let path = fixture.path("m09.xz");
+    let args = ["-tv", "-T1", "-M5MiB", &path];
+    let dir = format!("{}/", fixture.root_dir_path().display());
+    let expected = concat!(
+        "m09.xz: 55.2 %, 5332 B / 52.4 KiB = 0.099\n",
+        "m09.xz: Memory usage limit reached\n",
+        "m09.xz: 55.2 %, 5332 B / 52.4 KiB = 0.099\n",
+        "2 MiB of memory is required. The limit is 5 MiB.\n",
+        "m09.xz: 55.2 %, 5332 B / 52.4 KiB = 0.099",
+    );
+    let upstream_bug = expected.replace("2 MiB of memory", "5332 B MiB of memory");
+    let runs = [
+        Some((BinaryType::cargo("xz"), vec![expected])),
+        find_upstream_binary("xz")
+            .map(|_| (BinaryType::system("xz"), vec![expected, &upstream_bug])),
+    ];
+    for (binary, accepted) in runs.into_iter().flatten() {
+        let program = binary.get_path();
+        let output = fixture
+            .run_with_stdin_raw_env(binary, &args, b"", &[("LC_ALL", "C")])
+            .await;
+        assert_eq!(output.status.code(), Some(1), "{program}");
+        let stderr = strip_program_names(&output.stderr.replace(&dir, ""), &[&program, "xz"]);
+        assert!(accepted.contains(&stderr.as_str()), "{program}: {stderr:?}");
+    }
+});
+
 /// Runs the `xz` at `program` with `options` followed by the file `name` of `fixture` in
 /// the C locale like [`run_xz`], with standard output written to the file `out` of
 /// `fixture`, and with the size of the files it writes limited to `limit` bytes and `SIGXFSZ`

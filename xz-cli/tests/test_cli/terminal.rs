@@ -458,6 +458,78 @@ fn requested_progress_is_replaced_on_terminal() {
     assert_eq!(output.matches('\n').count(), 1, "{output:?}");
 }
 
+/// Returns the number of seconds of the elapsed time `M:SS` or `H:MM:SS` shown in `line` of
+/// the progress indicator.
+fn elapsed_seconds(line: &str) -> u64 {
+    let time = line
+        .split_whitespace()
+        .find(|field| field.contains(':'))
+        .unwrap_or_else(|| panic!("no elapsed time in {line:?}"));
+    time.split(':').fold(0, |seconds, part| {
+        seconds * 60 + part.parse::<u64>().unwrap()
+    })
+}
+
+/// Like upstream, with `--verbose` the progress indicator on a terminal is updated every
+/// second while a file is processed, without a signal requesting it: first a second after
+/// processing has started and then a second after each update, which replaces the previous
+/// one without ending the line until the final statistics.
+#[test]
+fn progress_is_updated_every_second_on_terminal() {
+    let pty = Pty::open();
+    let mut child = BinaryType::cargo("xz")
+        .command()
+        .args(["-c", "-T1", "-v"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(pty.stdio())
+        .spawn()
+        .unwrap();
+
+    // Feed data until the progress has been updated twice.
+    let mut stdin = child.stdin.take().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let feeding = Arc::clone(&stop);
+    let feeder = std::thread::spawn(move || {
+        let chunk = generate_random_data(64 * 1024);
+        while !feeding.load(Ordering::Relaxed) {
+            stdin.write_all(&chunk).unwrap();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    });
+    let reader = drain(child.stdout.take().unwrap());
+
+    // The empty column of the remaining time ends each update.
+    let mut first = Vec::new();
+    pty.read_until(&mut first, b"          \r");
+    let mut second = Vec::new();
+    pty.read_until(&mut second, b"          \r");
+    stop.store(true, Ordering::Relaxed);
+    feeder.join().unwrap();
+    let mut last = Vec::new();
+    pty.read_until(&mut last, b"\r\n");
+
+    let status = wait(&mut child, "xz -c -T1 -v");
+    reader.join().unwrap();
+    assert!(status.success(), "{status:?}");
+    let (first, second, last) = (
+        String::from_utf8(first).unwrap(),
+        String::from_utf8(second).unwrap(),
+        String::from_utf8(last).unwrap(),
+    );
+    for update in [&first, &second] {
+        assert!(update.starts_with("\r  --- %"), "{update:?}");
+        assert!(!update.contains('\n'), "{update:?}");
+    }
+    assert!(elapsed_seconds(&first) >= 1, "{first:?}");
+    assert!(
+        elapsed_seconds(&second) > elapsed_seconds(&first),
+        "{first:?} {second:?}"
+    );
+    assert!(last.contains("\r  100 %"), "{last:?}");
+    assert_eq!(last.matches('\n').count(), 1, "{last:?}");
+}
+
 /// Creates `a.xz`, `b.xz` and `c.xz` in `dir`, holding "A\n", "B\n" and "C\n".
 fn create_pager_files(dir: &Path) {
     for name in ["a", "b", "c"] {

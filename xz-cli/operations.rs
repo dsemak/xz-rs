@@ -16,8 +16,8 @@ use xz_core::{
         FilterType, Flags, LzmaOptions, MemlimitAdjustment,
     },
     pipeline::{
-        prepare_compress, prepare_decompress, PreparedCompression, PreparedDecompression,
-        ProgressSink,
+        prepare_compress, prepare_decompress, FailedCoder, PreparedCompression,
+        PreparedDecompression, ProgressSink,
     },
     BackendError, Error as CoreError, UnknownInputPolicy, XZ_STREAM_HEADER_SIZE,
 };
@@ -828,6 +828,10 @@ impl<R: WarningSink + ProgressSink> ProgressSink for UnsupportedCheckReporter<'_
 
     fn step(&mut self) {
         self.report.step();
+    }
+
+    fn failed(&mut self, coder: Box<dyn FailedCoder>) {
+        self.report.failed(coder);
     }
 }
 
