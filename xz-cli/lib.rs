@@ -32,12 +32,10 @@ pub use error::{
 };
 pub use filters::{filters_help, FilterChains};
 pub use io::{
-    generate_output_filename, has_compression_extension, open_input, open_input_file, open_output,
-    validate_suffix, write_stdout,
+    generate_output_filename, open_input, open_input_file, open_output, validate_suffix,
+    write_stdout,
 };
-pub use operations::{
-    check_compression_settings, compress_file, decompress_file, decompress_like_xz_cdfqq,
-};
+pub use operations::{check_compression_settings, compress_file, decompress_file};
 pub use process::{process_file, run_cli, run_cli_with_listed_files, ListedFiles};
 pub use signals::{
     caught_signal, exit_if_signaled, exit_if_terminated_by_signal, inherit_ignored_sigpipe,
@@ -47,5 +45,6 @@ pub use signals::{
 pub use terminal::check_compressed_output;
 pub use utils::argfiles;
 pub use utils::progname::progname;
+pub use utils::xz_program::xz_program;
 pub use xz_args::Invocation;
 pub use xz_main::xz_main;

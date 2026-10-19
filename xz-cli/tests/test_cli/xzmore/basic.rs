@@ -1,3 +1,7 @@
+use std::process::Stdio;
+
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
 use crate::add_test;
 use crate::common::{BinaryType, Fixture};
 
@@ -101,4 +105,36 @@ add_test!(stdin_plain_passes_through_to_pager, async {
 
     assert!(out.status.success(), "{}", out.stderr);
     assert_eq!(out.stdout_raw.as_slice(), contents);
+});
+
+// Like the `xz -cdfqQ | eval "$PAGER"` pipeline of upstream, the pager gets the data as it is
+// decompressed, before the end of the input.
+add_test!(input_is_shown_as_it_is_decompressed, async {
+    let mut child = tokio::process::Command::from(BinaryType::cargo("xzmore").command())
+        .env("PAGER", "cat")
+        .env_remove("XZ_DEFAULTS")
+        .env_remove("XZ_OPT")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+
+    // Enough data to pass through the buffers of `xz`, while standard input is kept open.
+    let data = "y\n".repeat(512 * 1024);
+    let mut stdin = child.stdin.take().unwrap();
+    let writer = tokio::spawn(async move {
+        // Writing fails once xzmore has been killed.
+        let _ = stdin.write_all(data.as_bytes()).await;
+        stdin
+    });
+
+    let mut stdout = child.stdout.take().unwrap();
+    let mut shown = [0u8; 4];
+    stdout.read_exact(&mut shown).await.unwrap();
+    assert_eq!(&shown, b"y\ny\n");
+
+    child.kill().await.unwrap();
+    writer.abort();
 });

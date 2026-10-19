@@ -8,33 +8,6 @@ use xz_core::pipeline::compress;
 use super::*;
 use crate::error::WarningSink;
 
-/// Test recognition of valid compression extensions
-#[test]
-fn has_compression_extension_valid() {
-    assert!(has_compression_extension(Path::new("file.xz")));
-    assert!(has_compression_extension(Path::new("file.lzma")));
-    assert!(has_compression_extension(Path::new("FILE.XZ")));
-    assert!(has_compression_extension(Path::new("FILE.LZMA")));
-    assert!(has_compression_extension(Path::new("archive.tar.xz")));
-}
-
-/// Test rejection of non-compression extensions
-#[test]
-fn has_compression_extension_invalid() {
-    assert!(!has_compression_extension(Path::new("file.txt")));
-    assert!(!has_compression_extension(Path::new("file.gz")));
-    assert!(!has_compression_extension(Path::new("file.tar")));
-    assert!(!has_compression_extension(Path::new("file")));
-    assert!(!has_compression_extension(Path::new("file.xz.txt")));
-}
-
-/// Test paths without extensions
-#[test]
-fn has_compression_extension_no_extension() {
-    assert!(!has_compression_extension(Path::new("filename")));
-    assert!(!has_compression_extension(Path::new("/path/to/file")));
-}
-
 /// Test that only compressing or decompressing raw data into files needs `--suffix`.
 #[test]
 fn raw_format_requires_suffix_only_for_files() {
@@ -962,44 +935,4 @@ fn read_errors_are_reported_about_input() {
         message.starts_with("xz: (stdin): Read error: "),
         "unexpected message: {message}"
     );
-}
-
-/// Test that `decompress_like_xz_cdfqq` decompresses like `xz -cdfqQ`: data in an unknown
-/// format is copied unchanged, the data decompressed before an error is kept, and only
-/// errors, not warnings, make it fail.
-#[test]
-fn decompress_like_xz_cdfqq_matches_upstream() {
-    let dir = tempfile::tempdir().unwrap();
-    let write = |name: &str, contents: &[u8]| {
-        let path = dir.path().join(name);
-        std::fs::write(&path, contents).unwrap();
-        path
-    };
-    let compressed = write("compressed.xz", &compress_to_xz_bytes(b"compressed data"));
-    let plain = write("plain.xz", b"plain data");
-    let corrupt = write("corrupt.xz", BAD_CRC32_CHECK_XZ);
-    let unsupported = write("unsupported.xz", UNSUPPORTED_CHECK_XZ);
-    let missing = dir.path().join("missing.xz");
-
-    let mut cases: Vec<(&Path, bool, &[u8])> = vec![
-        (&compressed, true, b"compressed data"),
-        (&plain, true, b"plain data"),
-        (&corrupt, false, b"Hello\nWorld!\n"),
-        // `-Q` keeps the warning about the unsupported check from causing a failure.
-        (&unsupported, true, b"Hello\nWorld!\n"),
-        (&missing, false, b""),
-    ];
-    // Upstream skips a directory with a warning. Opening a directory fails on Windows.
-    if cfg!(unix) {
-        cases.push((dir.path(), true, b""));
-    }
-    for (file, success, expected) in cases {
-        let mut output = Vec::new();
-        assert_eq!(
-            decompress_like_xz_cdfqq(file, &mut output),
-            success,
-            "{file:?}"
-        );
-        assert_eq!(output, expected, "{file:?}");
-    }
 }

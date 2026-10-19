@@ -1,13 +1,12 @@
+use super::run_xzless;
 use crate::add_test;
-use crate::common::{BinaryType, Fixture};
+use crate::common::Fixture;
 
 // Test that `--help` exits successfully and prints usage text.
 add_test!(help_option_prints_usage, async {
     let mut fixture = Fixture::with_file("dummy.txt", b"pupupu");
 
-    let out = fixture
-        .run_cargo_with_env("xzless", &["--help"], &[("PAGER", "cat")])
-        .await;
+    let out = fixture.run_cargo("xzless", &["--help"]).await;
     assert!(out.status.success());
     assert!(out.stdout.contains("Usage:"));
 });
@@ -16,93 +15,216 @@ add_test!(help_option_prints_usage, async {
 add_test!(version_option_succeeds, async {
     let mut fixture = Fixture::with_file("dummy.txt", b"yayayay");
 
-    let out = fixture
-        .run_cargo_with_env("xzless", &["--version"], &[("PAGER", "cat")])
-        .await;
+    let out = fixture.run_cargo("xzless", &["--version"]).await;
     assert!(out.status.success());
 });
 
-/// Run `xzless` with `args` and `echo` as the pager, and return the words that it printed.
-///
-/// The arguments of the tests are chosen so that every `echo` prints them as they are.
-async fn pager_words(fixture: &mut Fixture, args: &[&str]) -> Vec<String> {
-    let out = fixture
-        .run_cargo_with_env("xzless", args, &[("PAGER", "echo")])
-        .await;
-    assert!(out.status.success(), "{}", out.stderr);
-    out.stdout.split_whitespace().map(str::to_owned).collect()
-}
-
-// Like upstream, only `--help` and `--version` themselves are handled by `xzless`: other long
-// options are left to the pager, even if they start like these.
-add_test!(only_exact_help_and_version_are_handled, async {
-    let mut fixture = Fixture::with_file("a.txt", b"hello\n");
-
-    let words = pager_words(&mut fixture, &["--hilite-search", "a.txt"]).await;
-    assert_eq!(words, ["--hilite-search", "a.txt"]);
-
-    let words = pager_words(&mut fixture, &["--vers", "a.txt"]).await;
-    assert_eq!(words, ["--vers", "a.txt"]);
-
-    let words = pager_words(&mut fixture, &["a.txt", "--help"]).await;
-    assert_eq!(words, ["a.txt", "--help"]);
-});
-
-// Like upstream, the arguments are given to the pager as they are, so options can take their
-// value from the next argument and `+cmd` is not taken for a file. Only the compressed files
-// are replaced by their decompressed contents.
-add_test!(pager_arguments_are_kept, async {
+// Like upstream, which runs `less "$@"`, options can take their value from the next argument,
+// `+cmd` is not taken for a file, and an option that lacks its value is reported by `less`.
+add_test!(arguments_are_given_to_less_as_they_are, async {
     let mut fixture = Fixture::with_file("a.txt", b"hello\n");
     let out = fixture
         .run_cargo("xz", &["-k", &fixture.path("a.txt")])
         .await;
-    assert!(out.status.success());
-    let a_xz = fixture.compressed_path("a.txt");
+    assert!(out.status.success(), "{}", out.stderr);
+    let (a_txt, a_xz) = (fixture.path("a.txt"), fixture.compressed_path("a.txt"));
 
-    let words = pager_words(&mut fixture, &["-p", "hello", "--tabs", "4", &a_xz]).await;
-    assert_eq!(words.len(), 5, "{words:?}");
-    assert_eq!(words[..4], ["-p", "hello", "--tabs", "4"]);
-    assert_ne!(words[4], a_xz);
+    let args = [
+        "-p", "hello", "--tabs", "4", "+2", "++/hello", "--", &a_xz, &a_txt,
+    ];
+    let Some(out) = run_xzless(&mut fixture, &args, b"").await else {
+        return;
+    };
+    assert_eq!(out.status.code(), Some(0), "{}", out.stderr);
+    assert_eq!(out.stdout, "hello\nhello\n");
 
-    let words = pager_words(&mut fixture, &["+2", "++/hello", "a.txt"]).await;
-    assert_eq!(words, ["+2", "++/hello", "a.txt"]);
-
-    let words = pager_words(&mut fixture, &["-N", "--", "a.txt"]).await;
-    assert_eq!(words, ["-N", "--", "a.txt"]);
+    let Some(out) = run_xzless(&mut fixture, &["-p"], b"").await else {
+        return;
+    };
+    assert!(out.stderr.contains("-p"), "{}", out.stderr);
+    assert_eq!(out.stdout, "");
 });
 
-// Like `less`, an option that lacks its value is left for the pager to report instead of
-// reading standard input.
-add_test!(missing_option_value_is_left_to_pager, async {
-    let mut fixture = Fixture::with_file("a.txt", b"hello\n");
+#[cfg(unix)]
+mod fake_less {
+    use std::path::Path;
 
-    let words = pager_words(&mut fixture, &["-p"]).await;
-    assert_eq!(words, ["-p"]);
-});
+    use crate::common::{write_fake_less, xz_dir, BinaryType};
 
-// Like `less`, the value of an option ends where the characters valid for it end, and a
-// missing number is reported without ending the scan, so a later option can take its value
-// from the next argument and standard input is still read.
-add_test!(option_values_end_like_less, async {
-    let mut fixture = Fixture::with_file("stdin-anchor.txt", b"anchor");
-    let compressed = fixture
-        .run_with_stdin_raw(BinaryType::cargo("xz"), &["-c"], b"hi\n")
-        .await;
-    assert!(compressed.status.success());
-
-    for option in ["-x4p", "--tabs=4p", "-bap"] {
-        let out = fixture
-            .run_with_stdin_raw_env(
-                BinaryType::cargo("xzless"),
-                &[option, "foo"],
-                &compressed.stdout_raw,
-                &[("PAGER", "echo")],
-            )
-            .await;
-        assert!(out.status.success(), "{}", out.stderr);
-        let words: Vec<&str> = out.stdout.split_whitespace().collect();
-        assert_eq!(words.len(), 3, "{words:?}");
-        assert_eq!(words[..2], [option, "foo"]);
-        assert_ne!(words[2], "-");
+    /// What a fake `less` that reports `version` for `less -V` was run with.
+    struct LessRun {
+        /// Whether `less` was run in place of `xzless`, with the same process ID
+        same_process: bool,
+        /// `LESSOPEN`
+        lessopen: String,
+        /// `LESSMETACHARS`
+        lessmetachars: String,
+        /// The arguments
+        args: Vec<String>,
     }
-});
+
+    /// Runs our `xzless` with `args` and the environment variables `env_vars`, with `PATH`
+    /// set to `path_dirs` followed by a directory with a fake `less` that reports `version`
+    /// for `less -V`.
+    fn run_with_fake_less(
+        version: &str,
+        path_dirs: &[&Path],
+        args: &[&str],
+        env_vars: &[(&str, &str)],
+    ) -> LessRun {
+        let xzless = BinaryType::cargo("xzless").get_path();
+        run_with_fake_less_as(Path::new(&xzless), version, path_dirs, args, env_vars)
+    }
+
+    /// Like [`run_with_fake_less`], but runs the `xzless` at `xzless`.
+    ///
+    /// `PATH` has only the given directories, since the fake `less` needs only the builtins
+    /// of the shell, so that the `xz` in the `PATH` of the tests is not found.
+    fn run_with_fake_less_as(
+        xzless: &Path,
+        version: &str,
+        path_dirs: &[&Path],
+        args: &[&str],
+        env_vars: &[(&str, &str)],
+    ) -> LessRun {
+        let dir = tempfile::tempdir().unwrap();
+        write_fake_less(
+            dir.path(),
+            &format!(
+                "if [ \"$1\" = -V ]; then echo 'less {version} (fake)'; exit; fi\n\
+                 printf '%s\\000' \"$$\" \"$LESSOPEN\" \"${{LESSMETACHARS-unset}}\" \"$@\"\n"
+            ),
+        );
+        let path = std::env::join_paths(path_dirs.iter().copied().chain([dir.path()])).unwrap();
+
+        let mut command = std::process::Command::new(xzless);
+        command
+            .args(args)
+            .envs(env_vars.iter().copied())
+            .env("PATH", path);
+        command.stdout(std::process::Stdio::piped());
+        let child = command.spawn().unwrap();
+        let pid = child.id();
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success(), "{:?}", output.status);
+
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let mut lines = stdout.split('\0').map(str::to_owned);
+        let same_process = lines.next().unwrap() == pid.to_string();
+        let lessopen = lines.next().unwrap();
+        let lessmetachars = lines.next().unwrap();
+        let mut args: Vec<String> = lines.collect();
+        assert_eq!(args.pop().as_deref(), Some(""));
+        LessRun {
+            same_process,
+            lessopen,
+            lessmetachars,
+            args,
+        }
+    }
+
+    /// The `LESSMETACHARS` that upstream sets if it is unset.
+    const LESS_METACHARS: &str = " \t\n';*?\"()<>[|&^`#\\$%=~";
+
+    // Like upstream, `less` is run in place of `xzless` with the arguments unchanged, with
+    // `xz` as the input preprocessor, which is run by its name if it is our `xz`, and with
+    // `--show-preproc-errors` for less 632 and later.
+    #[test]
+    fn less_is_executed_with_xz_as_input_preprocessor() {
+        let args = ["-p", "x", "+2", "--", "a.xz", "-", "b"];
+        let env_vars = [("PAGER", "cat -n"), ("LESSOPEN", "|echo PRE %s")];
+        let run = run_with_fake_less("668", &[&xz_dir()], &args, &env_vars);
+
+        assert!(run.same_process);
+        assert_eq!(run.lessopen, "||-xz --format=auto -cdfqQ -- %s");
+        assert_eq!(run.lessmetachars, LESS_METACHARS);
+        let mut expected = vec!["--show-preproc-errors"];
+        expected.extend(args);
+        assert_eq!(run.args, expected);
+    }
+
+    // Like upstream, the input preprocessor and the options depend on the version of `less`,
+    // and `LESSMETACHARS` is kept if it is set, even to nothing.
+    #[test]
+    fn input_preprocessor_depends_on_less_version() {
+        for (version, lessopen) in [
+            ("632.1", "||-"),
+            ("631", "||-"),
+            ("451", "||-"),
+            ("450", "|-"),
+            ("429", "|-"),
+            ("428", "|"),
+            ("unknown", "|"),
+        ] {
+            let run =
+                run_with_fake_less(version, &[&xz_dir()], &["a.xz"], &[("LESSMETACHARS", "")]);
+            assert_eq!(
+                run.lessopen,
+                format!("{lessopen}xz --format=auto -cdfqQ -- %s"),
+                "{version}"
+            );
+            assert_eq!(run.lessmetachars, "", "{version}");
+            let preproc_errors = version.starts_with("632");
+            assert_eq!(
+                run.args.first().map(String::as_str) == Some("--show-preproc-errors"),
+                preproc_errors,
+                "{version}"
+            );
+        }
+    }
+
+    // If our `xz` is not the `xz` in `PATH`, the input preprocessor runs it by its path,
+    // quoted for the shell.
+    #[test]
+    fn xz_not_in_path_is_run_by_its_path() {
+        let run = run_with_fake_less("668", &[], &["a.xz"], &[]);
+
+        let xz = xz_dir().join("xz");
+        let xz = xz.to_str().unwrap();
+        assert!(!xz.contains(['\'', '%']), "{xz}");
+        assert_eq!(
+            run.lessopen,
+            format!("||-'{xz}' --format=auto -cdfqQ -- %s")
+        );
+    }
+
+    // `less` reads `LESSOPEN` as a format in which `%s` is the file name, so `%` is doubled
+    // in the path of `xz`, as well as `'` quoted for the shell.
+    #[test]
+    fn xz_path_is_escaped_for_lessopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("a%s'b%d");
+        std::fs::create_dir(&bin).unwrap();
+        for name in ["xz", "xzless"] {
+            std::fs::copy(BinaryType::cargo(name).get_path(), bin.join(name)).unwrap();
+        }
+
+        let run = run_with_fake_less_as(&bin.join("xzless"), "668", &[], &["a.xz"], &[]);
+
+        let dir = dir.path().to_str().unwrap();
+        assert!(!dir.contains(['\'', '%']), "{dir}");
+        assert_eq!(
+            run.lessopen,
+            format!("||-'{dir}/a%%s'\\''b%%d/xz' --format=auto -cdfqQ -- %s")
+        );
+    }
+
+    // Like the shell that runs upstream, a `less` that cannot be found is reported, and the
+    // exit status is 127.
+    #[test]
+    fn missing_less_is_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let output = BinaryType::cargo("xzless")
+            .command()
+            .arg("a.xz")
+            .env("PATH", dir.path())
+            .output()
+            .unwrap();
+
+        assert_eq!(output.status.code(), Some(127));
+        assert_eq!(
+            String::from_utf8_lossy(&output.stderr),
+            "xzless: less: No such file or directory\n"
+        );
+    }
+}

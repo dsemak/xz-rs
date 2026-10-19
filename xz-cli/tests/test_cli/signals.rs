@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use crate::common::{generate_random_data, BinaryType};
+use crate::common::{generate_random_data, path_with_first, write_fake_less, BinaryType};
 use crate::MB;
 
 /// How long to wait for a process or a file before failing the test.
@@ -851,28 +851,26 @@ fn signal_while_decompressing_makes_xzdiff_and_xzcmp_exit_with_status_2() {
     }
 }
 
-/// While the pager runs, a signal terminates xzless and xzmore once the pager has exited and
-/// the temporary files have been removed. SIGINT is left to the pager like upstream, where
-/// xzless executes the pager in its place and xzmore handles signals once the pager has
-/// exited: it terminates xzless and xzmore only if it terminates the pager too.
+/// While the pager runs, a signal terminates xzmore once the pager has exited, without
+/// leaving temporary files. SIGINT is left to the pager like upstream, where xzmore handles
+/// signals once the pager has exited: it terminates xzmore only if it terminates the pager
+/// too.
 #[test]
-fn signal_removes_temporary_files_of_xzless_and_xzmore() {
+fn signal_terminates_xzmore_once_the_pager_has_exited() {
     let fixture = HelperFixture::new();
 
-    for name in ["xzless", "xzmore"] {
-        for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
-            for group in [false, true] {
-                let (status, stderr) =
-                    fixture.run_and_kill(name, &[&fixture.script], "PAGER", sig, group);
-                let what = format!("{name}, signal {sig}, group {group}");
-                if sig == libc::SIGINT && !group {
-                    assert_eq!(status.code(), Some(0), "{what}: {status:?}: {stderr}");
-                } else {
-                    assert_eq!(status.signal(), Some(sig), "{what}: {status:?}");
-                }
-                assert_eq!(stderr, "", "{what}");
-                assert_eq!(entry_count(&fixture.tmp), 0, "{what}");
+    for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+        for group in [false, true] {
+            let (status, stderr) =
+                fixture.run_and_kill("xzmore", &[&fixture.script], "PAGER", sig, group);
+            let what = format!("signal {sig}, group {group}");
+            if sig == libc::SIGINT && !group {
+                assert_eq!(status.code(), Some(0), "{what}: {status:?}: {stderr}");
+            } else {
+                assert_eq!(status.signal(), Some(sig), "{what}: {status:?}");
             }
+            assert_eq!(stderr, "", "{what}");
+            assert_eq!(entry_count(&fixture.tmp), 0, "{what}");
         }
     }
 }
@@ -1153,9 +1151,10 @@ fn closed_stdout_of_xzgrep_file_names() {
 
 /// Like the upstream scripts, the programs that xzgrep, xzdiff, xzcmp, xzless and xzmore run
 /// keep `SIGPIPE` ignored if the parent has left it ignored, and otherwise get its default
-/// action. Like upstream, which executes the pager in its place, xzless is terminated by the
-/// signal that terminated the pager, and so is xzmore, which otherwise exits successfully
-/// whatever the exit status of the pager, like upstream.
+/// action. Like upstream, which executes `less` in its place, xzless is terminated by the
+/// signal that terminated `less`, and so is xzmore by the signal that terminated the pager,
+/// while it otherwise exits successfully whatever the exit status of the pager, like
+/// upstream.
 #[test]
 fn wrapper_children_inherit_sigpipe_action() {
     let dir = tempfile::tempdir().unwrap();
@@ -1165,20 +1164,33 @@ fn wrapper_children_inherit_sigpipe_action() {
     // script as the pattern of xzgrep.
     std::fs::write(&script, b"kill -s PIPE $$\nexit 3\n").unwrap();
     std::fs::write(dir.path().join("plain"), b"plain\n").unwrap();
+    // xzless always runs `less`, so a fake one runs the script. `less -V`, which xzless runs
+    // first, gets the same action of SIGPIPE: only if it survives is the version known, and
+    // so the input preprocessor that it selects.
+    let fake_less = dir.path().join("bin");
+    std::fs::create_dir(&fake_less).unwrap();
+    write_fake_less(
+        &fake_less,
+        "kill -s PIPE $$\n\
+         if [ \"$1\" = -V ]; then echo 'less 668 (fake)'; exit; fi\n\
+         case $LESSOPEN in '||-'*) exit 3;; esac\n\
+         exit 4\n",
+    );
+    let fake_less_path = PathBuf::from(path_with_first(&fake_less));
 
-    for (name, program_var, args) in [
-        ("xzgrep", "GREP", &["script", "plain"][..]),
-        ("xzdiff", "DIFF", &["script", "plain"]),
-        ("xzcmp", "CMP", &["script", "plain"]),
-        ("xzless", "PAGER", &["script"]),
-        ("xzmore", "PAGER", &["script"]),
+    for (name, program_var, program, args) in [
+        ("xzgrep", "GREP", Path::new("sh"), &["script", "plain"][..]),
+        ("xzdiff", "DIFF", Path::new("sh"), &["script", "plain"]),
+        ("xzcmp", "CMP", Path::new("sh"), &["script", "plain"]),
+        ("xzless", "PATH", &fake_less_path, &["a.xz"]),
+        ("xzmore", "PAGER", Path::new("sh"), &["script"]),
     ] {
         let args: Vec<&Path> = args.iter().map(Path::new).collect();
         for action in [libc::SIG_DFL, libc::SIG_IGN] {
             let mut command = ChildGuard::command(
                 name,
                 &args,
-                &[(program_var, Path::new("sh"))],
+                &[(program_var, program)],
                 libc::SIGPIPE,
                 action,
             );

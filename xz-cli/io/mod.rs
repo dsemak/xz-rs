@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use xz_core::config::DecodeMode;
 
-use crate::config::{CliConfig, OperationMode, DEFAULT_BUFFER_SIZE, LZMA_EXTENSION, XZ_EXTENSION};
+use crate::config::{CliConfig, OperationMode, DEFAULT_BUFFER_SIZE};
 use crate::error::{DiagnosticCause, Error, IoErrorNoCode, Result, Warning};
 use crate::signals::AbortOnSignal;
 
@@ -21,29 +21,6 @@ pub(crate) use sparse_writer::SparseFileWriter;
 
 #[cfg(test)]
 mod tests;
-
-/// Checks if a file path has a recognized compression extension.
-///
-/// Recognizes `.xz` and `.lzma` extensions (case-insensitive), like the `xzless` script.
-/// Output file names are derived by [`generate_output_filename`] instead, which follows the
-/// stricter suffix rules of upstream xz.
-///
-/// # Parameters
-///
-/// * `path` - The file path to check
-///
-/// # Returns
-///
-/// Returns `true` if the file has a `.xz` or `.lzma` extension, `false` otherwise.
-pub fn has_compression_extension(path: &Path) -> bool {
-    // Get the extension as a lowercase string, if present
-    if let Some(ext) = path.extension().and_then(OsStr::to_str) {
-        let ext = ext.to_ascii_lowercase();
-        ext == XZ_EXTENSION || ext == LZMA_EXTENSION
-    } else {
-        false
-    }
-}
 
 /// Suffixes of compressed files and the suffixes that replace them in the names of the
 /// decompressed files, like in upstream xz.

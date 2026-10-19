@@ -14,7 +14,9 @@ mod upstream;
 mod vectors;
 
 pub use data::{generate_random_data, BINARY_DATA, REPETITIVE_DATA, SAMPLE_TEXT};
-pub use pager::bad_files_fixture;
+#[cfg(unix)]
+pub use pager::write_fake_less;
+pub use pager::{bad_files_fixture, path_with_first, xz_dir};
 pub use upstream::{assert_generated_roundtrip, generated_abc, generated_random, generated_text};
 pub use vectors::Vector;
 

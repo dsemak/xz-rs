@@ -14,11 +14,9 @@ use std::os::windows::io::AsHandle;
 use std::path::{Path, PathBuf};
 use std::process::{self, Command, Stdio};
 
-use tempfile::NamedTempFile;
-
 use xz_cli::{
-    caught_signal, decompress_like_xz_cdfqq, exit_if_signaled, exit_if_terminated_by_signal,
-    inherit_ignored_sigpipe, install_signal_handlers, AbortOnSignal, IoErrorNoCode,
+    caught_signal, exit_if_signaled, exit_if_terminated_by_signal, inherit_ignored_sigpipe,
+    install_signal_handlers, shell_exit_status, xz_program, AbortOnSignal, IoErrorNoCode,
 };
 
 const PROGRAM_NAME: &str = "xzmore";
@@ -37,17 +35,16 @@ fn main() {
         process::exit(2);
     }
 
-    // The temporary files have been removed when run() returns.
     match run() {
         Ok(code) => {
             // Like upstream, which handles a signal only once the pager has exited, a SIGINT
             // is left to the pager (less ignores it): it ends this process only if it
             // terminated the pager too, and otherwise no further files are shown. A signal
             // that is caught otherwise terminates this process now.
-            if code.is_none() || caught_signal() != Some(libc::SIGINT) {
+            if caught_signal() != Some(libc::SIGINT) {
                 exit_if_signaled();
             }
-            process::exit(code.unwrap_or(2));
+            process::exit(code);
         }
         Err(err) => {
             exit_if_signaled();
@@ -61,25 +58,24 @@ fn main() {
 ///
 /// # Returns
 ///
-/// Returns the exit code to use, or `None` if a signal was caught before a pager was started.
-/// This process is terminated by the signal that terminated a pager, once the temporary file
-/// has been removed.
-fn run() -> Result<Option<i32>, String> {
+/// Returns the exit code to use. This process is terminated by the signal that terminated a
+/// pager.
+fn run() -> Result<i32, String> {
     let args: Vec<OsString> = env::args_os().skip(1).collect();
     let parsed = opts::parse_args(&args);
 
     if parsed.show_help {
         print_usage();
-        return Ok(Some(0));
+        return Ok(0);
     }
 
     if parsed.show_version {
         print_version();
-        return Ok(Some(0));
+        return Ok(0);
     }
 
     if parsed.files.is_empty() {
-        return page(&parsed, Path::new("-"));
+        return page(&parsed, None);
     }
 
     page_files(&parsed, &parsed.files)
@@ -96,8 +92,8 @@ fn run() -> Result<Option<i32>, String> {
 /// # Returns
 ///
 /// Returns the exit code `0` like upstream, whose exit status depends neither on the files nor
-/// on the pagers, or `None` if a signal was caught before a pager was started.
-fn page_files(parsed: &opts::ParsedArgs, files: &[PathBuf]) -> Result<Option<i32>, String> {
+/// on the pagers.
+fn page_files(parsed: &opts::ParsedArgs, files: &[PathBuf]) -> Result<i32, String> {
     let ask = io::stdout().is_terminal();
     let mut first = true;
 
@@ -114,22 +110,20 @@ fn page_files(parsed: &opts::ParsedArgs, files: &[PathBuf]) -> Result<Option<i32
 
         let answer = if first { None } else { ask_next_file(file)? };
         if caught_signal().is_some() {
-            return Ok(Some(0));
+            return Ok(0);
         }
         match answer {
-            Some(b'e' | b'q') => return Ok(Some(0)),
+            Some(b'e' | b'q') => return Ok(0),
             Some(b's') => {}
             _ => {
                 write_stdout(&framed(b"------> ", file, b" <------\n"))?;
-                match page(parsed, file) {
-                    Ok(Some(_)) => {}
-                    Ok(None) => return Ok(None),
-                    Err(err) => eprintln!("{PROGRAM_NAME}: {err}"),
+                if let Err(err) = page(parsed, Some(file)) {
+                    eprintln!("{PROGRAM_NAME}: {err}");
                 }
                 // Like upstream, which handles a signal once the pager has exited, don't
                 // show further files.
                 if caught_signal().is_some() {
-                    return Ok(Some(0));
+                    return Ok(0);
                 }
             }
         }
@@ -139,48 +133,70 @@ fn page_files(parsed: &opts::ParsedArgs, files: &[PathBuf]) -> Result<Option<i32
         }
     }
 
-    Ok(Some(0))
+    Ok(0)
 }
 
-/// Shows `file` (`-` for stdin) in the pager.
+/// Shows the decompressed contents of `file`, or of standard input if it is `None`, in the
+/// pager.
 ///
-/// Like the `xz -cdfqQ | eval "$PAGER"` pipeline of upstream, the file is decompressed (see
-/// [`decompress_like_xz_cdfqq`]) into a temporary file that the pager reads as its standard
-/// input, and the pager is run as a shell command (see [`shell_command`]), so that `PAGER`
-/// may hold arguments. If the shell itself cannot be started, the error is reported with the
-/// name of the shell.
+/// Like the `xz -cdfqQ | eval "$PAGER"` pipeline of upstream, the output of [`xz_program`] is
+/// piped into the pager, which shows the data as it is decompressed. The pager is run as a
+/// shell command (see [`shell_command`]), so that `PAGER` may hold arguments. Like the shell
+/// does, the pager is run even if `xz` cannot be started, which is reported, and the exit
+/// status of `xz` is ignored. If the shell itself cannot be started, the error is reported
+/// with the name of the shell.
 ///
 /// # Returns
 ///
-/// Returns the exit code of the pager, or `None` if a signal was caught before it was
-/// started. This process is terminated by the signal that terminated the pager, once the
-/// temporary file has been removed.
-fn page(parsed: &opts::ParsedArgs, file: &Path) -> Result<Option<i32>, String> {
-    let tmp = NamedTempFile::new().map_err(|err| err.to_string())?;
-    // Like upstream, which doesn't check the exit status of `xz`, show whatever has been
-    // decompressed even if decompression fails.
-    let _ = decompress_like_xz_cdfqq(file, tmp.as_file());
+/// Returns the exit code of the pager like the shell reports it. This process is terminated
+/// by the signal that terminated the pager.
+fn page(parsed: &opts::ParsedArgs, file: Option<&Path>) -> Result<i32, String> {
+    let program = xz_program();
+    let mut xz = Command::new(&program);
+    // Like the `xz` that upstream runs from `PATH`, it prefixes its messages with `xz`.
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::arg0(&mut xz, "xz");
+    xz.args(["--format=auto", "-cdfqQ"]);
+    if let Some(file) = file {
+        xz.arg("--").arg(file);
+    }
+    xz.stdout(Stdio::piped());
+    inherit_ignored_sigpipe(&mut xz);
+    let mut xz = match xz.spawn() {
+        Ok(child) => Some(child),
+        Err(err) => {
+            eprintln!(
+                "{PROGRAM_NAME}: {}: {}",
+                program.display(),
+                IoErrorNoCode::new(err)
+            );
+            None
+        }
+    };
 
-    // Don't start the pager if a signal was caught while decompressing.
-    if caught_signal().is_some() {
-        return Ok(None);
+    let input = xz
+        .as_mut()
+        .and_then(|child| child.stdout.take())
+        .map_or_else(Stdio::null, Stdio::from);
+    let mut pager = shell_command(&parsed.pager_command);
+    pager.stdin(input);
+    pager.stdout(Stdio::inherit());
+    pager.stderr(Stdio::inherit());
+    inherit_ignored_sigpipe(&mut pager);
+    let pager_child = pager.spawn();
+    // Close the read end of the pipe that `pager` holds, so that `xz` isn't left blocked
+    // writing to it if the pager exits early or cannot be started.
+    drop(pager);
+    let status = pager_child.and_then(|mut child| child.wait());
+    if let Some(mut xz) = xz {
+        let _ = xz.wait();
     }
 
-    let input = tmp.reopen().map_err(|err| err.to_string())?;
-    let mut cmd = shell_command(&parsed.pager_command);
-    cmd.stdin(Stdio::from(input));
-    cmd.stdout(Stdio::inherit());
-    cmd.stderr(Stdio::inherit());
-    inherit_ignored_sigpipe(&mut cmd);
-
-    let status = cmd
-        .status()
-        .map_err(|err| format!("{SHELL}: {}", IoErrorNoCode::new(err)))?;
-    drop(tmp);
+    let status = status.map_err(|err| format!("{SHELL}: {}", IoErrorNoCode::new(err)))?;
     // A shell that doesn't exec the last command of PAGER may report a signal that terminated
     // the pager as an exit code; caught_signal() still stops further files then.
     exit_if_terminated_by_signal(status);
-    Ok(status.code())
+    Ok(shell_exit_status(status).unwrap_or(2))
 }
 
 /// Returns a command that runs `command` with the shell, like `eval` in upstream.
