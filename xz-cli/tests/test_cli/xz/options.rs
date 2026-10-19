@@ -33,25 +33,29 @@ async fn fixture() -> Fixture {
     fixture
 }
 
+/// Whether upstream uses the `getopt_long()` of the BSD C library on this platform, which is
+/// that of macOS and the BSDs, rather than that of GNU.
+///
+/// The same platforms as `BSD_MESSAGES` in `xz-cli/utils/getopt.rs`, which an integration
+/// test can't import.
+pub(super) const BSD_GETOPT: bool = cfg!(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "dragonfly",
+    target_os = "netbsd",
+    target_os = "openbsd"
+));
+
 /// Returns the message of `getopt_long()` of the platform prefixed with `program`: `bsd` on
 /// macOS and the BSDs, whose C library upstream uses there, and `gnu` elsewhere.
-fn getopt(program: &str, bsd: &str, gnu: &str) -> String {
-    // The same platforms as `BSD_MESSAGES` in `xz-cli/utils/getopt.rs`, which an integration
-    // test can't import.
-    let bsd_platform = cfg!(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "dragonfly",
-        target_os = "netbsd",
-        target_os = "openbsd"
-    ));
-    let message = if bsd_platform { bsd } else { gnu };
+pub(super) fn getopt(program: &str, bsd: &str, gnu: &str) -> String {
+    let message = if BSD_GETOPT { bsd } else { gnu };
     format!("{program}: {message}\n")
 }
 
 /// Returns the hint to try `--help` that `program` prints after a usage error.
-fn try_help(program: &str) -> String {
+pub(super) fn try_help(program: &str) -> String {
     format!("{program}: Try '{program} --help' for more information.\n")
 }
 

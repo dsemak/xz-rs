@@ -146,7 +146,8 @@ fn long_name_file(dir: &Path) {
 fn compress(data: &[u8]) -> Vec<u8> {
     use std::io::Write;
 
-    let mut child = std::process::Command::new(BinaryType::cargo("xz").get_path())
+    let mut child = BinaryType::cargo("xz")
+        .command()
         .arg("-c")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -167,13 +168,13 @@ struct Outcome {
     status: Option<i32>,
 }
 
-/// Runs `case` with the binary `path` in a new directory.
-async fn run(case: &Case, path: &str) -> Outcome {
+/// Runs `case` with the binary `binary` in a new directory.
+async fn run(case: &Case, binary: &BinaryType) -> Outcome {
     let dir = tempfile::tempdir().unwrap();
     (case.setup)(dir.path());
     fs::create_dir(dir.path().join("dir")).unwrap();
 
-    let mut command = tokio::process::Command::new(path);
+    let mut command = tokio::process::Command::from(binary.command());
     command
         .args(case.args)
         .current_dir(dir.path())
@@ -485,7 +486,7 @@ async fn assert_same_as_upstream(case: &Case, ours: &Outcome) {
     let Some(upstream_path) = find_upstream_binary(case.program) else {
         return;
     };
-    let upstream = run(case, &upstream_path).await;
+    let upstream = run(case, &BinaryType::system(case.program)).await;
     let programs = [case.program, upstream_path.as_str()];
     assert_eq!(
         (strip_program_names(&ours.stderr, &programs), ours.status),
@@ -502,7 +503,7 @@ async fn assert_same_as_upstream(case: &Case, ours: &Outcome) {
 // Test that diagnostics about files and I/O are the same as upstream's.
 add_test!(file_and_io_diagnostics_match_upstream, async {
     for case in CASES {
-        let ours = run(case, &BinaryType::cargo(case.program).get_path()).await;
+        let ours = run(case, &BinaryType::cargo(case.program)).await;
         assert_eq!(
             (ours.stderr.as_str(), ours.status),
             (case.stderr, Some(case.status)),
@@ -528,7 +529,7 @@ add_test!(cannot_remove_output_names_only_output, async {
         status: 1,
     };
 
-    let ours = run(&case, &BinaryType::cargo(case.program).get_path()).await;
+    let ours = run(&case, &BinaryType::cargo(case.program)).await;
     assert!(
         ours.stderr.starts_with(case.stderr) && ours.stderr.lines().count() == 1,
         "{}",
@@ -560,7 +561,7 @@ add_test!(unwritable_output_directory_names_only_output, async {
         status: 1,
     };
 
-    let ours = run(&case, &BinaryType::cargo(case.program).get_path()).await;
+    let ours = run(&case, &BinaryType::cargo(case.program)).await;
     assert_eq!(
         (ours.stderr.as_str(), ours.status),
         (case.stderr, Some(case.status))

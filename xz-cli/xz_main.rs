@@ -15,19 +15,28 @@ use crate::process::{run_cli_printing, ListedFiles};
 use crate::signals::{exit_if_signaled, install_signal_handlers, restore_default_sigpipe};
 use crate::terminal::check_compressed_output;
 use crate::utils::argfiles::{NameList, Names};
+use crate::utils::getopt;
+use crate::utils::progname::progname;
 use crate::xz_args::{parse_args, Exit, Invocation, XzArgs};
 
-/// Runs `xz` as `invocation` with the command line arguments and the environment of this
-/// process, like upstream `xz` invoked under the name of `invocation`, and exits with the
-/// status of upstream if it isn't zero.
+/// Runs `xz` with the command line arguments and the environment of this process, like
+/// upstream `xz` invoked with the same name, and exits with the status of upstream if it
+/// isn't zero.
+///
+/// Like upstream, the program that `xz` runs as is selected by the name it is invoked with
+/// (see [`Invocation::from_name`]), which prefixes its messages (see [`crate::progname`]),
+/// so that a link named `unxz` decompresses. `invocation` is the program of this binary,
+/// whose name is used if the arguments of this process lack the program name.
 pub fn xz_main(invocation: Invocation) {
-    let program = invocation.program_name();
+    let name = progname(invocation.program_name());
+    let program = name.as_str();
+    let invocation = Invocation::from_name(program);
     let args = std::env::args_os().skip(1).collect();
     let XzArgs {
         config,
         files,
         file_list,
-    } = match parse_args(invocation, args, |name| std::env::var_os(name)) {
+    } = match parse_args(invocation, program, args, |name| std::env::var_os(name)) {
         Ok(args) => args,
         Err(exit) => exit_early(program, exit),
     };
@@ -98,8 +107,15 @@ fn exit_early(program: &str, exit: Exit) -> ! {
         Exit::Usage { error, quiet } => {
             if let Some(error) = error {
                 // Like `getopt_long()`, the names in the message are printed as given, even if
-                // they aren't valid UTF-8. A failure to report the error can't be reported.
-                let message = [format!("{program}: ").as_bytes(), &error.message(), b"\n"].concat();
+                // they aren't valid UTF-8, after the name it uses for the program. A failure to
+                // report the error can't be reported.
+                let message = [
+                    &getopt::program_name(program),
+                    b": ".as_slice(),
+                    &error.message(),
+                    b"\n",
+                ]
+                .concat();
                 let _ = io::stderr().write_all(&message);
             }
             if quiet == 0 {

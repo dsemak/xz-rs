@@ -102,7 +102,8 @@ pub(crate) enum Error {
 /// Whether the errors are worded like the `getopt_long()` of the BSD C library, which
 /// upstream uses on these platforms, rather than like that of GNU.
 ///
-/// The tests of the messages in `tests/test_cli/xz/options.rs` repeat this list.
+/// [`program_name`] and the tests of the messages in `tests/test_cli/xz/options.rs` repeat
+/// this list.
 pub(crate) const BSD_MESSAGES: bool = cfg!(any(
     target_os = "macos",
     target_os = "ios",
@@ -111,6 +112,34 @@ pub(crate) const BSD_MESSAGES: bool = cfg!(any(
     target_os = "netbsd",
     target_os = "openbsd"
 ));
+
+/// Returns the name of the program that `getopt_long()` of the platform prints before its
+/// messages, as bytes: in the BSD C library (see [`BSD_MESSAGES`]), `getprogname()`, a file
+/// name without path that the C library takes from how the program is executed, and with
+/// GNU `argv[0]`, which is `program`, the name in the other messages of the program (see
+/// [`crate::progname`]).
+pub(crate) fn program_name(program: &str) -> Vec<u8> {
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "netbsd",
+        target_os = "openbsd"
+    ))]
+    {
+        // SAFETY: `getprogname()` has no preconditions. It returns either NULL or a pointer
+        // to a NUL-terminated string that lives as long as the process.
+        let name = unsafe { libc::getprogname() };
+        if !name.is_null() {
+            // SAFETY: `name` is a valid NUL-terminated string (see above).
+            return unsafe { std::ffi::CStr::from_ptr(name) }
+                .to_bytes()
+                .to_vec();
+        }
+    }
+    program.as_bytes().to_vec()
+}
 
 /// Whether the C library escapes the control characters in the messages of `getopt_long()`,
 /// like that of Apple does when it prints them (see [`escape_controls`]).

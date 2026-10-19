@@ -230,14 +230,15 @@ add_test!(flush_timeout_uses_single_threaded_mode, async {
 #[cfg(unix)]
 add_test!(flush_timeout_flushes_pending_output, async {
     use std::io::{Read, Write};
-    use std::process::{Command, Stdio};
+    use std::process::Stdio;
     use std::sync::mpsc;
     use std::time::Duration;
 
     const FIRST: &[u8] = b"first line\n";
     const SECOND: &[u8] = b"second line\n";
 
-    let mut child = Command::new(BinaryType::cargo("xz").get_path())
+    let mut child = BinaryType::cargo("xz")
+        .command()
         .args(["-T1", "--flush-timeout=50"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

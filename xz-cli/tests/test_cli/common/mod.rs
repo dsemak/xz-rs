@@ -18,6 +18,16 @@ pub use pager::bad_files_fixture;
 pub use upstream::{assert_generated_roundtrip, generated_abc, generated_random, generated_text};
 pub use vectors::Vector;
 
+/// Kind of the link that [`Fixture::run_link`] runs a binary through.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinkKind {
+    /// A symbolic link to the binary
+    Symbolic,
+    /// A hard link to the binary, or a copy of it if the file system cannot link it in the
+    /// directory of the fixture, which is the same to the program
+    Hard,
+}
+
 /// Type of binary to execute
 #[derive(Debug, Clone)]
 pub enum BinaryType {
@@ -57,6 +67,25 @@ impl BinaryType {
             BinaryType::System(name) => find_system_binary(name)
                 .unwrap_or_else(|| panic!("Binary {name} not found in PATH")),
         }
+    }
+
+    /// Returns a command that runs the binary.
+    ///
+    /// Our binaries are invoked with their plain name, like upstream binaries found in
+    /// `PATH`, since like upstream they prefix their messages with the name they are invoked
+    /// with and select their mode by it.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the binary cannot be found.
+    pub fn command(&self) -> std::process::Command {
+        #[cfg_attr(not(unix), allow(unused_mut))]
+        let mut command = std::process::Command::new(self.get_path());
+        #[cfg(unix)]
+        if let BinaryType::Cargo(name) = self {
+            std::os::unix::process::CommandExt::arg0(&mut command, name);
+        }
+        command
     }
 
     fn locate_cargo_binary(name: &str, bin_env: &str) -> Option<PathBuf> {
@@ -495,8 +524,7 @@ impl Fixture {
         stdin_bytes: Option<Vec<u8>>,
         kill_receiver: oneshot::Receiver<()>,
     ) -> Output {
-        let bin_path = binary_type.get_path();
-        let mut command = tokio::process::Command::new(&bin_path);
+        let mut command = tokio::process::Command::from(binary_type.command());
         // The options that the user sets for xz in the environment, and `POSIXLY_CORRECT`,
         // which makes the options end at the first file name, must not change the results,
         // while a test may set them in `env_vars`.
@@ -644,6 +672,76 @@ impl Fixture {
             .await;
         drop(kill_sender);
         output
+    }
+
+    /// Runs `binary` through a new link of kind `kind` named `link`, with `argv0` as
+    /// `argv[0]`, the arguments `args` and `stdin` as standard input, in the directory of the
+    /// fixture.
+    ///
+    /// Like upstream, which installs the other names of `xz` as links to it, our binaries
+    /// select their mode by the name they are invoked with and prefix their messages with
+    /// it, while the C library may take the name of the program from the link.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the link cannot be created or the binary cannot be run.
+    #[cfg(unix)]
+    pub async fn run_link(
+        &mut self,
+        binary: &BinaryType,
+        kind: LinkKind,
+        link: &str,
+        argv0: &str,
+        args: &[&str],
+        stdin: &[u8],
+    ) -> Output {
+        use std::os::unix::process::CommandExt;
+
+        let links = tempfile::tempdir_in(self.root_dir_path()).unwrap();
+        let path = links.path().join(link);
+        match kind {
+            LinkKind::Symbolic => std::os::unix::fs::symlink(binary.get_path(), &path).unwrap(),
+            LinkKind::Hard => {
+                // The binary may be a symbolic link itself, such as in a package manager.
+                let target = fs::canonicalize(binary.get_path()).unwrap();
+                if fs::hard_link(&target, &path).is_err() {
+                    fs::copy(&target, &path).unwrap();
+                }
+            }
+        }
+        let mut command = std::process::Command::new(&path);
+        command
+            .arg0(argv0)
+            .args(args)
+            .current_dir(self.root_dir_path())
+            .env_remove("XZ_DEFAULTS")
+            .env_remove("XZ_OPT")
+            .env_remove("POSIXLY_CORRECT")
+            .stdin(if stdin.is_empty() {
+                Stdio::null()
+            } else {
+                Stdio::piped()
+            })
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = tokio::process::Command::from(command)
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        if let Some(mut pipe) = child.stdin.take() {
+            // The program may exit without reading its input.
+            match pipe.write_all(stdin).await {
+                Err(err) if err.kind() == std::io::ErrorKind::BrokenPipe => {}
+                result => result.unwrap(),
+            }
+        }
+        let output = child.wait_with_output().await.unwrap();
+        Output {
+            status: output.status,
+            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+            stdout_raw: output.stdout,
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        }
     }
 
     /// Run our binary `name` with raw stdin bytes and, when the upstream XZ Utils binary of

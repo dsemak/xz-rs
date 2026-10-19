@@ -123,7 +123,8 @@ struct Output {
 /// its buffer.
 fn run(name: &str, args: &[&str], dir: &Path, stdin: Stdio, stdout: Option<Stdio>) -> Output {
     let piped = stdout.is_none();
-    let mut child = Command::new(BinaryType::cargo(name).get_path())
+    let mut child = BinaryType::cargo(name)
+        .command()
         .args(args)
         .current_dir(dir)
         .stdin(stdin)
@@ -404,7 +405,7 @@ fn create_pager_files(dir: &Path) {
 /// Returns a command that runs xzmore on `a.xz`, `b.xz` and `c.xz` in `dir` with `cat` as
 /// the pager.
 fn xzmore_command(dir: &Path) -> Command {
-    let mut command = Command::new(BinaryType::cargo("xzmore").get_path());
+    let mut command = BinaryType::cargo("xzmore").command();
     command
         .args(["a.xz", "b.xz", "c.xz"])
         .current_dir(dir)

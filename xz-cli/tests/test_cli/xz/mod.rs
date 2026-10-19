@@ -6,6 +6,8 @@ mod edge_cases;
 mod filters;
 mod formats;
 mod interop;
+#[cfg(unix)]
+mod invocation;
 mod list;
 mod memlimit;
 mod options;

@@ -422,8 +422,9 @@ add_test!(unsupported_check_warning_precedes_later_output, async {
         Vector::bundled(supported.name()),
         Vector::bundled(unsupported.name()),
     ]);
+    // The shell runs `xz` by its path, which prefixes its messages.
     let xz = BinaryType::cargo("xz").get_path();
-    let warning = format!("xz: {UNSUPPORTED_CHECK_WARNING}\n");
+    let warning = format!("{xz}: {UNSUPPORTED_CHECK_WARNING}\n");
     let hello = std::str::from_utf8(HELLO_WORLD).unwrap();
     let cases = [
         (
@@ -436,7 +437,7 @@ add_test!(unsupported_check_warning_precedes_later_output, async {
         ),
         (
             [unsupported.data(), corrupt.data()].concat(),
-            format!("{warning}{hello}{hello}xz: (stdin): Compressed data is corrupt\n"),
+            format!("{warning}{hello}{hello}{xz}: (stdin): Compressed data is corrupt\n"),
         ),
     ];
 
@@ -465,7 +466,7 @@ add_test!(unsupported_check_warning_precedes_later_output, async {
     assert_eq!(
         output.stdout,
         format!(
-            "{hello}xz: {}: Unsupported type of integrity check; not verifying file \
+            "{hello}{xz}: {}: Unsupported type of integrity check; not verifying file \
              integrity\n{hello}",
             files[1]
         )

@@ -28,7 +28,7 @@ impl ChildGuard {
         sig: libc::c_int,
         action: libc::sighandler_t,
     ) -> Command {
-        let mut command = Command::new(BinaryType::cargo(name).get_path());
+        let mut command = BinaryType::cargo(name).command();
         command
             .args(args)
             .envs(env.iter().copied())
@@ -113,7 +113,8 @@ fn write_xz(path: &Path, data: &[u8]) {
 
 /// Compresses `data` to `path` with our `program` (`xz` or `lzma`) and the options `args`.
 fn write_compressed(program: &str, args: &[&str], path: &Path, data: &[u8]) {
-    let mut child = Command::new(BinaryType::cargo(program).get_path())
+    let mut child = BinaryType::cargo(program)
+        .command()
         .arg("-c")
         .args(args)
         .stdin(Stdio::piped())
@@ -520,7 +521,8 @@ fn signal_while_opening_fifo_makes_xzdiff_and_xzcmp_exit_with_status_2() {
     for name in ["xzdiff", "xzcmp"] {
         // Starting a binary for the first time can take long (e.g. while macOS checks it), so
         // do that before relying on the delay below.
-        let status = Command::new(BinaryType::cargo(name).get_path())
+        let status = BinaryType::cargo(name)
+            .command()
             .arg("--version")
             .stdout(Stdio::null())
             .status()

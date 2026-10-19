@@ -1,5 +1,5 @@
 use crate::add_test;
-use crate::common::{generate_random_data, BinaryType, Fixture, Vector};
+use crate::common::{generate_random_data, BinaryType, Fixture, LinkKind, Vector};
 use crate::MB;
 
 // Test xzdec with corrupted file
@@ -67,6 +67,36 @@ add_test!(non_existent_file, async {
 
     let output = fixture.run_cargo("xzdec", &[&non_existent]).await;
     assert!(!output.status.success());
+});
+
+// Test that the messages of xzdec are prefixed with `argv[0]` as it is given, like upstream.
+#[cfg(unix)]
+add_test!(messages_name_program_like_argv0, async {
+    let mut fixture = Fixture::with_file("dummy.txt", b"dummy");
+    let binaries = [
+        Some(BinaryType::cargo("xzdec")),
+        crate::common::find_upstream_binary("xzdec").map(|_| BinaryType::system("xzdec")),
+    ];
+    for binary in binaries.iter().flatten() {
+        let output = fixture
+            .run_link(
+                binary,
+                LinkKind::Symbolic,
+                "mydec",
+                "./bin/mydec",
+                &["nonexist"],
+                b"",
+            )
+            .await;
+        assert_eq!(
+            (output.status.code(), output.stderr.as_str()),
+            (
+                Some(1),
+                "./bin/mydec: nonexist: No such file or directory\n"
+            ),
+            "{binary:?}"
+        );
+    }
 });
 
 // Test xzdec with large file

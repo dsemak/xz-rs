@@ -65,7 +65,7 @@ pub enum Invocation {
 }
 
 impl Invocation {
-    /// Returns the name of the program, which prefixes its messages.
+    /// Returns the name of the program, which selects it (see [`Invocation::from_name`]).
     pub fn program_name(self) -> &'static str {
         match self {
             Invocation::Xz => "xz",
@@ -75,6 +75,30 @@ impl Invocation {
             Invocation::Unlzma => "unlzma",
             Invocation::Lzcat => "lzcat",
         }
+    }
+
+    /// Returns the program that upstream `xz` runs as when it is invoked with the name
+    /// `program` (see [`crate::progname`]).
+    ///
+    /// Like upstream, the file name of `program` is searched for the full names of the
+    /// programs rather than for parts like `un` and `cat`, in the order `xzcat`, `unxz`,
+    /// `lzcat`, `unlzma` and `lzma`, so that a link like `xz.unxz` or `lzcat2` works too.
+    /// Any other name, like an empty one, is `xz`.
+    pub fn from_name(program: &str) -> Self {
+        const NAMES: [(&str, Invocation); 5] = [
+            ("xzcat", Invocation::Xzcat),
+            ("unxz", Invocation::Unxz),
+            ("lzcat", Invocation::Lzcat),
+            ("unlzma", Invocation::Unlzma),
+            ("lzma", Invocation::Lzma),
+        ];
+        let file_name = program
+            .rfind('/')
+            .map_or(program, |separator| &program[separator + 1..]);
+        NAMES
+            .into_iter()
+            .find(|(name, _)| file_name.contains(name))
+            .map_or(Invocation::Xz, |(_, invocation)| invocation)
     }
 }
 
@@ -336,8 +360,8 @@ const LONG_OPTIONS: &[LongOption<Opt>] = &[
 ];
 
 /// Parses the command line arguments `args` (without the program name) of `invocation`,
-/// after the options in the environment variables `XZ_DEFAULTS` and `XZ_OPT`, whose values
-/// `var` returns.
+/// whose messages are prefixed with the name `program`, after the options in the
+/// environment variables `XZ_DEFAULTS` and `XZ_OPT`, whose values `var` returns.
 ///
 /// Like upstream, the options of each variable are split at whitespace, without any quoting,
 /// and the operands in them are ignored. Like `getopt_long()`, the options end at the first
@@ -350,11 +374,12 @@ const LONG_OPTIONS: &[LongOption<Opt>] = &[
 /// together.
 pub(crate) fn parse_args(
     invocation: Invocation,
+    program: &str,
     args: Vec<OsString>,
     var: impl Fn(&str) -> Option<OsString>,
 ) -> Result<XzArgs, Exit> {
     let stop_at_operand = var("POSIXLY_CORRECT").is_some();
-    let mut state = State::new(invocation);
+    let mut state = State::new(invocation, program);
     for name in OPTION_VARIABLES {
         if let Some(value) = var(name) {
             let parser = Parser::new(
@@ -388,9 +413,9 @@ fn split_environment(value: &OsStr) -> Vec<OsString> {
 /// `xz`.
 #[allow(clippy::struct_excessive_bools)]
 #[derive(Debug)]
-struct State {
+struct State<'a> {
     /// Name of the program
-    program: &'static str,
+    program: &'a str,
     /// Operation mode, set by `-z`, `-d`, `-t` and `-l`
     mode: OperationMode,
     /// File format, set by `--format`
@@ -439,9 +464,9 @@ struct State {
     files: Vec<PathBuf>,
 }
 
-impl State {
-    /// Returns the defaults of `invocation`.
-    fn new(invocation: Invocation) -> Self {
+impl<'a> State<'a> {
+    /// Returns the defaults of `invocation`, whose name is `program`.
+    fn new(invocation: Invocation, program: &'a str) -> Self {
         let (mode, format, stdout) = match invocation {
             Invocation::Xz => (OperationMode::Compress, DecodeMode::Auto, false),
             Invocation::Unxz => (OperationMode::Decompress, DecodeMode::Auto, false),
@@ -451,7 +476,7 @@ impl State {
             Invocation::Lzcat => (OperationMode::Decompress, DecodeMode::Lzma, true),
         };
         Self {
-            program: invocation.program_name(),
+            program,
             mode,
             format,
             stdout,

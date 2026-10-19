@@ -14,11 +14,12 @@ mod opts;
 use opts::XzDecOpts;
 
 use xz_cli::{
-    format_diagnostic_for_stderr, format_option_error, restore_default_sigpipe, run_cli, CliConfig,
-    Diagnostic, DiagnosticCause, Error, ExitStatus, IoErrorNoCode, Warning,
+    format_diagnostic_for_stderr, format_option_error, progname, restore_default_sigpipe, run_cli,
+    CliConfig, Diagnostic, DiagnosticCause, Error, ExitStatus, IoErrorNoCode, Warning,
 };
 use xz_core::BackendError;
 
+/// Name of the program if the arguments of the process lack it.
 const PROGRAM_NAME: &str = "xzdec";
 
 /// Converts a diagnostic of the shared pipeline into the one upstream `xzdec` reports, if any.
@@ -74,11 +75,11 @@ fn is_a_directory() -> io::Error {
 }
 
 /// Decompresses the input files `files` to stdout, or stdin if `files` is empty, reporting
-/// the diagnostics the way upstream `xzdec` does.
+/// the diagnostics the way upstream `xzdec` named `program` does.
 ///
 /// Returns `true` if the input files were decompressed without an error.
-fn decompress(files: &[PathBuf], config: &CliConfig) -> bool {
-    let report = run_cli(files, config, PROGRAM_NAME);
+fn decompress(files: &[PathBuf], config: &CliConfig, program: &str) -> bool {
+    let report = run_cli(files, config, program);
     // An error can be indicated without a diagnostic, e.g. for a broken pipe on Windows.
     let mut status = if report.status == ExitStatus::Error {
         ExitStatus::Error
@@ -101,12 +102,14 @@ fn decompress(files: &[PathBuf], config: &CliConfig) -> bool {
 }
 
 fn main() {
+    // Like upstream, the messages are prefixed with the name the program is invoked with.
+    let program = progname(PROGRAM_NAME);
     let opts = XzDecOpts::parse();
     let config = match opts.config() {
         Ok(config) => config,
         Err(err) => {
             if opts.quiet < 2 {
-                eprintln!("{}", format_option_error(PROGRAM_NAME, &*err));
+                eprintln!("{}", format_option_error(&program, &*err));
             }
             process::exit(1);
         }
@@ -117,11 +120,11 @@ fn main() {
     // that failed are not decompressed.
     let files = opts.files();
     let succeeded = if files.is_empty() {
-        decompress(&[], &config)
+        decompress(&[], &config, &program)
     } else {
         files
             .iter()
-            .all(|file| decompress(std::slice::from_ref(file), &config))
+            .all(|file| decompress(std::slice::from_ref(file), &config, &program))
     };
     if !succeeded {
         process::exit(1);

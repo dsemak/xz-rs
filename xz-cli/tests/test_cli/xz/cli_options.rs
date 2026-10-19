@@ -1,6 +1,6 @@
 use std::io::{ErrorKind, Write};
 use std::path::Path;
-use std::process::{self, Command, Stdio};
+use std::process::{self, Stdio};
 
 use crate::add_test;
 use crate::common::{
@@ -451,7 +451,8 @@ add_test!(files0_option_reads_list_from_stdin, async {
 /// All of `stdin` is written before the output is read, so the input and the output must be
 /// small enough to fit in a pipe buffer.
 fn run_xz_in(dir: &Path, args: &[&str], stdin: &[u8]) -> process::Output {
-    let mut child = Command::new(BinaryType::cargo("xz").get_path())
+    let mut child = BinaryType::cargo("xz")
+        .command()
         .args(args)
         .current_dir(dir)
         .stdin(Stdio::piped())

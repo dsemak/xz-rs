@@ -12,7 +12,7 @@ const MIB: u64 = 1 << 20;
 /// `env`.
 fn parse_env(invocation: Invocation, args: &[&str], env: &[(&str, &str)]) -> Result<XzArgs, Exit> {
     let args = args.iter().map(OsString::from).collect();
-    parse_args(invocation, args, |name| {
+    parse_args(invocation, invocation.program_name(), args, |name| {
         env.iter()
             .find(|(var, _)| *var == name)
             .map(|(_, value)| OsString::from(value))
@@ -143,6 +143,56 @@ fn programs_accept_all_options() {
     assert_eq!((parsed.level, parsed.extreme), (Some(9), true));
     assert_eq!(parsed.threads, Some(2));
     assert_eq!(parsed.memory_limit, Some(MIB));
+}
+
+/// Test that the program is selected by the full names of the programs in the file name it
+/// is invoked with, in the order of upstream, and that the name of each program selects it.
+#[test]
+fn name_selects_program() {
+    use Invocation::{Lzcat, Lzma, Unlzma, Unxz, Xz, Xzcat};
+
+    for (name, invocation) in [
+        ("xz", Xz),
+        ("unxz", Unxz),
+        ("xzcat", Xzcat),
+        ("lzma", Lzma),
+        ("unlzma", Unlzma),
+        ("lzcat", Lzcat),
+        ("/usr/bin/unxz", Unxz),
+        ("./my-xzcat-1", Xzcat),
+        ("xz.unxz", Unxz),
+        ("lzcat2", Lzcat),
+        ("x-lzma-y", Lzma),
+        ("unxzcat", Xzcat),
+        ("unlzcat", Lzcat),
+        ("unxz-lzma", Unxz),
+        ("lzma.unlzma", Unlzma),
+        ("XZCAT", Xz),
+        ("unzx", Xz),
+        ("xzcat/xz", Xz),
+        ("bin/lzcat/", Xz),
+        ("", Xz),
+    ] {
+        assert_eq!(Invocation::from_name(name), invocation, "{name:?}");
+    }
+    for invocation in [Xz, Unxz, Xzcat, Lzma, Unlzma, Lzcat] {
+        assert_eq!(Invocation::from_name(invocation.program_name()), invocation);
+    }
+}
+
+/// Test that the help names the program as it is invoked.
+#[test]
+fn help_names_program() {
+    let args = vec![OsString::from("--help")];
+    match parse_args(Invocation::Unxz, "/usr/bin/unxz", args, |_| None) {
+        Err(Exit::Print { text, .. }) => {
+            assert!(
+                text.starts_with("Usage: /usr/bin/unxz [OPTION]... [FILE]...\n"),
+                "{text}"
+            );
+        }
+        other => panic!("--help didn't print: {other:?}"),
+    }
 }
 
 /// Test that the aliases of the long options are accepted like upstream.
@@ -894,14 +944,14 @@ fn non_unicode_suffix_is_refused() {
             OsStr::from_bytes(b"in\xff").to_owned(),
         ]
     };
-    match parse_args(Invocation::Xz, args(b".\xff"), |_| None) {
+    match parse_args(Invocation::Xz, "xz", args(b".\xff"), |_| None) {
         Err(Exit::Invalid { error, .. }) => assert_eq!(
             format_option_error("xz", &*error),
             "xz: .\u{fffd}: Invalid filename suffix"
         ),
         other => panic!("the suffix was not refused: {other:?}"),
     }
-    let parsed = parse_args(Invocation::Xz, args(b".x"), |_| None).unwrap();
+    let parsed = parse_args(Invocation::Xz, "xz", args(b".x"), |_| None).unwrap();
     assert_eq!(parsed.config.suffix.as_deref(), Some(".x"));
     assert_eq!(parsed.files, [PathBuf::from(OsStr::from_bytes(b"in\xff"))]);
 }
