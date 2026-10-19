@@ -1,15 +1,18 @@
 //! Tests that compressed data is not written to a terminal or read from one, like upstream xz,
-//! and that xzmore asks before each next file on a terminal, like the upstream script.
+//! that xz shows its progress on a terminal like upstream, and that xzmore asks before each
+//! next file on a terminal, like the upstream script.
 
 use std::fs::File;
 use std::io::{Read, Seek, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use crate::common::{BinaryType, SAMPLE_TEXT};
+use crate::common::{generate_random_data, BinaryType, SAMPLE_TEXT};
 
 /// How long to wait for a process before failing the test.
 const TIMEOUT: Duration = Duration::from_secs(60);
@@ -391,6 +394,68 @@ fn listing_stdin_is_refused() {
             "{args:?}"
         );
     }
+}
+
+/// Like upstream, the progress that `SIGUSR1` requests with `--verbose` when standard error
+/// is a terminal is shown in the columns of the progress indicator without ending the line,
+/// which the final statistics then replace.
+#[test]
+fn requested_progress_is_replaced_on_terminal() {
+    let pty = Pty::open();
+    let mut child = BinaryType::cargo("xz")
+        .command()
+        .args(["-c", "-T1", "-v"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(pty.stdio())
+        .spawn()
+        .unwrap();
+
+    // Feed data until the progress has been shown, counting the compressed output.
+    let mut stdin = child.stdin.take().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let feeding = Arc::clone(&stop);
+    let feeder = std::thread::spawn(move || {
+        let chunk = generate_random_data(64 * 1024);
+        while !feeding.load(Ordering::Relaxed) {
+            stdin.write_all(&chunk).unwrap();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    });
+    let mut stdout = child.stdout.take().unwrap();
+    let produced = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&produced);
+    let reader = std::thread::spawn(move || {
+        let mut buf = [0; 4096];
+        while let Ok(n @ 1..) = stdout.read(&mut buf) {
+            counted.fetch_add(n, Ordering::Relaxed);
+        }
+    });
+
+    // Once output has been produced, xz handles the signal.
+    let deadline = Instant::now() + TIMEOUT;
+    while produced.load(Ordering::Relaxed) == 0 {
+        assert!(Instant::now() < deadline, "xz produced no output");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let pid = libc::pid_t::try_from(child.id()).unwrap();
+    // SAFETY: kill() has no memory safety requirements.
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGUSR1) }, 0);
+    let mut output = Vec::new();
+    // The empty column of the remaining time ends the progress.
+    pty.read_until(&mut output, b"          \r");
+    stop.store(true, Ordering::Relaxed);
+    feeder.join().unwrap();
+    pty.read_until(&mut output, b"\r\n");
+
+    let status = wait(&mut child, "xz -c -T1 -v");
+    reader.join().unwrap();
+    assert!(status.success(), "{status:?}");
+    let output = String::from_utf8(output).unwrap();
+    assert!(output.starts_with("\r  --- %"), "{output:?}");
+    let last_line = output.rfind("\r  100 %").unwrap();
+    assert!(output[..last_line].ends_with('\r'), "{output:?}");
+    assert_eq!(output.matches('\n').count(), 1, "{output:?}");
 }
 
 /// Creates `a.xz`, `b.xz` and `c.xz` in `dir`, holding "A\n", "B\n" and "C\n".

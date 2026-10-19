@@ -253,19 +253,83 @@ pub fn open_input(path: &Path) -> Result<Box<dyn io::Read>> {
     )))
 }
 
-/// Returns a buffered reader of stdin.
+/// Returns a buffered reader of stdin, which may be in non-blocking mode (see
+/// [`NonblockingMode`]).
 ///
 /// Reading fails once a signal that aborts the operation has been caught (see
 /// [`crate::install_signal_handlers`]).
 pub(crate) fn open_stdin() -> Box<dyn io::Read> {
     Box::new(io::BufReader::with_capacity(
         DEFAULT_BUFFER_SIZE,
-        AbortOnSignal::new(io::stdin()),
+        AbortOnSignal::nonblocking(io::stdin()),
     ))
 }
 
-/// Returns a buffered reader of the input `file` opened with [`open_input_file`], or of
-/// stdin if `None`, for processing it with `config`.
+/// Puts standard input or output into non-blocking mode until it is dropped, like upstream xz
+/// does while it reads or writes them for a file, so that a signal that aborts the operation
+/// isn't missed while reading or writing would block (see [`AbortOnSignal::nonblocking`]).
+///
+/// Like upstream, if the mode can't be changed, the file descriptor is used as it is, and
+/// nothing is done on non-Unix platforms.
+pub(crate) struct NonblockingMode {
+    /// The file descriptor and the status flags to restore, if they have been changed
+    #[cfg(unix)]
+    restore: Option<(libc::c_int, libc::c_int)>,
+}
+
+impl NonblockingMode {
+    /// Puts standard input into non-blocking mode.
+    pub(crate) fn stdin() -> Self {
+        #[cfg(unix)]
+        {
+            Self::enable(libc::STDIN_FILENO)
+        }
+        #[cfg(not(unix))]
+        Self {}
+    }
+
+    /// Puts standard output into non-blocking mode.
+    pub(crate) fn stdout() -> Self {
+        #[cfg(unix)]
+        {
+            Self::enable(libc::STDOUT_FILENO)
+        }
+        #[cfg(not(unix))]
+        Self {}
+    }
+
+    /// Puts `fd` into non-blocking mode unless it is in it already.
+    ///
+    /// Upstream reports an error and skips the file if the status flags can't be read, which
+    /// happens only if `fd` isn't open. Here, it is then read or written as it is.
+    #[cfg(unix)]
+    fn enable(fd: libc::c_int) -> Self {
+        // SAFETY: fcntl() with F_GETFL and F_SETFL has no memory safety requirements.
+        let restore = unsafe {
+            let flags = libc::fcntl(fd, libc::F_GETFL);
+            (flags != -1
+                && flags & libc::O_NONBLOCK == 0
+                && libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) != -1)
+                .then_some((fd, flags))
+        };
+        Self { restore }
+    }
+}
+
+impl Drop for NonblockingMode {
+    fn drop(&mut self) {
+        // Upstream reports a failure to restore the status flags, but restoring the flags that
+        // have been read from a file descriptor that is still open can't fail.
+        #[cfg(unix)]
+        if let Some((fd, flags)) = self.restore {
+            // SAFETY: fcntl() with F_SETFL has no memory safety requirements.
+            unsafe { libc::fcntl(fd, libc::F_SETFL, flags) };
+        }
+    }
+}
+
+/// Returns a buffered reader of the input `file` opened with [`open_source_file`], or of
+/// stdin if `None`, for processing it with `config`. Either may be in non-blocking mode.
 ///
 /// Reading fails once a signal that aborts the operation has been caught (see
 /// [`crate::install_signal_handlers`]). When compressing with `--flush-timeout`, reading also
@@ -296,7 +360,7 @@ pub(crate) fn input_reader(file: Option<File>, config: &CliConfig) -> Result<Box
         };
         return Ok(Box::new(io::BufReader::with_capacity(
             DEFAULT_BUFFER_SIZE,
-            AbortOnSignal::new(flush_timeout::FlushTimeoutReader::new(file, timeout)),
+            AbortOnSignal::nonblocking(flush_timeout::FlushTimeoutReader::new(file, timeout)),
         )));
     }
     // Like in upstream, reading never times out elsewhere.
@@ -306,7 +370,7 @@ pub(crate) fn input_reader(file: Option<File>, config: &CliConfig) -> Result<Box
     Ok(match file {
         Some(file) => Box::new(io::BufReader::with_capacity(
             DEFAULT_BUFFER_SIZE,
-            AbortOnSignal::new(file),
+            AbortOnSignal::nonblocking(file),
         )),
         None => open_stdin(),
     })
@@ -334,17 +398,96 @@ pub(crate) fn input_reader(file: Option<File>, config: &CliConfig) -> Result<Box
 /// Returns [`Error::EmptyFilename`] if `path` is empty, a [`Warning`] for skipped inputs and
 /// an error if the file cannot be opened.
 pub fn open_input_file(path: &Path, config: &CliConfig) -> Result<File> {
-    if path.as_os_str().is_empty() {
-        return Err(DiagnosticCause::from(Error::EmptyFilename));
-    }
+    let (file, metadata) = open_checked_input_file(path, config)?;
 
-    // Upstream treats --test as writing to stdout. --list never does, but behaves as if
-    // --force was given.
+    #[cfg(unix)]
+    if !metadata.is_file() {
+        use std::os::unix::fs::MetadataExt;
+
+        let (_, _, follow_symlinks) = input_file_policy(config);
+        let reopened = open_input_nofollow(path, follow_symlinks, false)?;
+        let same_file = reopened
+            .metadata()
+            .is_ok_and(|m| m.dev() == metadata.dev() && m.ino() == metadata.ino());
+        if !same_file {
+            return Err(DiagnosticCause::from(Error::OpenInput {
+                source: IoErrorNoCode::new(io::Error::other(
+                    "File was replaced while it was being opened",
+                )),
+            }));
+        }
+        return Ok(reopened);
+    }
+    #[cfg(not(unix))]
+    let _ = metadata;
+
+    Ok(file)
+}
+
+/// Opens a named input file of xz like [`open_input_file`], but like upstream
+/// `io_open_src()`, a special file that is accepted stays in non-blocking mode, and once it
+/// has been opened, this waits until it can be read, so that reading a FIFO waits for a
+/// writer instead of seeing an immediate EOF.
+///
+/// The file must be read with [`AbortOnSignal::nonblocking`]. Like it, waiting gives up
+/// once a signal that aborts the operation has been caught, also right before the wait
+/// starts.
+///
+/// # Errors
+///
+/// Returns the errors of [`open_input_file`].
+pub(crate) fn open_source_file(path: &Path, config: &CliConfig) -> Result<File> {
+    let (file, metadata) = open_checked_input_file(path, config)?;
+
+    #[cfg(unix)]
+    if !metadata.is_file() {
+        use std::os::fd::AsRawFd;
+
+        loop {
+            match crate::signals::wait_until_ready(file.as_raw_fd(), libc::POLLIN, -1) {
+                Ok(_) => break,
+                Err(source) if source.kind() == io::ErrorKind::Interrupted => {}
+                Err(source) => {
+                    return Err(DiagnosticCause::from(Error::OpenInput {
+                        source: IoErrorNoCode::new(source),
+                    }));
+                }
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = metadata;
+
+    Ok(file)
+}
+
+/// Returns how named input files are opened with `config`, as `(to_stdout, force,
+/// follow_symlinks)`: whether the output is written to stdout, whether `--force` applies, and
+/// whether symlinks to input files are followed, which they are in either case or with
+/// `--keep`.
+///
+/// Upstream treats `--test` as writing to stdout. `--list` never does, but behaves as if
+/// `--force` was given.
+fn input_file_policy(config: &CliConfig) -> (bool, bool, bool) {
     let list = config.mode == OperationMode::List;
     let to_stdout =
         !list && (config.stdout || matches!(config.mode, OperationMode::Test | OperationMode::Cat));
     let force = list || config.force;
-    let follow_symlinks = to_stdout || force || config.keep;
+    (to_stdout, force, to_stdout || force || config.keep)
+}
+
+/// Opens a named input file non-blocking for [`open_input_file`] and [`open_source_file`],
+/// rejecting inputs that upstream xz skips, and returns it with its metadata.
+///
+/// # Errors
+///
+/// Returns the errors of [`open_input_file`].
+fn open_checked_input_file(path: &Path, config: &CliConfig) -> Result<(File, Metadata)> {
+    if path.as_os_str().is_empty() {
+        return Err(DiagnosticCause::from(Error::EmptyFilename));
+    }
+
+    let (to_stdout, force, follow_symlinks) = input_file_policy(config);
     let regular_files_only = !to_stdout;
 
     let file = open_input_nofollow(path, follow_symlinks, true)?;
@@ -377,24 +520,9 @@ pub fn open_input_file(path: &Path, config: &CliConfig) -> Result<File> {
                 return Err(DiagnosticCause::from(Warning::MultipleHardLinks));
             }
         }
-
-        if !metadata.is_file() {
-            let reopened = open_input_nofollow(path, follow_symlinks, false)?;
-            let same_file = reopened
-                .metadata()
-                .is_ok_and(|m| m.dev() == metadata.dev() && m.ino() == metadata.ino());
-            if !same_file {
-                return Err(DiagnosticCause::from(Error::OpenInput {
-                    source: IoErrorNoCode::new(io::Error::other(
-                        "File was replaced while it was being opened",
-                    )),
-                }));
-            }
-            return Ok(reopened);
-        }
     }
 
-    Ok(file)
+    Ok((file, metadata))
 }
 
 /// Opens `path` for reading, refusing to follow a final symlink unless `follow_symlinks` is set.
@@ -499,9 +627,9 @@ fn open_input_nofollow(path: &Path, follow_symlinks: bool, _nonblocking: bool) -
 ///
 /// Like upstream, neither buffers the output, so that the progress indicator counts no
 /// output that a write error would lose (except on platforms other than Unix, where
-/// [`io::Stdout`] keeps the data after the last newline written). Writing to stdout fails
-/// once a signal that aborts the operation has been caught (see
-/// [`crate::install_signal_handlers`]).
+/// [`io::Stdout`] keeps the data after the last newline written). Stdout may be in
+/// non-blocking mode (see [`NonblockingMode`]), and writing to it fails once a signal that
+/// aborts the operation has been caught (see [`crate::install_signal_handlers`]).
 ///
 /// # Errors
 ///
@@ -514,12 +642,12 @@ pub fn open_output(path: Option<&Path>, config: &CliConfig) -> Result<Box<dyn io
     let use_stdout = config.stdout || path.is_none_or(|p| p.as_os_str().is_empty());
 
     if use_stdout {
-        Ok(Box::new(AbortOnSignal::new(stdout())))
+        Ok(Box::new(AbortOnSignal::nonblocking(stdout())))
     } else if let Some(path) = path {
         Ok(Box::new(open_output_file(path, config)?))
     } else {
         // Fallback to stdout if no path is provided
-        Ok(Box::new(AbortOnSignal::new(stdout())))
+        Ok(Box::new(AbortOnSignal::nonblocking(stdout())))
     }
 }
 
@@ -556,6 +684,13 @@ fn stdout() -> io::Stdout {
 /// Writes to the standard output file descriptor without buffering or retrying.
 #[cfg(unix)]
 struct RawStdout;
+
+#[cfg(unix)]
+impl std::os::fd::AsRawFd for RawStdout {
+    fn as_raw_fd(&self) -> std::os::fd::RawFd {
+        libc::STDOUT_FILENO
+    }
+}
 
 #[cfg(unix)]
 impl io::Write for RawStdout {

@@ -151,6 +151,25 @@ impl Report {
         self.progress.push((self.diagnostics.len(), message));
     }
 
+    /// Prints `line` of the progress indicator on a terminal to stderr without ending the
+    /// line, like upstream updates the progress indicator, if the report prints the messages
+    /// as they are recorded.
+    ///
+    /// The line isn't recorded, as the next message of the progress indicator replaces it on
+    /// the terminal.
+    pub(crate) fn show_progress_update(&mut self, line: &str) {
+        if self.print_quiet.is_some() {
+            let mut stderr = io::stderr().lock();
+            if stderr
+                .write_all(line.as_bytes())
+                .and_then(|()| stderr.flush())
+                .is_err()
+            {
+                self.print_failed = true;
+            }
+        }
+    }
+
     /// Returns `true` if printing a message to stderr as soon as it was recorded has failed,
     /// which like upstream `xz` makes the exit status an error once all files have been
     /// processed.

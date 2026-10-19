@@ -12,7 +12,10 @@ use crate::error::{
 use crate::io::write_stdout;
 use crate::operations::check_compression_settings;
 use crate::process::{run_cli_printing, ListedFiles};
-use crate::signals::{exit_if_signaled, install_signal_handlers, restore_default_sigpipe};
+use crate::signals::{
+    create_abort_pipe, exit_if_signaled, install_progress_signal_handlers, install_signal_handlers,
+    install_stop_handler, restore_default_sigpipe,
+};
 use crate::terminal::check_compressed_output;
 use crate::utils::argfiles::{NameList, Names};
 use crate::utils::getopt;
@@ -30,6 +33,20 @@ use crate::xz_args::{parse_args, Exit, Invocation, XzArgs};
 pub fn xz_main(invocation: Invocation) {
     let name = progname(invocation.program_name());
     let program = name.as_str();
+
+    // Like upstream, the pipe that the signal handlers write to is created, and the signals
+    // that request the progress are handled, before the command line is parsed.
+    if let Err(source) = create_abort_pipe() {
+        eprintln!(
+            "{program}: Error creating a pipe: {}",
+            IoErrorNoCode::new(source)
+        );
+        process::exit(1);
+    }
+    if install_progress_signal_handlers().is_err() {
+        exit_without_signal_handlers(program, 0);
+    }
+
     let invocation = Invocation::from_name(program);
     let args = std::env::args_os().skip(1).collect();
     let XzArgs {
@@ -64,15 +81,15 @@ pub fn xz_main(invocation: Invocation) {
         Err(diagnostic) => exit_with_error(&config, &diagnostic),
     });
 
-    // Like upstream, signals are not handled in --list mode, which creates no files, so a
-    // closed pipe on stdout terminates xz.
+    // Like upstream, signals that abort the operation and `SIGTSTP` are not handled in --list
+    // mode, which creates no files, so a closed pipe on stdout terminates xz.
     if config.mode == OperationMode::List {
         restore_default_sigpipe();
-    } else if install_signal_handlers().is_err() {
-        if config.quiet < 2 {
-            eprintln!("{program}: Cannot establish signal handlers");
-        }
-        process::exit(1);
+    } else if install_signal_handlers()
+        .and_then(|()| install_stop_handler())
+        .is_err()
+    {
+        exit_without_signal_handlers(program, config.quiet);
     }
 
     // Like upstream, the diagnostics are printed while the files are processed.
@@ -127,6 +144,16 @@ fn exit_early(program: &str, exit: Exit) -> ! {
     };
     if quiet < 2 {
         eprintln!("{}", format_option_error(program, &*error));
+    }
+    process::exit(1);
+}
+
+/// Reports that the signal handlers of `program` cannot be established, unless the quiet
+/// level `quiet` suppresses errors, and exits with status 1, like upstream
+/// `message_signal_handler()`.
+fn exit_without_signal_handlers(program: &str, quiet: u8) -> ! {
+    if quiet < 2 {
+        eprintln!("{program}: Cannot establish signal handlers");
     }
     process::exit(1);
 }

@@ -41,6 +41,35 @@ where
     prepare_compress(reader, options)?.run(writer)
 }
 
+/// Receives the progress of [`PreparedCompression::run_tracked`] or
+/// [`PreparedDecompression::run_tracked`] while it runs.
+///
+/// [`StreamSummary`] implements this by keeping the latest position.
+pub trait ProgressSink {
+    /// Records that the coder has processed the input and produced the output of `position`.
+    ///
+    /// This is called whenever they change, also right before an error is returned, so that
+    /// the latest position is the one at which processing has stopped.
+    fn record(&mut self, position: StreamSummary);
+
+    /// Called after each step of the coder after which processing continues, once the output
+    /// of the step has been written, like where upstream `xz` updates its progress indicator.
+    ///
+    /// It isn't called after the last step, nor after a step that fails, nor when compressing
+    /// after a step in which the encoder only asks for more input, as that doesn't advance
+    /// it. When decompression copies the input unchanged (see
+    /// [`UnknownInputPolicy::Passthrough`](crate::UnknownInputPolicy::Passthrough)), it is
+    /// instead called after each chunk that has been written, including the last one.
+    /// Does nothing by default.
+    fn step(&mut self) {}
+}
+
+impl ProgressSink for StreamSummary {
+    fn record(&mut self, position: StreamSummary) {
+        *self = position;
+    }
+}
+
 /// Compression of the data of a reader whose encoder has been created, before its output is
 /// written anywhere.
 ///
@@ -84,7 +113,7 @@ impl<R: Read> PreparedCompression<R> {
     /// Compresses the data of the reader into `writer` like [`Self::run`], keeping
     /// `progress` up to date with the number of bytes the encoder has processed and the
     /// number of bytes it has produced (those written to `writer` so far and those it holds
-    /// that haven't been written yet), also when compression fails.
+    /// that haven't been written yet), also when compression fails (see [`ProgressSink`]).
     ///
     /// Like upstream `xz`, the output is written to `writer` in chunks as large as the output
     /// buffer (see [`CompressionOptions::with_output_buffer_size`]), except when the encoder
@@ -98,22 +127,29 @@ impl<R: Read> PreparedCompression<R> {
     /// # Errors
     ///
     /// Returns the errors of [`compress`] that occur while compressing.
-    pub fn run_tracked<W: Write>(
+    pub fn run_tracked<W: Write, P: ProgressSink + ?Sized>(
         mut self,
         mut writer: W,
-        progress: &mut StreamSummary,
+        progress: &mut P,
     ) -> Result<StreamSummary> {
         let session = &mut self.session;
         loop {
             let outcome = session.run();
-            *progress = session.progress();
+            progress.record(session.progress());
             let outcome = outcome?;
             if outcome.written > 0 {
                 writer
                     .write_all(session.output_chunk(outcome.written))
                     .map_err(Error::Write)?;
                 session.record_output(outcome.written);
-                *progress = session.progress();
+                progress.record(session.progress());
+            }
+            // Asking for input doesn't advance the encoder.
+            if matches!(
+                outcome.action,
+                EncodeAction::Continue | EncodeAction::Flushed
+            ) {
+                progress.step();
             }
 
             match outcome.action {
@@ -234,9 +270,9 @@ impl<R: Read> PreparedDecompression<R> {
     /// `progress` up to date with the number of bytes the decoder has processed (including
     /// the headers decoded by [`prepare_decompress`]) and the number of bytes it has
     /// produced (those written to `writer` so far and those it holds that haven't been
-    /// returned yet), also when decompression fails. If writing fails, the output that
-    /// couldn't be written counts as produced too. Input passed through unchanged counts as
-    /// processed once it has been written.
+    /// returned yet), also when decompression fails (see [`ProgressSink`]). If writing
+    /// fails, the output that couldn't be written counts as produced too. Input passed
+    /// through unchanged counts as processed once it has been written, which is a step.
     ///
     /// Like the progress indicator of upstream `xz`, which is based on
     /// `lzma_get_progress()`, this counts the input and output of the threads of the
@@ -246,10 +282,10 @@ impl<R: Read> PreparedDecompression<R> {
     /// # Errors
     ///
     /// Returns the errors of [`decompress`] that occur while decompressing.
-    pub fn run_tracked<W: Write>(
+    pub fn run_tracked<W: Write, P: ProgressSink + ?Sized>(
         mut self,
         mut writer: W,
-        progress: &mut StreamSummary,
+        progress: &mut P,
     ) -> Result<DecompressionOutcome> {
         let summary = match self.session.as_mut() {
             Some(session) => decompress_stream(
@@ -288,52 +324,67 @@ fn read_first_chunk<R: Read>(
     session.commit_read(options, ReadMode::Replace, filled)
 }
 
-/// Writes `output`, which a step of the decoder whose progress is `progress` has produced,
-/// to `writer`.
+/// Writes `output`, which a step of the decoder has produced once `position` has been
+/// processed, to `writer`.
 ///
 /// Like `lzma_get_progress()` in upstream `xz`, where the coder has produced the output that
-/// it fails to write, the output counts as produced in `progress` if writing fails.
+/// it fails to write, the output counts as produced in the position recorded in `progress`
+/// if writing fails.
 ///
 /// # Errors
 ///
 /// Returns [`Error::Write`] with the error of `writer`.
-fn write_output<W: Write>(
+fn write_output<W: Write, P: ProgressSink + ?Sized>(
     writer: &mut W,
     output: &[u8],
-    progress: &mut StreamSummary,
+    position: StreamSummary,
+    progress: &mut P,
 ) -> Result<()> {
     writer.write_all(output).map_err(|err| {
-        progress.bytes_written += output.len() as u64;
+        progress.record(StreamSummary {
+            bytes_written: position.bytes_written + output.len() as u64,
+            ..position
+        });
         Error::Write(err)
     })
 }
 
 /// Drives `session` over the input of `reader` until the end of the decoded data, writing
 /// the decoded output to `writer` and keeping `progress` up to date with the progress of
-/// `session` (see [`DecoderSession::progress`]).
+/// `session` (see [`DecoderSession::progress`] and [`ProgressSink`]).
 ///
 /// # Errors
 ///
 /// Returns the decoder errors and the I/O errors of `reader` and `writer`.
-pub(super) fn decompress_stream<R, W>(
+pub(super) fn decompress_stream<R, W, P>(
     session: &mut DecoderSession,
     mut reader: R,
     mut writer: W,
     options: &DecompressionOptions,
-    progress: &mut StreamSummary,
+    progress: &mut P,
 ) -> Result<StreamSummary>
 where
     R: Read,
     W: Write,
+    P: ProgressSink + ?Sized,
 {
     loop {
         let outcome = session.run(options);
-        *progress = session.progress();
+        let position = session.progress();
+        progress.record(position);
         let outcome = outcome?;
         if outcome.written > 0 {
-            write_output(&mut writer, session.output_chunk(outcome.written), progress)?;
+            write_output(
+                &mut writer,
+                session.output_chunk(outcome.written),
+                position,
+                progress,
+            )?;
             session.record_output(outcome.written);
-            *progress = session.progress();
+            progress.record(session.progress());
+        }
+        if outcome.action != RunAction::Finished {
+            progress.step();
         }
 
         match outcome.action {
@@ -1860,6 +1911,97 @@ mod tests {
         assert_eq!(
             summary,
             StreamSummary::new(LARGE_SAMPLE.len() as u64, compressed.len() as u64)
+        );
+    }
+
+    /// What a [`ProgressSink`] has received.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum ProgressEvent {
+        Record(StreamSummary),
+        Step,
+    }
+
+    impl ProgressSink for Vec<ProgressEvent> {
+        fn record(&mut self, position: StreamSummary) {
+            self.push(ProgressEvent::Record(position));
+        }
+
+        fn step(&mut self) {
+            self.push(ProgressEvent::Step);
+        }
+    }
+
+    /// Asserts that `events` start with a position, that each step follows a position, and
+    /// that they end with `last`.
+    fn assert_steps_follow_positions(events: &[ProgressEvent], last: ProgressEvent) {
+        assert!(matches!(events.first(), Some(ProgressEvent::Record(_))));
+        for pair in events.windows(2) {
+            if pair[1] == ProgressEvent::Step {
+                assert!(matches!(pair[0], ProgressEvent::Record(_)), "{events:?}");
+            }
+        }
+        assert_eq!(events.last(), Some(&last));
+    }
+
+    /// Test that, like upstream `xz` updates its progress indicator, a step is reported after
+    /// each step of the coder after which processing continues, once its position has been
+    /// recorded, but not after the last step nor after a step that fails.
+    #[test]
+    fn progress_steps_are_reported_between_coder_steps() {
+        let data = pseudo_random_text(100_000);
+        let options = CompressionOptions::default()
+            .with_threads(Threading::Exact(1))
+            .with_output_buffer_size(NonZeroUsize::new(4096).unwrap());
+        let mut events = Vec::new();
+        let mut compressed = Vec::new();
+        let summary = prepare_compress(data.as_slice(), &options)
+            .unwrap()
+            .run_tracked(&mut compressed, &mut events)
+            .unwrap();
+        assert!(events.contains(&ProgressEvent::Step));
+        assert_steps_follow_positions(&events, ProgressEvent::Record(summary));
+
+        let mut events = Vec::new();
+        let result = prepare_compress(data.as_slice(), &options)
+            .unwrap()
+            .run_tracked(FailingWriter::new(10_000), &mut events);
+        assert!(matches!(result, Err(Error::Write(_))), "{:?}", result.err());
+        let last = *events.last().unwrap();
+        assert!(matches!(last, ProgressEvent::Record(_)), "{events:?}");
+        assert_steps_follow_positions(&events, last);
+
+        let options = DecompressionOptions::default()
+            .with_threads(Threading::Exact(1))
+            .with_output_buffer_size(NonZeroUsize::new(4096).unwrap());
+        let mut events = Vec::new();
+        let mut decompressed = Vec::new();
+        prepare_decompress(compressed.as_slice(), &options)
+            .unwrap()
+            .run_tracked(&mut decompressed, &mut events)
+            .unwrap();
+        assert_eq!(decompressed, data);
+        assert!(events.contains(&ProgressEvent::Step));
+        let decompressed_len = decompressed.len() as u64;
+        assert_steps_follow_positions(
+            &events,
+            ProgressEvent::Record(StreamSummary::new(
+                compressed.len() as u64,
+                decompressed_len,
+            )),
+        );
+
+        // Like upstream, copying input unchanged reports a step after each chunk.
+        let options = DecompressionOptions::default()
+            .with_unknown_input_policy(UnknownInputPolicy::Passthrough);
+        let mut events = Vec::new();
+        prepare_decompress(data.as_slice(), &options)
+            .unwrap()
+            .run_tracked(io::sink(), &mut events)
+            .unwrap();
+        assert_steps_follow_positions(&events, ProgressEvent::Step);
+        assert_eq!(
+            events[events.len() - 2],
+            ProgressEvent::Record(StreamSummary::new(data.len() as u64, data.len() as u64))
         );
     }
 

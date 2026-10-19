@@ -7,18 +7,21 @@
 //! after the name of the file. If processing fails after data has been processed, the
 //! statistics so far are shown before the error and again after it.
 //!
-//! Upstream also updates the progress indicator on a terminal every second, and shows it on
-//! request with `SIGINFO`, `SIGUSR1` or `SIGALRM`, which isn't done here.
+//! Like upstream, the progress of the file being processed is also shown once each time
+//! `SIGINFO`, `SIGUSR1` or `SIGALRM` requests it, even without `--verbose` (see
+//! [`FileProgress::update`]). Upstream also updates the progress indicator on a terminal
+//! every second, which isn't done here.
 
 use std::io::{self, IsTerminal};
 use std::path::Path;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use xz_core::config::StreamSummary;
 
 use crate::config::{CliConfig, OperationMode};
 use crate::format::list::mask_nonprint;
-use crate::utils::bytes::format_size;
+use crate::signals;
+use crate::utils::bytes::{format_size, format_size_in_mib};
 
 /// Name of standard input in the messages.
 const STDIN_NAME: &str = "(stdin)";
@@ -74,31 +77,53 @@ impl ProgressIndicator {
         };
 
         // Like upstream, the name isn't shown if standard input is the only input.
-        let header = (self.automatic && (self.files_total != Some(1) || !is_stdin)).then(|| {
-            // An empty line separates the files.
-            let separator = if self.first_filename_printed {
-                "\n"
-            } else {
-                ""
-            };
-            self.first_filename_printed = true;
-            match self.files_total {
-                Some(total) => format!("{separator}{name} ({}/{total})", self.files_pos),
-                None => format!("{separator}{name} ({})", self.files_pos),
-            }
+        let header = (self.files_total != Some(1) || !is_stdin).then(|| match self.files_total {
+            Some(total) => format!("{name} ({}/{total})", self.files_pos),
+            None => format!("{name} ({})", self.files_pos),
         });
 
-        let progress = FileProgress {
+        let mut progress = FileProgress {
             name,
+            header,
+            separated: self.first_filename_printed,
+            header_shown: false,
             enabled: self.enabled,
             automatic: self.automatic,
             compress: self.compress,
             expected_in_size: 0,
             start: None,
+            stopped_before: Duration::ZERO,
+            active: false,
             failed: None,
         };
+        let header = if self.automatic {
+            progress.take_header()
+        } else {
+            None
+        };
+        self.first_filename_printed |= progress.header_shown;
         (progress, header)
     }
+
+    /// Records whether the name of the file whose progress is `progress` has been shown,
+    /// like upstream `first_filename_printed`, once the file has been processed, as its name
+    /// may be shown while it is processed (see [`FileProgress::update`]).
+    pub(crate) fn end_file(&mut self, progress: &FileProgress) {
+        self.first_filename_printed |= progress.header_shown;
+    }
+}
+
+/// A message that shows the progress of a file while it is processed (see
+/// [`FileProgress::update`]).
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct ProgressUpdate {
+    /// The name of the file to show first on a line of its own, if it hasn't been shown.
+    pub(crate) header: Option<String>,
+    /// The progress in the columns of the progress indicator, ending with a carriage return.
+    pub(crate) line: String,
+    /// Whether the line is left unterminated on the terminal, which the next message of the
+    /// progress indicator replaces, rather than ended with a newline.
+    pub(crate) unterminated: bool,
 }
 
 /// The progress of processing one file, started by [`ProgressIndicator::start_file`].
@@ -106,6 +131,14 @@ impl ProgressIndicator {
 pub(crate) struct FileProgress {
     /// Masked name of the file.
     name: String,
+    /// The name of the file and its number among the files, which is shown on a line of its
+    /// own, or `None` if it is never shown.
+    header: Option<String>,
+    /// Whether the name of another file has been shown already, in which case an empty line
+    /// precedes the name of this one, like upstream `first_filename_printed`.
+    separated: bool,
+    /// Whether the name of the file has been shown, like upstream `current_filename_printed`.
+    header_shown: bool,
     /// See [`ProgressIndicator::enabled`].
     enabled: bool,
     /// See [`ProgressIndicator::automatic`].
@@ -116,6 +149,12 @@ pub(crate) struct FileProgress {
     expected_in_size: u64,
     /// When processing the data started, or `None` if it hasn't started.
     start: Option<Instant>,
+    /// The time during which the process had been stopped when processing the data started
+    /// (see [`signals::stopped_time`]).
+    stopped_before: Duration,
+    /// Whether the progress has been shown on the terminal without ending the line, like
+    /// upstream `progress_active`.
+    active: bool,
     /// The final statistics, once processing has failed.
     failed: Option<String>,
 }
@@ -125,20 +164,102 @@ impl FileProgress {
     pub(crate) fn disabled() -> Self {
         Self {
             name: String::new(),
+            header: None,
+            separated: false,
+            header_shown: false,
             enabled: false,
             automatic: false,
             compress: false,
             expected_in_size: 0,
             start: None,
+            stopped_before: Duration::ZERO,
+            active: false,
             failed: None,
         }
     }
 
     /// Records that processing the data of the input, whose size is `in_size` or zero if it
     /// isn't known, starts now, like upstream `message_progress_start()`.
+    ///
+    /// Like upstream, which then starts updating the progress indicator on a terminal, a
+    /// request to show the progress that hasn't been taken yet is discarded in that case.
     pub(crate) fn start(&mut self, in_size: u64) {
         self.expected_in_size = in_size;
         self.start = Some(Instant::now());
+        self.stopped_before = signals::stopped_time();
+        if self.automatic {
+            signals::discard_progress_request();
+        }
+    }
+
+    /// Returns the name of the file to show on a line of its own if it hasn't been shown
+    /// yet, like upstream `print_filename()`, and records that it has been shown.
+    fn take_header(&mut self) -> Option<String> {
+        if self.header_shown {
+            return None;
+        }
+        let header = self.header.as_deref()?;
+        self.header_shown = true;
+        // An empty line separates the files.
+        Some(if self.separated {
+            format!("\n{header}")
+        } else {
+            header.to_string()
+        })
+    }
+
+    /// Returns the message that shows the progress once `position` has been processed while
+    /// the data is processed, like upstream `message_progress_update()` shows it when a
+    /// signal has requested it, or `None` if processing the data hasn't started.
+    ///
+    /// Like upstream, this is shown also without `--verbose`. The name of the file comes
+    /// first, unless it has been shown already or standard input is the only input. The
+    /// sizes are shown in MiB or larger units. With `--verbose` on a terminal, the line is
+    /// left unterminated, so that the next message of the progress indicator replaces it,
+    /// and the statistics then precede the next message (see [`Self::interim_statistics`]).
+    pub(crate) fn update(&mut self, position: StreamSummary) -> Option<ProgressUpdate> {
+        let start = self.start?;
+        let elapsed = self.elapsed_millis(start);
+        Some(self.update_after(position, elapsed))
+    }
+
+    /// Returns the message of [`Self::update`] once `position` has been processed in
+    /// `elapsed` milliseconds.
+    fn update_after(&mut self, position: StreamSummary, elapsed: u64) -> ProgressUpdate {
+        let header = self.take_header();
+        let (compressed, uncompressed) = self.sizes(position);
+        let line = columns(
+            &progress_percentage(position.bytes_read, self.expected_in_size)
+                .unwrap_or_else(|| "--- %".to_string()),
+            &progress_sizes(compressed, uncompressed, false),
+            &progress_speed(uncompressed, elapsed).unwrap_or_default(),
+            &progress_time(elapsed).unwrap_or_default(),
+            &progress_remaining(position.bytes_read, self.expected_in_size, elapsed)
+                .unwrap_or_default(),
+        );
+        self.active = self.automatic;
+        ProgressUpdate {
+            header,
+            line: format!("{line}\r"),
+            unterminated: self.automatic,
+        }
+    }
+
+    /// Returns the compressed and the uncompressed size once `position` has been processed.
+    fn sizes(&self, position: StreamSummary) -> (u64, u64) {
+        if self.compress {
+            (position.bytes_written, position.bytes_read)
+        } else {
+            (position.bytes_read, position.bytes_written)
+        }
+    }
+
+    /// Returns the number of milliseconds since `start`, leaving out the time during which
+    /// the process has been stopped by `SIGTSTP` like upstream `mytime_get_elapsed()`.
+    fn elapsed_millis(&self, start: Instant) -> u64 {
+        let stopped = signals::stopped_time().saturating_sub(self.stopped_before);
+        let elapsed = start.elapsed().saturating_sub(stopped);
+        u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
     }
 
     /// Records that processing the data has ended once `position` has been processed,
@@ -164,7 +285,7 @@ impl FileProgress {
     /// Returns the statistics once `position` has been processed that upstream shows before a
     /// message while the data is processed, like `progress_flush(false)`, if any are shown
     /// (see [`Self::statistics`]).
-    pub(crate) fn interim_statistics(&self, position: StreamSummary) -> Option<String> {
+    pub(crate) fn interim_statistics(&mut self, position: StreamSummary) -> Option<String> {
         self.statistics(position, false)
     }
 
@@ -180,22 +301,20 @@ impl FileProgress {
     ///
     /// Nothing is shown unless the progress indicator is enabled and processing the data
     /// has started, nor if it has failed before both input has been consumed and output
-    /// produced.
-    fn statistics(&self, position: StreamSummary, finished: bool) -> Option<String> {
+    /// produced, unless the progress has been left on the terminal (see [`Self::update`]),
+    /// whose line this ends.
+    fn statistics(&mut self, position: StreamSummary, finished: bool) -> Option<String> {
         let start = self.start.filter(|_| self.enabled)?;
         let in_pos = position.bytes_read;
-        let (compressed, uncompressed) = if self.compress {
-            (position.bytes_written, position.bytes_read)
-        } else {
-            (position.bytes_read, position.bytes_written)
-        };
-        if !finished && (compressed == 0 || uncompressed == 0) {
+        let (compressed, uncompressed) = self.sizes(position);
+        if !finished && !self.active && (compressed == 0 || uncompressed == 0) {
             return None;
         }
+        self.active = false;
 
-        let elapsed = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let elapsed = self.elapsed_millis(start);
         let percentage = progress_percentage(in_pos, self.expected_in_size);
-        let sizes = progress_sizes(compressed, uncompressed);
+        let sizes = progress_sizes(compressed, uncompressed, true);
         let speed = progress_speed(uncompressed, elapsed);
         let time = progress_time(elapsed);
 
@@ -210,11 +329,12 @@ impl FileProgress {
             } else {
                 progress_remaining(in_pos, self.expected_in_size, elapsed)
             };
-            return Some(format!(
-                "\r {percentage:>6} {sizes:>35}   {:>9} {:>10}   {:>10}",
-                speed.unwrap_or_default(),
-                time.unwrap_or_default(),
-                remaining.unwrap_or_default(),
+            return Some(columns(
+                &percentage,
+                &sizes,
+                &speed.unwrap_or_default(),
+                &time.unwrap_or_default(),
+                &remaining.unwrap_or_default(),
             ));
         }
 
@@ -232,6 +352,12 @@ impl FileProgress {
     }
 }
 
+/// Returns the columns of the progress indicator, like upstream prints them with
+/// `"\r %*s %*s   %*s %10s   %10s"`.
+fn columns(percentage: &str, sizes: &str, speed: &str, time: &str, remaining: &str) -> String {
+    format!("\r {percentage:>6} {sizes:>35}   {speed:>9} {time:>10}   {remaining:>10}")
+}
+
 /// Returns the completion percentage of having processed `in_pos` bytes of input of
 /// `expected_in_size` bytes like upstream `progress_percentage()`, or `None` if it isn't
 /// known.
@@ -247,14 +373,18 @@ fn progress_percentage(in_pos: u64, expected_in_size: u64) -> Option<String> {
 }
 
 /// Returns the compressed and uncompressed sizes and the compression ratio like upstream
-/// `progress_sizes()` shows them in the final statistics.
+/// `progress_sizes()`, which shows the sizes in MiB or larger units unless they are the
+/// `final_sizes` of the statistics.
 #[allow(clippy::cast_precision_loss)]
-fn progress_sizes(compressed: u64, uncompressed: u64) -> String {
-    let sizes = format!(
-        "{} / {}",
-        format_size(compressed, false),
-        format_size(uncompressed, false)
-    );
+fn progress_sizes(compressed: u64, uncompressed: u64, final_sizes: bool) -> String {
+    let format = |size| {
+        if final_sizes {
+            format_size(size, false)
+        } else {
+            format_size_in_mib(size)
+        }
+    };
+    let sizes = format!("{} / {}", format(compressed), format(uncompressed));
 
     // A ratio that can't be calculated is shown like a very bad one.
     let ratio = if uncompressed > 0 {
@@ -361,11 +491,16 @@ mod tests {
     fn started(name: &str, compress: bool, automatic: bool, in_size: u64) -> FileProgress {
         let mut progress = FileProgress {
             name: name.to_string(),
+            header: Some(format!("{name} (1/1)")),
+            separated: false,
+            header_shown: automatic,
             enabled: true,
             automatic,
             compress,
             expected_in_size: 0,
             start: None,
+            stopped_before: Duration::ZERO,
+            active: false,
             failed: None,
         };
         progress.start(in_size);
@@ -381,7 +516,7 @@ mod tests {
             bytes_read: 1268,
             bytes_written: 13_893,
         };
-        let progress = started("plain.xz", false, false, 1268);
+        let mut progress = started("plain.xz", false, false, 1268);
         assert_eq!(
             progress.statistics(position, true).as_deref(),
             Some("plain.xz: 1268 B / 13.6 KiB = 0.091")
@@ -390,7 +525,7 @@ mod tests {
             progress.statistics(position, false).as_deref(),
             Some("plain.xz: 99.9 %, 1268 B / 13.6 KiB = 0.091")
         );
-        let progress = started("(stdin)", false, false, 0);
+        let mut progress = started("(stdin)", false, false, 0);
         assert_eq!(
             progress.statistics(position, false).as_deref(),
             Some("(stdin): 1268 B / 13.6 KiB = 0.091")
@@ -400,7 +535,7 @@ mod tests {
             bytes_read: 13_893,
             bytes_written: 1276,
         };
-        let progress = started("plain", true, false, 13_893);
+        let mut progress = started("plain", true, false, 13_893);
         assert_eq!(
             progress.statistics(position, true).as_deref(),
             Some("plain: 1276 B / 13.6 KiB = 0.092")
@@ -412,7 +547,7 @@ mod tests {
     /// is shown as `> 9.999`.
     #[test]
     fn statistics_without_output_like_upstream() {
-        let progress = started("g.xz", false, false, 68);
+        let mut progress = started("g.xz", false, false, 68);
         let position = StreamSummary {
             bytes_read: 68,
             bytes_written: 3,
@@ -478,7 +613,7 @@ mod tests {
             bytes_read: 1268,
             bytes_written: 13_893,
         };
-        let progress = started("plain.xz", false, true, 1268);
+        let mut progress = started("plain.xz", false, true, 1268);
         let (padding, empty_columns) = (" ".repeat(11), " ".repeat(36));
         assert_eq!(
             progress.statistics(position, true),
@@ -523,6 +658,112 @@ mod tests {
         let mut indicator = ProgressIndicator::new(&config, Some(1));
         indicator.automatic = false;
         assert_eq!(indicator.start_file(Path::new("c.xz"), false).1, None);
+    }
+
+    /// Test that the progress requested by a signal is shown like upstream
+    /// `message_progress_update()` shows it without `--verbose` or when standard error isn't
+    /// a terminal: after the name of the file, unless it has been shown already, with the
+    /// sizes in MiB, on a line of its own.
+    #[test]
+    fn update_like_upstream() {
+        let mut progress = started("big", true, false, 4 << 20);
+        let position = StreamSummary {
+            bytes_read: 2 << 20,
+            bytes_written: 300_000,
+        };
+        let line = format!(
+            "\r 50.0 %{}0.3 MiB / 2.0 MiB = 0.143   205 KiB/s{}0:10{}10 s\r",
+            " ".repeat(11),
+            " ".repeat(7),
+            " ".repeat(9),
+        );
+        assert_eq!(
+            progress.update_after(position, 10_000),
+            ProgressUpdate {
+                header: Some("big (1/1)".to_string()),
+                line,
+                unterminated: false,
+            }
+        );
+
+        // The name is shown only once, and nothing is left on the terminal, so the
+        // statistics before an error are shown only if data has been both consumed and
+        // produced.
+        let mut progress = started("(stdin)", false, false, 0);
+        progress.header = None;
+        let position = StreamSummary {
+            bytes_read: 840,
+            bytes_written: 0,
+        };
+        let line = format!(
+            "\r  --- %{}0.0 MiB / 0.0 MiB > 9.999{}\r",
+            " ".repeat(11),
+            " ".repeat(36),
+        );
+        for _ in 0..2 {
+            let update = progress.update_after(position, 0);
+            assert_eq!((update.header, &update.line), (None, &line));
+        }
+        assert_eq!(progress.interim_statistics(position), None);
+
+        // Nothing is shown before processing has started.
+        progress.start = None;
+        assert_eq!(progress.update(position), None);
+    }
+
+    /// Test that, like upstream, the progress requested by a signal is left unterminated on
+    /// a terminal with `--verbose`, after which the statistics before the next message end
+    /// the line, even if no output has been produced yet.
+    #[test]
+    fn update_on_terminal_like_upstream() {
+        let mut progress = started("big", false, true, 0);
+        let position = StreamSummary {
+            bytes_read: 840,
+            bytes_written: 0,
+        };
+        let update = progress.update(position).unwrap();
+        assert_eq!(update.header, None);
+        assert!(update.unterminated);
+        assert_eq!(
+            progress.interim_statistics(position),
+            Some(format!(
+                "\r  --- %{}840 B / 0 B > 9.999{}",
+                " ".repeat(17),
+                " ".repeat(36)
+            ))
+        );
+        assert_eq!(progress.interim_statistics(position), None);
+    }
+
+    /// Test that, like upstream, an empty line separates the name of a file shown while it is
+    /// processed from the name of a file shown before it.
+    #[test]
+    fn file_name_shown_on_request_like_upstream() {
+        let config = CliConfig {
+            mode: OperationMode::Compress,
+            ..CliConfig::default()
+        };
+        let mut indicator = ProgressIndicator::new(&config, None);
+        let position = StreamSummary {
+            bytes_read: 1,
+            bytes_written: 1,
+        };
+
+        let (mut progress, header) = indicator.start_file(Path::new("a"), false);
+        assert_eq!(header, None);
+        progress.start(0);
+        assert_eq!(
+            progress.update(position).unwrap().header.as_deref(),
+            Some("a (1)")
+        );
+        indicator.end_file(&progress);
+
+        let (mut progress, _) = indicator.start_file(Path::new("b"), false);
+        progress.start(0);
+        assert_eq!(
+            progress.update(position).unwrap().header.as_deref(),
+            Some("\nb (2)")
+        );
     }
 
     /// Test that the speed, the elapsed time and the remaining time are shown like upstream.

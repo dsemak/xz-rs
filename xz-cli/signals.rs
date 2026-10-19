@@ -1,4 +1,4 @@
-//! Handling signals that abort the operation.
+//! Handling signals that abort the operation or request the progress of the operation.
 //!
 //! Mirrors `signals.c` from upstream xz. Once [`install_signal_handlers`] has been called,
 //! `SIGINT`, `SIGTERM`, `SIGHUP`, `SIGPIPE`, `SIGXCPU` and `SIGXFSZ` no longer terminate the
@@ -7,11 +7,17 @@
 //! output is removed. [`exit_if_signaled`] then terminates the process with the caught signal,
 //! so that the parent sees the same exit status as without the handler.
 //!
-//! A signal that is caught after [`AbortOnSignal`] has checked for one but before the read or
-//! write has started doesn't interrupt it. If the read or write then blocks, e.g. on an idle
-//! pipe, the operation is aborted only once it returns. Upstream avoids this by polling a
-//! self-pipe, which its signal handler writes to, together with non-blocking file
-//! descriptors.
+//! Like upstream, xz uses the self-pipe trick so that a signal that is caught after
+//! [`AbortOnSignal`] has checked for one but before the read or write has started doesn't
+//! leave it blocked, e.g. on an idle pipe: the signal handler writes to the pipe created by
+//! [`create_abort_pipe`], and a reader or writer created with [`AbortOnSignal::nonblocking`]
+//! of a file descriptor in non-blocking mode waits for it and that pipe to be ready (see
+//! [`wait_until_ready`]). Otherwise, such a read or write is aborted only once it returns.
+//!
+//! Like upstream `message.c` and `mytime.c`, xz also handles `SIGALRM`, `SIGINFO` and
+//! `SIGUSR1`, which request showing the progress of the file being processed (see
+//! [`install_progress_signal_handlers`]), and `SIGTSTP`, so that the time during which the
+//! process is stopped isn't counted as elapsed time (see [`install_stop_handler`]).
 //!
 //! The Rust runtime ignores `SIGPIPE` before `main()` is called. Whether the parent process
 //! had left it ignored is therefore recorded before the runtime is initialized, so that it
@@ -22,10 +28,33 @@
 //! On non-Unix platforms no handlers are installed and nothing is ever caught.
 
 use std::io;
+#[cfg(unix)]
+use std::os::fd::RawFd;
+#[cfg(unix)]
+use std::sync::atomic::AtomicU64;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::time::Duration;
 
 /// The signal that was caught, or zero if none was.
 static CAUGHT_SIGNAL: AtomicI32 = AtomicI32::new(0);
+
+/// Whether a signal has requested showing the progress of the file being processed since the
+/// request was last taken.
+static PROGRESS_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+/// The reading end of the pipe created by [`create_abort_pipe`], or -1 if it hasn't been
+/// created.
+#[cfg(unix)]
+static ABORT_PIPE_READ: AtomicI32 = AtomicI32::new(-1);
+
+/// The writing end of the pipe created by [`create_abort_pipe`], or -1 if it hasn't been
+/// created.
+#[cfg(unix)]
+static ABORT_PIPE_WRITE: AtomicI32 = AtomicI32::new(-1);
+
+/// The total time in milliseconds during which the process has been stopped by `SIGTSTP`.
+#[cfg(unix)]
+static STOPPED_MILLIS: AtomicU64 = AtomicU64::new(0);
 
 /// Whether reading, writing or opening a file, or compressing or decompressing, has been given
 /// up because a signal was caught.
@@ -82,9 +111,9 @@ mod sigpipe_at_start {
     }
 }
 
-/// The signals for which a handler is installed, like upstream xz.
+/// The signals that abort the operation, like upstream xz.
 #[cfg(unix)]
-const HOOKED_SIGNALS: [libc::c_int; 6] = [
+const ABORT_SIGNALS: [libc::c_int; 6] = [
     libc::SIGINT,
     libc::SIGTERM,
     libc::SIGHUP,
@@ -93,26 +122,181 @@ const HOOKED_SIGNALS: [libc::c_int; 6] = [
     libc::SIGXFSZ,
 ];
 
-/// Records the caught signal.
+/// The signals that request showing the progress, like `message_progress_sigs` in upstream
+/// xz.
+#[cfg(unix)]
+const PROGRESS_SIGNALS: &[libc::c_int] = &[
+    libc::SIGALRM,
+    #[cfg(any(
+        target_vendor = "apple",
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "netbsd",
+        target_os = "openbsd",
+    ))]
+    libc::SIGINFO,
+    libc::SIGUSR1,
+];
+
+/// Records the caught signal and, the first time, writes to the pipe of
+/// [`create_abort_pipe`].
+///
+/// Storing to a lock-free atomic and `write()` are async-signal-safe. Writing only once keeps
+/// the pipe from filling up.
+#[cfg(unix)]
+extern "C" fn handle_signal(sig: libc::c_int) {
+    if CAUGHT_SIGNAL.swap(sig, Ordering::Relaxed) != 0 {
+        return;
+    }
+
+    let fd = ABORT_PIPE_WRITE.load(Ordering::Relaxed);
+    if fd >= 0 {
+        let byte = 0_u8;
+        // SAFETY: `byte` is valid for reading one byte. The pipe is non-blocking, and a
+        // failure can't be handled in a signal handler.
+        unsafe { libc::write(fd, (&raw const byte).cast(), 1) };
+    }
+}
+
+/// Records that the progress has been requested.
 ///
 /// Storing to a lock-free atomic is async-signal-safe.
 #[cfg(unix)]
-extern "C" fn handle_signal(sig: libc::c_int) {
-    CAUGHT_SIGNAL.store(sig, Ordering::Relaxed);
+extern "C" fn request_progress(_sig: libc::c_int) {
+    PROGRESS_REQUESTED.store(true, Ordering::Relaxed);
 }
 
-/// Returns the set of [`HOOKED_SIGNALS`].
+/// Stops the process with `SIGSTOP`, counting the time during which it is stopped in
+/// [`STOPPED_MILLIS`], like upstream `mytime_sigtstp_handler()`.
+///
+/// `clock_gettime()` and `raise()` are async-signal-safe, and so is updating a lock-free
+/// atomic.
+#[cfg(unix)]
+extern "C" fn handle_stop(_sig: libc::c_int) {
+    let stopped = monotonic_millis();
+    // SAFETY: raise() has no memory safety requirements.
+    unsafe { libc::raise(libc::SIGSTOP) };
+    if let (Some(stopped), Some(continued)) = (stopped, monotonic_millis()) {
+        STOPPED_MILLIS.fetch_add(continued.saturating_sub(stopped), Ordering::Relaxed);
+    }
+}
+
+/// Returns the time of the monotonic clock in milliseconds, or `None` if it can't be read.
+///
+/// This is the clock of [`std::time::Instant`], which measures the elapsed time of the
+/// progress indicator, so that the time during which the process has been stopped is left
+/// out of it exactly. On Apple platforms, it doesn't advance while the system is asleep.
+#[cfg(unix)]
+fn monotonic_millis() -> Option<u64> {
+    #[cfg(target_vendor = "apple")]
+    const CLOCK: libc::clockid_t = libc::CLOCK_UPTIME_RAW;
+    #[cfg(not(target_vendor = "apple"))]
+    const CLOCK: libc::clockid_t = libc::CLOCK_MONOTONIC;
+
+    // SAFETY: an all-zero timespec is a valid value to be overwritten.
+    let mut now: libc::timespec = unsafe { std::mem::zeroed() };
+    // SAFETY: `now` is a valid timespec to store the time in.
+    if unsafe { libc::clock_gettime(CLOCK, &raw mut now) } != 0 {
+        return None;
+    }
+    let seconds = u64::try_from(now.tv_sec).ok()?;
+    let millis = u64::try_from(now.tv_nsec).ok()? / 1_000_000;
+    seconds.checked_mul(1000)?.checked_add(millis)
+}
+
+/// Returns the set of the signals that xz handles, which upstream calls `hooked_signals`:
+/// [`ABORT_SIGNALS`], [`PROGRESS_SIGNALS`] and `SIGTSTP`.
 #[cfg(unix)]
 fn hooked_signal_set() -> libc::sigset_t {
     let mut set = std::mem::MaybeUninit::<libc::sigset_t>::uninit();
     // SAFETY: sigemptyset() initializes the set, and sigaddset() is given valid signals.
     unsafe {
         libc::sigemptyset(set.as_mut_ptr());
-        for sig in HOOKED_SIGNALS {
+        for &sig in ABORT_SIGNALS
+            .iter()
+            .chain(PROGRESS_SIGNALS)
+            .chain(&[libc::SIGTSTP])
+        {
             libc::sigaddset(set.as_mut_ptr(), sig);
         }
         set.assume_init()
     }
+}
+
+/// Makes `handler` handle `sig` without `SA_RESTART`, blocking the signals of `mask` while it
+/// runs.
+///
+/// # Errors
+///
+/// Returns the error of `sigaction()`.
+#[cfg(unix)]
+fn set_handler(
+    sig: libc::c_int,
+    handler: extern "C" fn(libc::c_int),
+    mask: libc::sigset_t,
+) -> io::Result<()> {
+    // SAFETY: an all-zero sigaction is a valid value, whose fields are set below.
+    let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+    action.sa_sigaction = handler as libc::sighandler_t;
+    action.sa_mask = mask;
+    action.sa_flags = 0;
+
+    // SAFETY: `action` is a valid sigaction. The callers' handlers are async-signal-safe.
+    if unsafe { libc::sigaction(sig, &action, std::ptr::null_mut()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Creates the pipe that the handler installed by [`install_signal_handlers`] writes to once
+/// a signal that aborts the operation has been caught, like upstream `io_init()` creates its
+/// self-pipe.
+///
+/// [`wait_until_ready`] polls it, so that a signal caught right before the wait starts ends it
+/// at once. Both ends are non-blocking and closed in child processes. Does nothing if the
+/// pipe has been created already, and on non-Unix platforms.
+///
+/// # Errors
+///
+/// Returns an error if the pipe cannot be created.
+pub(crate) fn create_abort_pipe() -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::fd::{FromRawFd, IntoRawFd, OwnedFd};
+
+        if ABORT_PIPE_READ.load(Ordering::Relaxed) >= 0 {
+            return Ok(());
+        }
+
+        let mut fds = [-1; 2];
+        // SAFETY: `fds` is valid for storing two file descriptors.
+        if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: pipe() has opened these file descriptors, which nothing else owns.
+        let ends = fds.map(|fd| unsafe { OwnedFd::from_raw_fd(fd) });
+        for end in &ends {
+            use std::os::fd::AsRawFd;
+
+            let fd = end.as_raw_fd();
+            // SAFETY: fcntl() is given an open file descriptor and valid flags.
+            let set = unsafe {
+                let flags = libc::fcntl(fd, libc::F_GETFL);
+                flags != -1
+                    && libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) != -1
+                    && libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) != -1
+            };
+            if !set {
+                return Err(io::Error::last_os_error());
+            }
+        }
+
+        let [read, write] = ends;
+        ABORT_PIPE_READ.store(read.into_raw_fd(), Ordering::Relaxed);
+        ABORT_PIPE_WRITE.store(write.into_raw_fd(), Ordering::Relaxed);
+    }
+
+    Ok(())
 }
 
 /// Installs handlers that make `SIGINT`, `SIGTERM`, `SIGHUP`, `SIGPIPE`, `SIGXCPU` and `SIGXFSZ`
@@ -133,21 +317,10 @@ fn hooked_signal_set() -> libc::sigset_t {
 pub fn install_signal_handlers() -> io::Result<()> {
     #[cfg(unix)]
     {
-        // SAFETY: an all-zero sigaction is a valid value, whose fields are set below.
-        let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
-        action.sa_sigaction = handle_signal as extern "C" fn(libc::c_int) as libc::sighandler_t;
-        // All the hooked signals are blocked while the handler runs.
-        action.sa_mask = hooked_signal_set();
-        action.sa_flags = 0;
-
-        for sig in HOOKED_SIGNALS {
-            if is_ignored(sig) {
-                continue;
-            }
-
-            // SAFETY: `action` is a valid sigaction whose handler is async-signal-safe.
-            if unsafe { libc::sigaction(sig, &action, std::ptr::null_mut()) } != 0 {
-                return Err(io::Error::last_os_error());
+        for sig in ABORT_SIGNALS {
+            if !is_ignored(sig) {
+                // All the hooked signals are blocked while the handler runs.
+                set_handler(sig, handle_signal, hooked_signal_set())?;
             }
         }
 
@@ -155,6 +328,282 @@ pub fn install_signal_handlers() -> io::Result<()> {
     }
 
     Ok(())
+}
+
+/// Installs handlers that make `SIGALRM`, `SIGINFO` (on the platforms that have it) and
+/// `SIGUSR1` request showing the progress of the file being processed (see
+/// [`take_progress_request`]) instead of terminating the process.
+///
+/// Mirrors `message_init()` from upstream xz: the handlers are installed even if the parent
+/// process has left the signals ignored, and `SA_RESTART` is not used, so a blocking read or
+/// write is interrupted and then retried. Child processes get the default action for these
+/// signals.
+///
+/// Does nothing on non-Unix platforms.
+///
+/// # Errors
+///
+/// Returns an error if a signal handler cannot be established.
+pub(crate) fn install_progress_signal_handlers() -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        let mut empty = std::mem::MaybeUninit::<libc::sigset_t>::uninit();
+        // SAFETY: sigemptyset() initializes the set.
+        let empty = unsafe {
+            libc::sigemptyset(empty.as_mut_ptr());
+            empty.assume_init()
+        };
+        for &sig in PROGRESS_SIGNALS {
+            set_handler(sig, request_progress, empty)?;
+        }
+    }
+
+    Ok(())
+}
+
+/// Installs a handler of `SIGTSTP` that stops the process like its default action, so that
+/// the time during which it is stopped can be left out of the elapsed time (see
+/// [`stopped_time`]), unless the parent process has left the signal ignored.
+///
+/// Mirrors how `signals_init()` from upstream xz installs `mytime_sigtstp_handler()`, which
+/// stops the process with `SIGSTOP`. Child processes get the default action.
+///
+/// Does nothing on non-Unix platforms.
+///
+/// # Errors
+///
+/// Returns an error if the signal handler cannot be established.
+pub(crate) fn install_stop_handler() -> io::Result<()> {
+    #[cfg(unix)]
+    if !is_ignored(libc::SIGTSTP) {
+        set_handler(libc::SIGTSTP, handle_stop, hooked_signal_set())?;
+    }
+
+    Ok(())
+}
+
+/// Returns `true` once after a signal has requested showing the progress of the file being
+/// processed (see [`install_progress_signal_handlers`]), like upstream checks and resets
+/// `progress_needs_updating`.
+pub(crate) fn take_progress_request() -> bool {
+    PROGRESS_REQUESTED.swap(false, Ordering::Relaxed)
+}
+
+/// Discards a request to show the progress that hasn't been taken, like upstream does when
+/// it starts updating the progress indicator of a file automatically.
+pub(crate) fn discard_progress_request() {
+    PROGRESS_REQUESTED.store(false, Ordering::Relaxed);
+}
+
+/// Returns the total time during which the process has been stopped by `SIGTSTP` (see
+/// [`install_stop_handler`]), which is always zero on non-Unix platforms.
+pub(crate) fn stopped_time() -> Duration {
+    #[cfg(unix)]
+    {
+        Duration::from_millis(STOPPED_MILLIS.load(Ordering::Relaxed))
+    }
+    #[cfg(not(unix))]
+    Duration::ZERO
+}
+
+/// What [`wait_with_pipe`] has found ready.
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Readiness {
+    /// The file descriptor is ready.
+    Ready,
+    /// Only the pipe is readable.
+    Pipe,
+    /// Nothing is ready before the timeout.
+    TimedOut,
+}
+
+/// Waits until `fd` is ready for the `poll()` `events` (`POLLIN` or `POLLOUT`), `pipe` is
+/// readable or `timeout` milliseconds have passed (forever if negative). A negative `pipe` is
+/// ignored.
+///
+/// This uses `poll()` like upstream, except on Apple platforms, where `select()` is used if
+/// the file descriptors fit into an `fd_set`: `poll()` doesn't report there that the writer
+/// of a FIFO has closed it, which leaves upstream xz waiting at the end of the input of a
+/// FIFO forever.
+///
+/// # Errors
+///
+/// Returns the error of `poll()` or `select()`, which is [`io::ErrorKind::Interrupted`] if
+/// a signal was caught.
+#[cfg(unix)]
+fn wait_with_pipe(
+    fd: RawFd,
+    events: libc::c_short,
+    pipe: RawFd,
+    timeout: libc::c_int,
+) -> io::Result<Readiness> {
+    #[cfg(target_vendor = "apple")]
+    {
+        let fits = |fd: RawFd| usize::try_from(fd).is_ok_and(|fd| fd < libc::FD_SETSIZE);
+        if fits(fd) && (pipe < 0 || fits(pipe)) {
+            return select_with_pipe(fd, events, pipe, timeout);
+        }
+    }
+    poll_with_pipe(fd, events, pipe, timeout)
+}
+
+/// Performs [`wait_with_pipe`] with `select()`. The file descriptors must be less than
+/// `FD_SETSIZE`.
+///
+/// # Errors
+///
+/// Returns the error of `select()`. Like `poll()` in upstream, it is retried if it fails
+/// with `EAGAIN`.
+#[cfg(target_vendor = "apple")]
+fn select_with_pipe(
+    fd: RawFd,
+    events: libc::c_short,
+    pipe: RawFd,
+    timeout: libc::c_int,
+) -> io::Result<Readiness> {
+    /// Returns an empty `fd_set`.
+    fn empty_set() -> libc::fd_set {
+        let mut set = std::mem::MaybeUninit::<libc::fd_set>::uninit();
+        // SAFETY: FD_ZERO() initializes the set.
+        unsafe {
+            libc::FD_ZERO(set.as_mut_ptr());
+            set.assume_init()
+        }
+    }
+
+    let writing = events & libc::POLLOUT != 0;
+    loop {
+        let (mut readable, mut writable) = (empty_set(), empty_set());
+        // SAFETY: the file descriptors are less than FD_SETSIZE.
+        unsafe {
+            libc::FD_SET(
+                fd,
+                if writing {
+                    &mut writable
+                } else {
+                    &mut readable
+                },
+            );
+            if pipe >= 0 {
+                libc::FD_SET(pipe, &mut readable);
+            }
+        }
+        // SAFETY: an all-zero timeval is a valid value, whose fields are set below.
+        let mut limit: libc::timeval = unsafe { std::mem::zeroed() };
+        limit.tv_sec = (timeout / 1000).into();
+        limit.tv_usec = timeout % 1000 * 1000;
+        let limit = if timeout < 0 {
+            std::ptr::null_mut()
+        } else {
+            &raw mut limit
+        };
+
+        // SAFETY: the sets are valid for the duration of the call and contain only file
+        // descriptors less than `nfds`, and `limit` is null or a valid timeval.
+        let ready = unsafe {
+            libc::select(
+                fd.max(pipe) + 1,
+                &raw mut readable,
+                &raw mut writable,
+                std::ptr::null_mut(),
+                limit,
+            )
+        };
+        // SAFETY: the sets have been initialized and `fd` is less than FD_SETSIZE.
+        let fd_ready = unsafe { libc::FD_ISSET(fd, if writing { &writable } else { &readable }) };
+        match ready {
+            -1 => {
+                let err = io::Error::last_os_error();
+                if err.kind() != io::ErrorKind::WouldBlock {
+                    return Err(err);
+                }
+            }
+            0 => return Ok(Readiness::TimedOut),
+            _ if fd_ready => return Ok(Readiness::Ready),
+            _ => return Ok(Readiness::Pipe),
+        }
+    }
+}
+
+/// Performs [`wait_with_pipe`] with `poll()`.
+///
+/// # Errors
+///
+/// Returns the error of `poll()`. Like upstream, `poll()` is retried if it fails with
+/// `EAGAIN`.
+#[cfg(unix)]
+fn poll_with_pipe(
+    fd: RawFd,
+    events: libc::c_short,
+    pipe: RawFd,
+    timeout: libc::c_int,
+) -> io::Result<Readiness> {
+    loop {
+        let mut fds = [
+            libc::pollfd {
+                fd,
+                events,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: pipe,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        // SAFETY: `fds` is a valid array of two elements for the duration of the call.
+        match unsafe { libc::poll(fds.as_mut_ptr(), 2, timeout) } {
+            -1 => {
+                let err = io::Error::last_os_error();
+                if err.kind() != io::ErrorKind::WouldBlock {
+                    return Err(err);
+                }
+            }
+            0 => return Ok(Readiness::TimedOut),
+            // The file descriptor is ready, or reading or writing it reports the end of the
+            // file or an error.
+            _ if fds[0].revents != 0 => return Ok(Readiness::Ready),
+            _ => return Ok(Readiness::Pipe),
+        }
+    }
+}
+
+/// Waits until `fd` is ready for the `poll()` `events` (`POLLIN` or `POLLOUT`), `timeout`
+/// milliseconds have passed (forever if negative), or a signal that aborts the operation has
+/// been caught, like upstream `io_wait()`.
+///
+/// The pipe of [`create_abort_pipe`] is polled too, so that a signal that is caught right
+/// before `poll()` is called doesn't leave it waiting.
+///
+/// # Returns
+///
+/// `true` if `fd` is ready, or `false` if the timeout has passed.
+///
+/// # Errors
+///
+/// Returns the error of [`aborted_io_error`] if a signal that aborts the operation has been
+/// caught, [`io::ErrorKind::Interrupted`] if another signal was caught, and the other errors
+/// of `poll()`.
+#[cfg(unix)]
+pub(crate) fn wait_until_ready(
+    fd: RawFd,
+    events: libc::c_short,
+    timeout: libc::c_int,
+) -> io::Result<bool> {
+    loop {
+        let readiness =
+            wait_with_pipe(fd, events, ABORT_PIPE_READ.load(Ordering::Relaxed), timeout);
+        if user_abort() {
+            return Err(aborted_io_error());
+        }
+        match readiness? {
+            Readiness::Ready => return Ok(true),
+            Readiness::TimedOut => return Ok(false),
+            // The signal handler writes to the pipe after recording the signal.
+            Readiness::Pipe => {}
+        }
+    }
 }
 
 /// Returns `true` if the parent process has left `sig` ignored.
@@ -411,20 +860,62 @@ impl Drop for BlockedSignals {
     }
 }
 
+/// Whether [`AbortOnSignal`] reads or writes.
+#[derive(Debug, Clone, Copy)]
+enum Direction {
+    Read,
+    Write,
+}
+
 /// A reader or writer that fails once a signal has been caught.
 ///
 /// Mirrors how `io_read()` and `io_write()` in upstream xz check `user_abort`: reading and
 /// writing that was interrupted by a signal is retried, unless the signal is one that aborts
 /// the operation. Since the handlers don't use `SA_RESTART`, a read or write that blocks (e.g.
-/// on a pipe or a terminal) is interrupted when such a signal is caught.
+/// on a pipe or a terminal) is interrupted when such a signal is caught. With
+/// [`Self::nonblocking`], a read or write that would block waits instead, until it can be
+/// done or such a signal has been caught.
 pub struct AbortOnSignal<T> {
     inner: T,
+    /// The file descriptor of `inner` to wait for when reading or writing would block, if it
+    /// may be in non-blocking mode.
+    #[cfg(unix)]
+    fd: Option<RawFd>,
 }
 
 impl<T> AbortOnSignal<T> {
     /// Wraps `inner`.
     pub fn new(inner: T) -> Self {
-        Self { inner }
+        Self {
+            inner,
+            #[cfg(unix)]
+            fd: None,
+        }
+    }
+
+    /// Wraps `inner`, whose file descriptor may be in non-blocking mode, like xz reads and
+    /// writes standard input and output and special files.
+    ///
+    /// Like upstream `io_read()` and `io_write()`, a read or write that would block waits
+    /// with [`wait_until_ready`] until it can be done, so that a signal caught right before
+    /// it starts aborts it too.
+    #[cfg(unix)]
+    pub(crate) fn nonblocking(inner: T) -> Self
+    where
+        T: std::os::fd::AsRawFd,
+    {
+        let fd = inner.as_raw_fd();
+        Self {
+            inner,
+            fd: Some(fd),
+        }
+    }
+
+    /// Wraps `inner` like [`Self::new`], as non-blocking mode isn't used on non-Unix
+    /// platforms.
+    #[cfg(not(unix))]
+    pub(crate) fn nonblocking(inner: T) -> Self {
+        Self::new(inner)
     }
 
     /// Fails if a signal has been caught.
@@ -436,13 +927,34 @@ impl<T> AbortOnSignal<T> {
         }
     }
 
-    /// Runs `op` on the inner reader or writer, retrying it when it is interrupted, unless a
-    /// signal has been caught.
-    fn retry<R>(&mut self, mut op: impl FnMut(&mut T) -> io::Result<R>) -> io::Result<R> {
+    /// Runs `op`, which reads or writes in `direction`, on the inner reader or writer,
+    /// retrying it when it is interrupted or, with [`Self::nonblocking`], once it would no
+    /// longer block, unless a signal has been caught.
+    fn retry<R>(
+        &mut self,
+        direction: Direction,
+        mut op: impl FnMut(&mut T) -> io::Result<R>,
+    ) -> io::Result<R> {
+        #[cfg(not(unix))]
+        let _ = direction;
         loop {
             Self::check()?;
             match op(&mut self.inner) {
                 Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+                #[cfg(unix)]
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                    let Some(fd) = self.fd else {
+                        return Err(err);
+                    };
+                    let events = match direction {
+                        Direction::Read => libc::POLLIN,
+                        Direction::Write => libc::POLLOUT,
+                    };
+                    match wait_until_ready(fd, events, -1) {
+                        Err(err) if err.kind() != io::ErrorKind::Interrupted => return Err(err),
+                        _ => {}
+                    }
+                }
                 result => return result,
             }
         }
@@ -451,17 +963,17 @@ impl<T> AbortOnSignal<T> {
 
 impl<T: io::Read> io::Read for AbortOnSignal<T> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.retry(|inner| inner.read(buf))
+        self.retry(Direction::Read, |inner| inner.read(buf))
     }
 }
 
 impl<T: io::Write> io::Write for AbortOnSignal<T> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.retry(|inner| inner.write(buf))
+        self.retry(Direction::Write, |inner| inner.write(buf))
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        self.retry(io::Write::flush)
+        self.retry(Direction::Write, io::Write::flush)
     }
 }
 
@@ -470,6 +982,130 @@ mod tests {
     use std::io::{self, Read, Write};
 
     use super::AbortOnSignal;
+
+    /// Test that, like with the self-pipe of upstream, waiting for a file descriptor ends
+    /// once the pipe that the signal handler writes to is readable, even if the file
+    /// descriptor isn't ready, and otherwise once it is ready or the timeout has passed,
+    /// both with `poll()` and with the way used on this platform.
+    #[cfg(unix)]
+    #[test]
+    fn waiting_ends_once_abort_pipe_is_readable() {
+        use std::os::fd::{AsRawFd, RawFd};
+
+        use super::{poll_with_pipe, wait_with_pipe, Readiness};
+
+        type Wait = fn(RawFd, libc::c_short, RawFd, libc::c_int) -> io::Result<Readiness>;
+        for wait in [poll_with_pipe as Wait, wait_with_pipe] {
+            let (data_read, mut data_write) = io::pipe().unwrap();
+            let (pipe_read, mut pipe_write) = io::pipe().unwrap();
+            let (data, pipe) = (data_read.as_raw_fd(), pipe_read.as_raw_fd());
+
+            assert_eq!(
+                wait(data, libc::POLLIN, pipe, 10).unwrap(),
+                Readiness::TimedOut
+            );
+            pipe_write.write_all(&[0]).unwrap();
+            assert_eq!(
+                wait(data, libc::POLLIN, pipe, 60_000).unwrap(),
+                Readiness::Pipe
+            );
+            data_write.write_all(b"x").unwrap();
+            assert_eq!(
+                wait(data, libc::POLLIN, pipe, 60_000).unwrap(),
+                Readiness::Ready
+            );
+            // Without the pipe, only the file descriptor is waited for.
+            assert_eq!(
+                wait(data, libc::POLLIN, -1, 60_000).unwrap(),
+                Readiness::Ready
+            );
+            assert_eq!(
+                wait(data_write.as_raw_fd(), libc::POLLOUT, -1, 60_000).unwrap(),
+                Readiness::Ready
+            );
+        }
+    }
+
+    /// Test that waiting for a FIFO ends once its writer has closed it, which `poll()` on
+    /// Apple platforms doesn't report.
+    #[cfg(unix)]
+    #[test]
+    fn waiting_for_fifo_ends_once_writer_closes_it() {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::OpenOptionsExt;
+
+        use super::{wait_with_pipe, Readiness};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fifo");
+        let c_path = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: `c_path` is a valid NUL-terminated string.
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+        let mut reader = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&path)
+            .unwrap();
+        let mut writer = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+
+        writer.write_all(b"x").unwrap();
+        let fd = reader.as_raw_fd();
+        assert_eq!(
+            wait_with_pipe(fd, libc::POLLIN, -1, 60_000).unwrap(),
+            Readiness::Ready
+        );
+        let mut buf = [0; 2];
+        assert_eq!(reader.read(&mut buf).unwrap(), 1);
+        drop(writer);
+        assert_eq!(
+            wait_with_pipe(fd, libc::POLLIN, -1, 60_000).unwrap(),
+            Readiness::Ready
+        );
+        assert_eq!(reader.read(&mut buf).unwrap(), 0);
+    }
+
+    /// Test that reading and writing a file descriptor in non-blocking mode waits until it
+    /// can be done instead of failing when it would block.
+    #[cfg(unix)]
+    #[test]
+    fn nonblocking_io_waits_until_ready() {
+        use std::os::fd::AsRawFd;
+
+        /// Puts `fd` into non-blocking mode.
+        fn set_nonblocking(fd: &impl AsRawFd) {
+            let fd = fd.as_raw_fd();
+            // SAFETY: fcntl() with F_GETFL and F_SETFL has no memory safety requirements.
+            unsafe {
+                let flags = libc::fcntl(fd, libc::F_GETFL);
+                assert_ne!(libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK), -1);
+            }
+        }
+
+        let (reader, mut writer) = io::pipe().unwrap();
+        set_nonblocking(&reader);
+        let feeder = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            writer.write_all(b"data").unwrap();
+        });
+        let mut data = Vec::new();
+        AbortOnSignal::nonblocking(reader)
+            .read_to_end(&mut data)
+            .unwrap();
+        feeder.join().unwrap();
+        assert_eq!(data, b"data");
+
+        // More than the capacity of a pipe is written while the other end reads it.
+        let (mut reader, writer) = io::pipe().unwrap();
+        set_nonblocking(&writer);
+        let drainer = std::thread::spawn(move || {
+            let mut data = Vec::new();
+            reader.read_to_end(&mut data).map(|_| data.len())
+        });
+        let mut writer = AbortOnSignal::nonblocking(writer);
+        writer.write_all(&vec![0; 1 << 20]).unwrap();
+        drop(writer);
+        assert_eq!(drainer.join().unwrap().unwrap(), 1 << 20);
+    }
 
     /// Reads and writes that are interrupted without a caught signal are retried.
     #[test]

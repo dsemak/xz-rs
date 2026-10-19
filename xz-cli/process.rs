@@ -6,7 +6,7 @@ use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 
 use xz_core::config::StreamSummary;
-use xz_core::pipeline::PreparedCompression;
+use xz_core::pipeline::{PreparedCompression, ProgressSink};
 
 use crate::config::{CliConfig, OperationMode};
 use crate::error::{
@@ -14,9 +14,10 @@ use crate::error::{
     WarningSink,
 };
 use crate::format::list::{list_output, Lister};
-use crate::format::progress::{FileProgress, ProgressIndicator};
+use crate::format::progress::{FileProgress, ProgressIndicator, ProgressUpdate};
 use crate::io::{
-    generate_output_filename, input_reader, open_input_file, open_output, FileIdentity, OutputFile,
+    generate_output_filename, input_reader, open_output, open_source_file, FileIdentity,
+    NonblockingMode, OutputFile,
 };
 use crate::operations::{
     check_list_format, finish_compression, list_file, list_file_with, start_compression,
@@ -51,7 +52,7 @@ impl<'a> Input<'a> {
 
     /// Returns the input named on the command line, where `-` stands for stdin. Like
     /// upstream, an empty file name is not stdin, but is skipped with an error when it is
-    /// processed (see [`open_input_file`]).
+    /// processed (see [`open_source_file`]).
     fn operand(path: &'a Path) -> Self {
         Self {
             path,
@@ -169,6 +170,10 @@ trait FileReport: WarningSink {
     /// processed successfully, which follow the warnings produced while processing it and
     /// precede those about completing the output file.
     fn statistics(&mut self, message: String);
+
+    /// Receives the progress that a signal has requested while the data is processed (see
+    /// [`FileProgress::update`]).
+    fn progress_update(&mut self, update: ProgressUpdate);
 }
 
 /// The warnings of [`process_file`], which doesn't show the progress indicator.
@@ -191,6 +196,8 @@ impl FileReport for CollectedWarnings {
     }
 
     fn statistics(&mut self, _message: String) {}
+
+    fn progress_update(&mut self, _update: ProgressUpdate) {}
 }
 
 /// Records what is reported about a file in a [`Report`] as soon as it is produced.
@@ -227,6 +234,53 @@ impl FileReport for FileRecorder<'_> {
     fn statistics(&mut self, message: String) {
         self.report.record_progress(message);
     }
+
+    fn progress_update(&mut self, update: ProgressUpdate) {
+        if let Some(header) = update.header {
+            self.report.record_progress(header);
+        }
+        if update.unterminated {
+            self.report.show_progress_update(&update.line);
+        } else {
+            self.report.record_progress(update.line);
+        }
+    }
+}
+
+/// The report of a file whose data is processed, which keeps track of its position and
+/// shows its progress when a signal requests it.
+struct TrackedFile<'a, R> {
+    /// Report receiving the warnings and the progress.
+    report: &'a mut R,
+    /// The input processed and the output produced so far.
+    position: StreamSummary,
+}
+
+impl<R: FileReport> WarningSink for TrackedFile<'_, R> {
+    fn warn(&mut self, warning: Warning) {
+        self.report.warn(warning);
+    }
+
+    fn warn_while_processing(&mut self, warning: Warning, position: StreamSummary) {
+        self.report.warn_while_processing(warning, position);
+    }
+}
+
+impl<R: FileReport> ProgressSink for TrackedFile<'_, R> {
+    fn record(&mut self, position: StreamSummary) {
+        self.position = position;
+    }
+
+    /// Like upstream `message_progress_update()`, the progress is shown after a step of the
+    /// coder once each time a signal has requested it (see
+    /// [`signals::take_progress_request`]).
+    fn step(&mut self) {
+        if signals::take_progress_request() {
+            if let Some(update) = self.report.progress().update(self.position) {
+                self.report.progress_update(update);
+            }
+        }
+    }
 }
 
 /// Performs [`process_file`] after standard input has been checked by
@@ -260,7 +314,7 @@ fn process_file_with_warnings(
     let input_file = if is_stdin {
         None
     } else {
-        Some(open_input_file(input_path, config)?)
+        Some(open_source_file(input_path, config)?)
     };
 
     // Only the output of compressing or decompressing a file goes to a file; everything else
@@ -285,6 +339,9 @@ fn process_file_with_warnings(
     };
     let in_size = input_metadata.as_ref().map_or(0, Metadata::len);
 
+    // Like upstream, standard input is read in non-blocking mode until the file has been
+    // processed.
+    let _stdin_mode = is_stdin.then(NonblockingMode::stdin);
     let input = input_reader(input_file, config)?;
 
     // Like upstream, the operation is started before the output file is named and created,
@@ -314,12 +371,16 @@ fn process_file_with_warnings(
     };
     let mut file_output;
     let mut stdout_output;
+    let _stdout_mode;
     let output: &mut dyn io::Write = match output_file.as_mut() {
         Some((file, _)) => {
             file_output = AbortOnSignal::new(file);
             &mut file_output
         }
         None => {
+            // Like upstream, standard output is written in non-blocking mode until the file
+            // has been processed, unless it isn't written at all, like with `--test`.
+            _stdout_mode = (config.mode != OperationMode::Test).then(NonblockingMode::stdout);
             stdout_output = open_output(None, config)?;
             &mut stdout_output
         }
@@ -425,19 +486,23 @@ fn run_operation(
     config: &CliConfig,
     report: &mut impl FileReport,
 ) -> Result<()> {
-    let mut position = StreamSummary::default();
+    let mut tracked = TrackedFile {
+        report: &mut *report,
+        position: StreamSummary::default(),
+    };
     let result = match operation {
-        Operation::Compress(compression) => finish_compression(*compression, output, &mut position),
+        Operation::Compress(compression) => finish_compression(*compression, output, &mut tracked),
         // In test mode, decompress but discard output
         Operation::Decompress(decompression) if config.mode == OperationMode::Test => {
-            decompression.finish(io::sink(), report, &mut position)
+            decompression.finish(io::sink(), &mut tracked)
         }
-        Operation::Decompress(decompression) => decompression.finish(output, report, &mut position),
+        Operation::Decompress(decompression) => decompression.finish(output, &mut tracked),
         Operation::List if is_stdin => {
             return Err(DiagnosticCause::from(Error::ListModeStdinUnsupported));
         }
         Operation::List => return list_file(input_path, config),
     };
+    let position = tracked.position;
     if let Some(statistics) = report.progress().finish(position, result.is_ok()) {
         report.statistics(statistics);
     }
@@ -643,6 +708,7 @@ fn process_and_record(
         progress,
     };
     let result = process_file_with_warnings(input, config, &mut recorder);
+    indicator.end_file(&recorder.progress);
 
     // Like upstream, the final statistics of processing that has failed come before and
     // after the error.

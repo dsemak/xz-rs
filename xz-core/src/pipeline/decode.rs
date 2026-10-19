@@ -19,6 +19,8 @@ use crate::io::read_retrying;
 use crate::io::read_retrying_async;
 use crate::options::{AbortCheck, BuiltDecoder, DecompressionOptions, UnsupportedCheckHandler};
 
+use super::ProgressSink;
+
 /// Size of the I/O buffer used by the decoder during passthrough.
 const IO_BUFFER_SIZE: usize = 8192;
 
@@ -151,19 +153,21 @@ impl DecompressionProbe {
 }
 
 /// Copy already-read prefix and the remaining reader contents to the output unchanged,
-/// keeping `progress` up to date with the number of bytes copied so far.
-pub fn passthrough_sync<R: Read, W: io::Write>(
+/// keeping `progress` up to date with the number of bytes copied so far, where copying each
+/// chunk is a step (see [`ProgressSink`]).
+pub fn passthrough_sync<R: Read, W: io::Write, P: ProgressSink + ?Sized>(
     prefix: &[u8],
     reader: &mut R,
     writer: &mut W,
-    progress: &mut StreamSummary,
+    progress: &mut P,
 ) -> Result<StreamSummary> {
     let mut copied = 0_u64;
 
     if !prefix.is_empty() {
         writer.write_all(prefix).map_err(Error::Write)?;
         copied += prefix.len() as u64;
-        *progress = StreamSummary::new(copied, copied);
+        progress.record(StreamSummary::new(copied, copied));
+        progress.step();
     }
 
     let mut buffer = [0_u8; IO_BUFFER_SIZE];
@@ -175,7 +179,8 @@ pub fn passthrough_sync<R: Read, W: io::Write>(
 
         writer.write_all(&buffer[..read]).map_err(Error::Write)?;
         copied += read as u64;
-        *progress = StreamSummary::new(copied, copied);
+        progress.record(StreamSummary::new(copied, copied));
+        progress.step();
     }
 
     writer.flush().map_err(Error::Write)?;

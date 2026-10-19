@@ -15,7 +15,10 @@ use xz_core::{
         Compression, CompressionOptions, DecompressionOptions, FilterConfig, FilterOptions,
         FilterType, Flags, LzmaOptions, MemlimitAdjustment,
     },
-    pipeline::{prepare_compress, prepare_decompress, PreparedCompression, PreparedDecompression},
+    pipeline::{
+        prepare_compress, prepare_decompress, PreparedCompression, PreparedDecompression,
+        ProgressSink,
+    },
     BackendError, Error as CoreError, UnknownInputPolicy, XZ_STREAM_HEADER_SIZE,
 };
 
@@ -659,7 +662,7 @@ pub(crate) fn start_compression<R: io::Read>(
 pub(crate) fn finish_compression<R: io::Read>(
     compression: PreparedCompression<R>,
     output: impl io::Write,
-    progress: &mut StreamSummary,
+    progress: &mut impl ProgressSink,
 ) -> Result<()> {
     compression
         .run_tracked(output, progress)
@@ -797,35 +800,52 @@ fn take_unsupported_checks(unsupported_checks: &UnsupportedChecks) -> Vec<Stream
 /// (see [`WarningSink::warn_while_processing`]), one per Stream like upstream.
 fn report_unsupported_checks(
     unsupported_checks: &UnsupportedChecks,
-    warnings: &mut dyn WarningSink,
+    warnings: &mut impl WarningSink,
 ) {
     for position in take_unsupported_checks(unsupported_checks) {
         warnings.warn_while_processing(Warning::UnsupportedCheck, position);
     }
 }
 
-/// Writer of the decompressed data that first passes the warnings about the Streams whose
-/// integrity check isn't supported that the decoder has reached to `warnings` (see
+/// Receives the progress of decompression for `report`, first passing the warnings about
+/// the Streams whose integrity check isn't supported that the decoder has reached to it (see
 /// [`report_unsupported_checks`]).
 ///
+/// The progress is recorded after each step of the decoder, before its output is written.
 /// So like upstream, which warns as soon as it reaches the Stream Header, the warning
 /// precedes the data that is written after it, and the data written before it has already
 /// reached the output.
-struct UnsupportedCheckReporter<'a, W> {
-    inner: W,
+struct UnsupportedCheckReporter<'a, R> {
+    report: &'a mut R,
     unsupported_checks: &'a UnsupportedChecks,
-    warnings: &'a mut dyn WarningSink,
 }
 
-impl<W: io::Write> io::Write for UnsupportedCheckReporter<'_, W> {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        report_unsupported_checks(self.unsupported_checks, self.warnings);
-        self.inner.write(buf)
+impl<R: WarningSink + ProgressSink> ProgressSink for UnsupportedCheckReporter<'_, R> {
+    fn record(&mut self, position: StreamSummary) {
+        report_unsupported_checks(self.unsupported_checks, self.report);
+        self.report.record(position);
     }
 
-    fn flush(&mut self) -> io::Result<()> {
-        self.inner.flush()
+    fn step(&mut self) {
+        self.report.step();
     }
+}
+
+/// The warnings of decompression whose progress isn't tracked.
+struct Untracked<'a>(&'a mut dyn WarningSink);
+
+impl WarningSink for Untracked<'_> {
+    fn warn(&mut self, warning: Warning) {
+        self.0.warn(warning);
+    }
+
+    fn warn_while_processing(&mut self, warning: Warning, position: StreamSummary) {
+        self.0.warn_while_processing(warning, position);
+    }
+}
+
+impl ProgressSink for Untracked<'_> {
+    fn record(&mut self, _position: StreamSummary) {}
 }
 
 /// Decompresses XZ or LZMA data from an input reader to an output writer.
@@ -938,11 +958,7 @@ pub(crate) fn decompress_file_with_warnings(
     config: &CliConfig,
     warnings: &mut dyn WarningSink,
 ) -> Result<()> {
-    start_decompression(input, config, warnings)?.finish(
-        output,
-        warnings,
-        &mut StreamSummary::default(),
-    )
+    start_decompression(input, config, warnings)?.finish(output, &mut Untracked(warnings))
 }
 
 /// Decompression of an input started by [`start_decompression`].
@@ -989,12 +1005,12 @@ pub(crate) fn start_decompression<R: io::Read>(
 }
 
 impl<R: io::Read> StartedDecompression<R> {
-    /// Finishes the decompression, writing the decompressed data to `output` and keeping
-    /// `progress` up to date with the amount of data the decoder has processed and produced
-    /// (see [`PreparedDecompression::run_tracked`]).
+    /// Finishes the decompression, writing the decompressed data to `output` and keeping the
+    /// progress of `report` up to date with the amount of data the decoder has processed and
+    /// produced (see [`PreparedDecompression::run_tracked`]).
     ///
     /// The warnings about the Streams whose integrity check isn't supported are passed to
-    /// `warnings` before the data that is decompressed after their Stream Header has been
+    /// `report` before the data that is decompressed after their Stream Header has been
     /// reached is written, and also if decompression fails.
     ///
     /// # Errors
@@ -1003,16 +1019,14 @@ impl<R: io::Read> StartedDecompression<R> {
     pub(crate) fn finish(
         self,
         output: impl io::Write,
-        warnings: &mut dyn WarningSink,
-        progress: &mut StreamSummary,
+        report: &mut (impl WarningSink + ProgressSink),
     ) -> Result<()> {
-        let output = UnsupportedCheckReporter {
-            inner: output,
+        let mut progress = UnsupportedCheckReporter {
+            report: &mut *report,
             unsupported_checks: &self.unsupported_checks,
-            warnings: &mut *warnings,
         };
-        let result = self.decompression.run_tracked(output, progress);
-        report_unsupported_checks(&self.unsupported_checks, warnings);
+        let result = self.decompression.run_tracked(output, &mut progress);
+        report_unsupported_checks(&self.unsupported_checks, report);
         result.map_err(|e| {
             diagnostic_from_core_error(e, |message| Error::Decompression { message })
         })?;

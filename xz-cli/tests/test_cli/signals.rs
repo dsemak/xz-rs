@@ -1,9 +1,14 @@
 //! Tests that signals abort the operation and remove incomplete output and temporary files.
 
-use std::io::Read;
+use std::fs::File;
+use std::io::{Read, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crate::common::{generate_random_data, BinaryType};
@@ -99,6 +104,117 @@ fn wait_until(what: &str, mut condition: impl FnMut() -> bool) {
         assert!(Instant::now() < deadline, "timed out waiting for {what}");
         std::thread::sleep(Duration::from_millis(10));
     }
+}
+
+/// Standard error of a child process, which a thread reads while the child runs.
+struct CollectedStderr {
+    data: Arc<Mutex<Vec<u8>>>,
+    reader: JoinHandle<()>,
+}
+
+impl CollectedStderr {
+    /// Starts reading the standard error of `child`, which must be piped.
+    fn start(child: &mut ChildGuard) -> Self {
+        let mut pipe = child.0.stderr.take().unwrap();
+        let data = Arc::new(Mutex::new(Vec::new()));
+        let collected = Arc::clone(&data);
+        let reader = std::thread::spawn(move || {
+            let mut buf = [0; 4096];
+            loop {
+                match pipe.read(&mut buf).unwrap() {
+                    0 => break,
+                    n => collected.lock().unwrap().extend_from_slice(&buf[..n]),
+                }
+            }
+        });
+        Self { data, reader }
+    }
+
+    /// Returns what has been read so far.
+    fn contents(&self) -> String {
+        String::from_utf8(self.data.lock().unwrap().clone()).unwrap()
+    }
+
+    /// Returns everything once the child has closed its standard error.
+    fn finish(self) -> String {
+        let Self { data, reader } = self;
+        reader.join().unwrap();
+        let data = data.lock().unwrap();
+        String::from_utf8(data.clone()).unwrap()
+    }
+}
+
+/// Creates a FIFO at `path`.
+fn make_fifo(path: &Path) {
+    let c_path = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+    // SAFETY: `c_path` is a valid NUL-terminated string.
+    assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+}
+
+/// Opens the FIFO at `path` for writing once a process has opened it for reading, and
+/// returns it in blocking mode.
+fn open_fifo_writer(path: &Path) -> File {
+    let mut writer = None;
+    wait_until("the FIFO to be opened for reading", || {
+        // Opening a FIFO without a reader for writing fails in non-blocking mode.
+        writer = std::fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(path)
+            .ok();
+        writer.is_some()
+    });
+    let writer = writer.unwrap();
+    set_nonblocking(&writer, false);
+    writer
+}
+
+/// Puts the open file description of `fd` into non-blocking mode if `nonblocking` is set,
+/// and otherwise into blocking mode.
+fn set_nonblocking(fd: &impl AsRawFd, nonblocking: bool) {
+    let fd = fd.as_raw_fd();
+    // SAFETY: fcntl() with F_GETFL and F_SETFL has no memory safety requirements.
+    unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFL);
+        let flags = if nonblocking {
+            flags | libc::O_NONBLOCK
+        } else {
+            flags & !libc::O_NONBLOCK
+        };
+        assert_ne!(libc::fcntl(fd, libc::F_SETFL, flags), -1);
+    }
+}
+
+/// Returns `true` if the open file description of `fd` is in non-blocking mode.
+fn is_nonblocking(fd: &impl AsRawFd) -> bool {
+    // SAFETY: fcntl() with F_GETFL has no memory safety requirements.
+    let flags = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFL) };
+    assert_ne!(flags, -1);
+    flags & libc::O_NONBLOCK != 0
+}
+
+/// Writes chunks of data to `writer` until `done` holds, failing the test with `what` on
+/// timeout.
+fn feed_until(writer: &mut impl Write, what: &str, mut done: impl FnMut() -> bool) {
+    let chunk = generate_random_data(64 * 1024);
+    wait_until(what, || {
+        writer.write_all(&chunk).unwrap();
+        done()
+    });
+}
+
+/// Asserts that `line` shows the progress in the columns of the progress indicator like
+/// upstream does when a signal requests it while the size of the input isn't known: an
+/// unknown percentage and the sizes in MiB, without the speed and the elapsed time before
+/// they are known, between carriage returns.
+fn assert_progress_columns(line: &str) {
+    assert!(line.starts_with("\r  --- % "), "{line:?}");
+    assert!(line.ends_with('\r'), "{line:?}");
+    assert!(
+        line.contains(" MiB / ") && line.contains(" MiB "),
+        "{line:?}"
+    );
+    assert_eq!(line.len(), 81, "{line:?}");
 }
 
 /// Returns the number of entries in `dir`.
@@ -319,6 +435,188 @@ fn signal_aborts_blocked_io() {
     }
 }
 
+/// The signals that request the progress like in upstream xz.
+fn progress_signals() -> Vec<libc::c_int> {
+    #[allow(unused_mut)]
+    let mut signals = vec![libc::SIGUSR1, libc::SIGALRM];
+    #[cfg(any(
+        target_vendor = "apple",
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "netbsd",
+        target_os = "openbsd",
+    ))]
+    signals.push(libc::SIGINFO);
+    signals
+}
+
+/// Like upstream, `SIGUSR1`, `SIGALRM` and `SIGINFO` don't terminate xz but make it show the
+/// progress of the file being processed once, also without `--verbose` and when the parent
+/// has left the signal ignored: the name of the file and then the progress in the columns of
+/// the progress indicator on a line of its own, as standard error isn't a terminal. With
+/// `--verbose`, the final statistics follow once the file has been processed, without its
+/// name again.
+#[test]
+fn progress_signals_show_progress_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let fifo = dir.path().join("fifo");
+    make_fifo(&fifo);
+    let name = fifo.to_str().unwrap();
+
+    for sig in progress_signals() {
+        for (verbose, action) in [
+            (false, libc::SIG_DFL),
+            (true, libc::SIG_DFL),
+            (false, libc::SIG_IGN),
+        ] {
+            let what = format!(
+                "signal {sig}, verbose {verbose}, ignored {}",
+                action == libc::SIG_IGN
+            );
+            // A FIFO is read with `--stdout`, so that the test controls when data arrives.
+            let mut args = vec![Path::new("-c"), Path::new("-T1"), &fifo];
+            if verbose {
+                args.push(Path::new("-v"));
+            }
+            let mut child =
+                ChildGuard::spawn(&mut ChildGuard::command("xz", &args, &[], sig, action));
+            let stderr = CollectedStderr::start(&mut child);
+
+            // xz has handled the signals since before it opened the FIFO.
+            let mut writer = open_fifo_writer(&fifo);
+            writer.write_all(&generate_random_data(64 * 1024)).unwrap();
+            child.kill(sig, false);
+            // The progress is shown after xz has processed more data.
+            feed_until(&mut writer, &what, || stderr.contents().ends_with("\r\n"));
+            drop(writer);
+
+            let (status, _) = child.wait();
+            let stderr = stderr.finish();
+            assert!(status.success(), "{what}: {status:?}: {stderr:?}");
+            let lines: Vec<&str> = stderr.split('\n').collect();
+            assert_eq!(
+                lines.len(),
+                if verbose { 4 } else { 3 },
+                "{what}: {stderr:?}"
+            );
+            assert_eq!(lines[0], format!("{name} (1/1)"), "{what}");
+            assert_progress_columns(lines[1]);
+            if verbose {
+                assert!(
+                    lines[2].starts_with(&format!("{name}: ")),
+                    "{what}: {stderr:?}"
+                );
+            }
+            assert_eq!(lines.last(), Some(&""), "{what}");
+        }
+    }
+}
+
+/// Like upstream, which handles `SIGTSTP` to stop itself with `SIGSTOP`, the time during
+/// which xz is stopped doesn't count as elapsed time in its progress.
+#[test]
+fn stopped_time_is_not_elapsed_time() {
+    /// How long xz is kept stopped, which is longer than it usually runs in this test, so
+    /// that the elapsed time would exceed the time it has been running if it counted.
+    const STOPPED: Duration = Duration::from_secs(4);
+
+    let dir = tempfile::tempdir().unwrap();
+    let fifo = dir.path().join("fifo");
+    make_fifo(&fifo);
+
+    let spawned = Instant::now();
+    let mut child = ChildGuard::spawn(&mut ChildGuard::command(
+        "xz",
+        &[Path::new("-c"), Path::new("-T1"), &fifo],
+        &[],
+        libc::SIGTSTP,
+        libc::SIG_DFL,
+    ));
+    let stderr = CollectedStderr::start(&mut child);
+    let mut writer = open_fifo_writer(&fifo);
+    writer.write_all(&generate_random_data(64 * 1024)).unwrap();
+
+    child.kill(libc::SIGTSTP, false);
+    let pid = libc::pid_t::try_from(child.0.id()).unwrap();
+    let mut status = 0;
+    wait_until("xz to stop", || {
+        // SAFETY: `status` is valid for storing the status. WUNTRACED reports the child
+        // having been stopped without reaping it.
+        let ret = unsafe { libc::waitpid(pid, &mut status, libc::WUNTRACED | libc::WNOHANG) };
+        assert_ne!(ret, -1);
+        ret == pid
+    });
+    assert!(libc::WIFSTOPPED(status), "{status:#x}");
+    assert_eq!(libc::WSTOPSIG(status), libc::SIGSTOP);
+    std::thread::sleep(STOPPED);
+    child.kill(libc::SIGCONT, false);
+
+    child.kill(libc::SIGUSR1, false);
+    feed_until(&mut writer, "the progress", || {
+        stderr.contents().ends_with("\r\n")
+    });
+    // xz has been stopped at least for `STOPPED` since it was started.
+    let running = spawned.elapsed().saturating_sub(STOPPED);
+    drop(writer);
+
+    let (status, _) = child.wait();
+    let stderr = stderr.finish();
+    assert!(status.success(), "{status:?}: {stderr:?}");
+    let progress = stderr.split('\n').nth(1).unwrap();
+    assert_progress_columns(progress);
+    // The elapsed time is shown as `M:SS`, and not at all before the first second.
+    let elapsed = progress
+        .split_whitespace()
+        .find_map(|column| column.split_once(':'))
+        .map_or(0, |(minutes, seconds)| {
+            minutes.parse::<u64>().unwrap() * 60 + seconds.parse::<u64>().unwrap()
+        });
+    assert!(elapsed <= running.as_secs(), "{running:?}: {progress:?}");
+}
+
+/// Like upstream, xz reads standard input and writes standard output in non-blocking mode
+/// while it processes them, so that a signal caught right before a read or write that would
+/// block isn't missed, and restores their mode afterwards. Standard output isn't changed
+/// with `--test`, which doesn't write it.
+#[test]
+fn stdin_and_stdout_are_nonblocking_while_processed() {
+    for test in [false, true] {
+        let (stdin_reader, mut stdin_writer) = std::io::pipe().unwrap();
+        let (mut stdout_reader, stdout_writer) = std::io::pipe().unwrap();
+        // The file status flags belong to the pipe ends that are shared with xz.
+        let (stdin, stdout) = (
+            stdin_reader.try_clone().unwrap(),
+            stdout_writer.try_clone().unwrap(),
+        );
+        let args = [Path::new(if test { "-t" } else { "-c" }), Path::new("-T1")];
+        let mut command = ChildGuard::command("xz", &args, &[], libc::SIGTERM, libc::SIG_DFL);
+        command.stdin(stdin_reader).stdout(stdout_writer);
+        let mut child = ChildGuard::spawn(&mut command);
+        // Only xz keeps the other end of the pipe of its standard output open.
+        drop(command);
+        let stdout_data = std::thread::spawn(move || {
+            let mut data = Vec::new();
+            stdout_reader.read_to_end(&mut data).unwrap();
+            data
+        });
+
+        let what = format!("test {test}");
+        wait_until(&what, || is_nonblocking(&stdin));
+        stdin_writer.write_all(b"data").unwrap();
+        if !test {
+            wait_until(&what, || is_nonblocking(&stdout));
+        }
+        drop(stdin_writer);
+
+        let (status, stderr) = child.wait();
+        assert_eq!(status.success(), !test, "{what}: {status:?}: {stderr}");
+        assert!(!is_nonblocking(&stdin), "{what}");
+        assert!(!is_nonblocking(&stdout), "{what}");
+        drop(stdout);
+        assert_eq!(stdout_data.join().unwrap().is_empty(), test, "{what}");
+    }
+}
+
 /// Files used to test the helper tools.
 ///
 /// The tools are run with `sh` as diff, cmp or pager, so that the first decompressed file, a
@@ -507,9 +805,7 @@ fn signal_while_opening_fifo_makes_xzdiff_and_xzcmp_exit_with_status_2() {
     std::fs::write(&plain, b"plain\n").unwrap();
     write_xz(&compressed, b"compressed\n");
     for path in [&fifo, &compressed_fifo] {
-        let c_path = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
-        // SAFETY: `c_path` is a valid NUL-terminated string.
-        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+        make_fifo(path);
     }
 
     let cases: [&[&Path]; 4] = [
