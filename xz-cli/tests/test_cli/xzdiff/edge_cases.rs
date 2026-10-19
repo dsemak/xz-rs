@@ -151,20 +151,32 @@ add_test!(compressed_file_is_compared_to_standard_input, async {
 });
 
 // Like a shell, a diff program that cannot be found is reported with exit status 127, also
-// while files are being decompressed for it.
+// while files are being decompressed for it. The default `diff` is reported with the name of
+// the tool, and a `DIFF` command by the shell that runs it, like upstream does with `eval`.
 add_test!(missing_diff_program_exits_with_127, async {
     let mut fixture = Fixture::with_files(&["a", "b"], &[b"a\n", b"b\n"]);
     let (a, b) = (fixture.path("a"), fixture.path("b"));
     let (a_xz, b_xz) = (fixture.path("a.xz"), fixture.path("b.xz"));
     write_xz(&mut fixture, &a_xz, b"a\n").await;
     write_xz(&mut fixture, &b_xz, b"b\n").await;
+    let empty_dir = fixture.path("empty");
+    std::fs::create_dir(&empty_dir).unwrap();
 
-    for (program, message) in [
-        ("xz-rs-no-such-diff", "command not found"),
-        ("/nonexistent/diff", "No such file or directory"),
-    ] {
-        for args in [[&a, &b], [&a_xz, &b], [&a_xz, &b_xz]] {
-            let args = [args[0].as_str(), args[1].as_str()];
+    for args in [[&a, &b], [&a_xz, &b], [&a_xz, &b_xz]] {
+        let args = [args[0].as_str(), args[1].as_str()];
+        let out = fixture
+            .run_with_stdin_raw_env(
+                BinaryType::cargo("xzdiff"),
+                &args,
+                b"",
+                &[("PATH", &empty_dir)],
+            )
+            .await;
+        assert_eq!(out.status.code(), Some(127), "{args:?}: {}", out.stderr);
+        assert_eq!(out.stderr, "xzdiff: diff: command not found\n", "{args:?}");
+
+        #[cfg(unix)]
+        for program in ["xz-rs-no-such-diff", "/nonexistent/diff"] {
             let out = fixture
                 .run_with_stdin_raw_env(
                     BinaryType::cargo("xzdiff"),
@@ -174,10 +186,10 @@ add_test!(missing_diff_program_exits_with_127, async {
                 )
                 .await;
             assert_eq!(out.status.code(), Some(127), "{args:?}: {}", out.stderr);
-            assert_eq!(
-                out.stderr,
-                format!("xzdiff: {program}: {message}\n"),
-                "{args:?}"
+            assert!(
+                out.stderr.starts_with("sh: ") && out.stderr.contains(program),
+                "{args:?}: {}",
+                out.stderr
             );
         }
     }

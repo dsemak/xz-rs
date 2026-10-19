@@ -4,21 +4,20 @@
 //! decompressed into pipes that `diff` or `cmp` reads, so that it reports the files by the
 //! same names as with upstream: when one file is compressed, it is read from standard input
 //! (`-`), and when both are, the first one is read from `/dev/fd/5` and the second one from
-//! standard input. Which files are compressed is decided from their names alone.
+//! standard input. Which files are compressed is decided from their names alone. Like
+//! upstream, the decompressors are separate processes, `xz` (see [`xz_command`]) for the
+//! formats that it supports.
 
 use std::ffi::{OsStr, OsString};
 #[cfg(not(unix))]
 use std::fs::File;
 use std::fs::OpenOptions;
-use std::io::{self, Write};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::thread::{self, JoinHandle};
 
 use xz_cli::{
-    decompress_file, format_diagnostic_for_stderr, inherit_ignored_sigpipe, io_aborted, open_input,
-    open_input_file, shell_exit_status, AbortOnSignal, CliConfig, Diagnostic, DiagnosticCause,
-    Error, IoErrorNoCode, OperationMode, Severity, DEFAULT_BUFFER_SIZE,
+    inherit_ignored_sigpipe, shell_exit_status, xz_command, IoErrorNoCode, ScriptCommand,
 };
 
 /// Environment variables of compressors that upstream unsets so that they don't affect the
@@ -40,32 +39,6 @@ const FIRST_FILE_FD_PATH: &str = "/dev/fd/5";
 /// Exit status for errors.
 const EXIT_ERROR: i32 = 2;
 
-/// How often to check whether the decompression threads have finished once the comparison
-/// program has exited or a signal has been caught.
-#[cfg(unix)]
-const POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(10);
-
-/// Makes writing to a closed pipe fail with a broken pipe error instead of raising `SIGPIPE`,
-/// undoing [`xz_cli::install_signal_handlers`] for it.
-///
-/// The decompressors that write to the pipes run in this process. When the comparison
-/// program exits before reading all of their output (e.g. `cmp` at the first difference),
-/// upstream `xz` is terminated by `SIGPIPE`, which isn't an error, so it must not abort this
-/// process like a signal from outside does. Child processes still get the default action of
-/// `SIGPIPE`, unless the parent process has left it ignored.
-///
-/// A `SIGPIPE` sent to this process from outside is ignored as well.
-///
-/// Does nothing on non-Unix platforms.
-pub fn ignore_sigpipe() {
-    // SAFETY: SIG_IGN is a valid action for SIGPIPE. signal() fails only for an invalid
-    // signal number.
-    #[cfg(unix)]
-    unsafe {
-        libc::signal(libc::SIGPIPE, libc::SIG_IGN);
-    }
-}
-
 /// Restores the default action of `SIGCHLD` if the parent process has left it ignored.
 ///
 /// With `SIGCHLD` ignored, the kernel reaps child processes as soon as they exit, so their
@@ -83,7 +56,7 @@ pub fn restore_default_sigchld() {
     }
 }
 
-/// Compares the (decompressed) contents of the operands with `compare_program` (`diff` or
+/// Compares the (decompressed) contents of the operands with `compare_command` (`diff` or
 /// `cmp`), passing `compare_args` to it.
 ///
 /// With a single operand, it is compared to the file whose name is that of the operand with
@@ -96,7 +69,7 @@ pub fn restore_default_sigchld() {
 /// reported to stderr, prefixed with `program_name`.
 pub fn run(
     program_name: &str,
-    compare_program: &OsStr,
+    compare_command: &ScriptCommand,
     compare_args: &[OsString],
     operands: &[PathBuf],
 ) -> i32 {
@@ -147,7 +120,7 @@ pub fn run(
                 (Some(feed1), Some(feed2)) => {
                     return compare_both_decompressed(
                         program_name,
-                        compare_program,
+                        compare_command,
                         compare_args,
                         feed1,
                         feed2,
@@ -170,7 +143,7 @@ pub fn run(
         }
     };
 
-    execute(program_name, compare_program, compare_args, invocation)
+    execute(program_name, compare_command, compare_args, invocation)
 }
 
 /// Checks that `file` can be opened for reading, like `<"$file"` in upstream does.
@@ -198,7 +171,7 @@ fn check_readable(file: &Path) -> io::Result<()> {
 #[cfg(unix)]
 fn compare_both_decompressed(
     program_name: &str,
-    compare_program: &OsStr,
+    compare_command: &ScriptCommand,
     compare_args: &[OsString],
     feed1: Feed<'_>,
     feed2: Feed<'_>,
@@ -208,7 +181,7 @@ fn compare_both_decompressed(
         stdin: Some(feed2),
         first_file_fd: Some(feed1),
     };
-    execute(program_name, compare_program, compare_args, invocation)
+    execute(program_name, compare_command, compare_args, invocation)
 }
 
 /// Compares two files that are both decompressed.
@@ -219,7 +192,7 @@ fn compare_both_decompressed(
 #[cfg(not(unix))]
 fn compare_both_decompressed(
     program_name: &str,
-    compare_program: &OsStr,
+    compare_command: &ScriptCommand,
     compare_args: &[OsString],
     feed1: Feed<'_>,
     feed2: Feed<'_>,
@@ -255,7 +228,7 @@ fn compare_both_decompressed(
 
     let status = execute(
         program_name,
-        compare_program,
+        compare_command,
         compare_args,
         Invocation::piped([STDIN_OPERAND.into(), path.into()], feed1),
     );
@@ -313,11 +286,11 @@ impl<'a> Invocation<'a> {
 /// decompression failed.
 fn execute(
     program_name: &str,
-    compare_program: &OsStr,
+    compare_command: &ScriptCommand,
     compare_args: &[OsString],
     invocation: Invocation<'_>,
 ) -> i32 {
-    let mut command = Command::new(compare_program);
+    let mut command = compare_command.command();
     command
         .args(compare_args)
         .arg("--")
@@ -413,9 +386,7 @@ fn start(
 
 /// Waits until `child` has exited, without reaping it, or until a signal has been caught.
 ///
-/// Like with [`AbortOnSignal`], a signal that is caught right before the wait starts doesn't
-/// end it. A signal that a decompression thread catches ends it once that thread has
-/// finished (see [`Waiter`]).
+/// A signal that is caught right before the wait starts doesn't end it.
 #[cfg(unix)]
 fn wait_for_exit(child: &Child) {
     let pid = libc::id_t::from(child.id());
@@ -436,80 +407,19 @@ fn wait_for_exit(child: &Child) {
 
 /// Stops comparing once the signal `sig` has been caught: like the signal does when it is
 /// sent to the process group of the upstream script (e.g. by Ctrl-C), it terminates the
-/// comparison program `child` and the external decompressors, and the decompression threads
-/// give up.
-///
-/// A signal that one thread catches doesn't interrupt the reads and writes that the others
-/// are blocked in, e.g. reading standard input from a terminal. So `sig` is sent to each
-/// decompression thread, whose blocked read or write then fails because the handlers don't
-/// use `SA_RESTART`, and [`AbortOnSignal`] gives up instead of retrying it. This is repeated
-/// until the threads have finished, in case a thread wasn't blocked yet when it got the
-/// signal.
+/// comparison program `child` and the decompressors.
 #[cfg(unix)]
 fn abandon(sig: i32, child: Option<&Child>, feeders: &[Feeder]) {
-    use std::os::unix::thread::JoinHandleExt;
-
-    let external = feeders.iter().filter_map(|feeder| match feeder {
+    let decompressors = feeders.iter().filter_map(|feeder| match feeder {
         Feeder::Child(child) => Some(child),
-        _ => None,
+        Feeder::Failed(_) => None,
     });
-    for child in child.into_iter().chain(external) {
+    for child in child.into_iter().chain(decompressors) {
         if let Ok(pid) = libc::pid_t::try_from(child.id()) {
             // SAFETY: kill() has no memory safety requirements. The child hasn't been reaped
             // yet, so its process ID cannot have been reused: `SIGCHLD` isn't ignored (see
             // [`restore_default_sigchld`]), so the kernel doesn't reap it automatically.
             unsafe { libc::kill(pid, sig) };
-        }
-    }
-
-    loop {
-        let mut running = false;
-        for feeder in feeders {
-            if let Feeder::Thread(handle) = feeder {
-                if !handle.is_finished() {
-                    running = true;
-                    // SAFETY: the thread hasn't been joined, so its pthread_t is valid. A
-                    // handler is installed for `sig`, since it has been caught.
-                    unsafe { libc::pthread_kill(handle.as_pthread_t(), sig) };
-                }
-            }
-        }
-        if !running {
-            break;
-        }
-        thread::sleep(POLL_INTERVAL);
-    }
-}
-
-/// The thread that runs [`execute`], which waits for the comparison program.
-///
-/// A signal that is sent to the process may be caught by a decompression thread instead of
-/// that thread, which then stays blocked in [`wait_for_exit`]. If the comparison program is
-/// itself waiting for the other decompression thread (e.g. one that reads standard input),
-/// nothing would end that wait. So a decompression thread that finishes once a signal has
-/// been caught sends it to this thread as well.
-#[cfg(unix)]
-struct Waiter(libc::pthread_t);
-
-// SAFETY: a pthread_t identifies a thread of the process and can be used from any thread.
-#[cfg(unix)]
-unsafe impl Send for Waiter {}
-
-#[cfg(unix)]
-impl Waiter {
-    /// Returns the calling thread, which must run [`execute`].
-    fn current() -> Self {
-        // SAFETY: pthread_self() has no requirements and cannot fail.
-        Self(unsafe { libc::pthread_self() })
-    }
-
-    /// Sends the caught signal, if any, to the waiting thread, interrupting its wait.
-    fn wake_if_signaled(&self) {
-        if let Some(sig) = xz_cli::caught_signal() {
-            // SAFETY: the waiting thread joins the decompression threads before it returns
-            // from `execute`, so it is still running and its pthread_t is valid. A handler is
-            // installed for `sig`, since it has been caught.
-            unsafe { libc::pthread_kill(self.0, sig) };
         }
     }
 }
@@ -543,8 +453,9 @@ fn pass_as_first_file_fd(command: &mut Command, fd: &std::os::fd::OwnedFd) {
 /// Program that decompresses a file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Decompressor {
-    /// Decompress in this process like `xz --format=auto -qQ`.
-    Builtin,
+    /// Run `xz --format=auto -qQ` (see [`xz_command`]). Like upstream, it reads its options
+    /// from `XZ_DEFAULTS` and `XZ_OPT` too, which may set e.g. a memory usage limit.
+    Xz,
     /// Run an external decompressor: its program and the arguments that precede the
     /// decompression options.
     External(&'static [&'static str]),
@@ -565,7 +476,7 @@ fn decompressor_for(name: &OsStr) -> Option<Decompressor> {
         || name.ends_with(b".tlz")
         || name.ends_with(b".txz")
     {
-        Some(Decompressor::Builtin)
+        Some(Decompressor::Xz)
     } else if has_suffix(b"bz2") || name.ends_with(b".tbz") || name.ends_with(b".tbz2") {
         Some(Decompressor::External(&["bzip2"]))
     } else if has_suffix(b"z")
@@ -701,14 +612,14 @@ impl<'a> Feed<'a> {
     /// decompressed, and data in an unknown format is copied unchanged.
     fn for_operand(file: &'a Path) -> Option<Self> {
         let decompressor = if file.as_os_str() == STDIN_OPERAND {
-            Decompressor::Builtin
+            Decompressor::Xz
         } else {
             decompressor_for(file.as_os_str())?
         };
         Some(Self::new(file, decompressor, true))
     }
 
-    /// Returns the decompression options for an external decompressor.
+    /// Returns the decompression options (`-cd` or `-cdf`) of the decompressor.
     fn options(&self) -> &'static str {
         if self.force {
             "-cdf"
@@ -717,11 +628,21 @@ impl<'a> Feed<'a> {
         }
     }
 
-    /// Returns the command that runs an external decompressor `argv`, writing to stdout.
-    fn external_command(&self, argv: &[&str]) -> Command {
-        let mut command = Command::new(argv[0]);
+    /// Returns the command that runs the decompressor, writing to stdout.
+    fn command(&self) -> Command {
+        let mut command = match self.decompressor {
+            Decompressor::Xz => {
+                let mut xz = xz_command();
+                xz.args(["--format=auto", "-qQ"]);
+                xz
+            }
+            Decompressor::External(argv) => {
+                let mut command = Command::new(argv[0]);
+                command.args(&argv[1..]);
+                command
+            }
+        };
         command
-            .args(&argv[1..])
             .arg(self.options())
             .arg("--")
             .arg(self.file)
@@ -733,49 +654,25 @@ impl<'a> Feed<'a> {
 
     /// Starts decompressing the file into a pipe.
     ///
-    /// Returns the read end of the pipe and what writes to it.
+    /// Returns the read end of the pipe and the decompressor that writes to it.
     ///
     /// # Errors
     ///
-    /// Returns exit status `2` if no pipe or thread can be created; the error has been
-    /// reported.
+    /// Returns exit status `2` if no pipe can be created; the error has been reported.
     fn start(self, program_name: &str) -> Result<(io::PipeReader, Feeder), i32> {
-        match self.decompressor {
-            Decompressor::Builtin => {
-                let (reader, writer) = pipe(program_name)?;
-                let file = self.file.to_path_buf();
-                let force = self.force;
-                #[cfg(unix)]
-                let waiter = Waiter::current();
-                thread::Builder::new()
-                    .spawn(move || {
-                        let status = decompress_builtin(&file, writer, force);
-                        #[cfg(unix)]
-                        waiter.wake_if_signaled();
-                        status
-                    })
-                    .map(|handle| (reader, Feeder::Thread(handle)))
-                    .map_err(|err| {
-                        eprintln!("{program_name}: {}", IoErrorNoCode::new(err));
-                        EXIT_ERROR
-                    })
-            }
-            Decompressor::External(argv) => {
-                let (reader, writer) = pipe(program_name)?;
-                let mut command = self.external_command(argv);
-                command.stdout(writer);
-                let feeder = match spawn(program_name, &mut command) {
-                    Ok(child) => Feeder::Child(child),
-                    // Like a shell, compare with empty input from the decompressor that
-                    // could not be run.
-                    Err(status) => Feeder::Failed(status),
-                };
-                // Close the write end of the pipe in this process, so that the comparison
-                // program sees the end of the output once the decompressor exits.
-                drop(command);
-                Ok((reader, feeder))
-            }
-        }
+        let (reader, writer) = pipe(program_name)?;
+        let mut command = self.command();
+        command.stdout(writer);
+        let feeder = match spawn(program_name, &mut command) {
+            Ok(child) => Feeder::Child(child),
+            // Like a shell, compare with empty input from the decompressor that could not be
+            // run.
+            Err(status) => Feeder::Failed(status),
+        };
+        // Close the write end of the pipe in this process, so that the comparison program
+        // sees the end of the output once the decompressor exits.
+        drop(command);
+        Ok((reader, feeder))
     }
 
     /// Decompresses the file into `output`.
@@ -783,25 +680,18 @@ impl<'a> Feed<'a> {
     /// Returns the exit status of the decompressor like a shell reports it.
     #[cfg(not(unix))]
     fn decompress_into(self, program_name: &str, output: File) -> i32 {
-        match self.decompressor {
-            Decompressor::Builtin => decompress_builtin(self.file, output, self.force),
-            Decompressor::External(argv) => {
-                let mut command = self.external_command(argv);
-                command.stdout(output);
-                match spawn(program_name, &mut command) {
-                    Ok(mut child) => wait(program_name, &mut child),
-                    Err(status) => status,
-                }
-            }
+        let mut command = self.command();
+        command.stdout(output);
+        match spawn(program_name, &mut command) {
+            Ok(mut child) => wait(program_name, &mut child),
+            Err(status) => status,
         }
     }
 }
 
 /// What decompresses a file into a pipe.
 enum Feeder {
-    /// A thread of this process, which returns the exit status of decompression.
-    Thread(JoinHandle<i32>),
-    /// An external decompressor.
+    /// A decompressor that is running.
     Child(Child),
     /// An external decompressor that could not be run, with the exit status that a shell
     /// reports for it.
@@ -814,11 +704,6 @@ impl Feeder {
     #[cfg(unix)]
     fn wait_for_exit(&self) {
         match self {
-            Feeder::Thread(handle) => {
-                while !handle.is_finished() && xz_cli::caught_signal().is_none() {
-                    thread::sleep(POLL_INTERVAL);
-                }
-            }
             Feeder::Child(child) => wait_for_exit(child),
             Feeder::Failed(_) => {}
         }
@@ -828,9 +713,6 @@ impl Feeder {
     /// it.
     fn wait(self, program_name: &str) -> i32 {
         match self {
-            Feeder::Thread(handle) => handle
-                .join()
-                .unwrap_or_else(|payload| std::panic::resume_unwind(payload)),
             Feeder::Child(mut child) => wait(program_name, &mut child),
             Feeder::Failed(status) => status,
         }
@@ -913,73 +795,6 @@ fn is_success_or_sigpipe(status: i32) -> bool {
     }
 }
 
-/// Decompresses `file` (`-` for stdin) into `output` like `xz --format=auto -cdqQ` does
-/// (`-cdfqQ` with `force`), reporting errors like it.
-///
-/// Reading and writing give up once a signal has been caught.
-///
-/// Returns the exit status of `xz`: `0` on success, including when the comparison program
-/// stopped reading the output early, and `1` on error.
-fn decompress_builtin(file: &Path, output: impl Write, force: bool) -> i32 {
-    // Like `xz -cdqQ` that upstream runs, there is no memory usage limit. `--stdout` with
-    // `--force` copies data in an unknown format unchanged, and `-qQ` hides warnings and
-    // keeps them from affecting the exit status.
-    let config = CliConfig {
-        mode: OperationMode::Decompress,
-        stdout: true,
-        force,
-        quiet: 1,
-        no_warn: true,
-        ..CliConfig::default()
-    };
-
-    let is_stdin = file.as_os_str() == STDIN_OPERAND;
-    let input = if is_stdin {
-        open_input(file)
-    } else {
-        open_input_file(file, &config).map(|input| {
-            Box::new(io::BufReader::with_capacity(
-                DEFAULT_BUFFER_SIZE,
-                AbortOnSignal::new(input),
-            )) as Box<dyn io::Read>
-        })
-    };
-    let result =
-        input.and_then(|input| decompress_file(input, AbortOnSignal::new(output), &config));
-
-    let cause = match result {
-        Ok(_) => return 0,
-        // The comparison program exits early when it finds a difference (e.g. `cmp`), which
-        // closes the pipe. Upstream `xz` is then terminated by `SIGPIPE`, which is not an
-        // error.
-        Err(cause) if is_broken_pipe(&cause) => return 0,
-        // Reading or writing has given up because a signal has been caught. Like upstream
-        // `xz`, which is terminated by the signal, don't report the error that this causes.
-        // The process exits with status 2 anyway.
-        Err(_) if io_aborted() => return 1,
-        Err(cause) => cause,
-    };
-    let severity = cause.severity();
-    let diagnostic = Diagnostic::new(cause, "xz", (!is_stdin).then_some(file));
-    if let Some(message) = format_diagnostic_for_stderr(config.quiet, &diagnostic) {
-        eprintln!("{message}");
-    }
-    if severity == Severity::Warning && config.no_warn {
-        0
-    } else {
-        1
-    }
-}
-
-/// Returns `true` if writing the decompressed data failed because the comparison program
-/// closed the pipe.
-fn is_broken_pipe(cause: &DiagnosticCause) -> bool {
-    matches!(
-        cause.as_error(),
-        Some(Error::WriteCodedOutput { source }) if source.kind() == io::ErrorKind::BrokenPipe
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -989,7 +804,7 @@ mod tests {
     fn decompressor_for_matches_upstream_patterns() {
         let cases: &[(Option<Decompressor>, &[&str])] = &[
             (
-                Some(Decompressor::Builtin),
+                Some(Decompressor::Xz),
                 &[
                     "a.xz",
                     "a-xz",
@@ -1084,6 +899,6 @@ mod tests {
             uncompressed_name(name),
             OsStr::from_bytes(b"\xff\xfe").to_os_string()
         );
-        assert_eq!(decompressor_for(name), Some(Decompressor::Builtin));
+        assert_eq!(decompressor_for(name), Some(Decompressor::Xz));
     }
 }

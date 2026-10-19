@@ -2,6 +2,7 @@
 
 use std::env;
 use std::path::PathBuf;
+use std::process::Command;
 
 /// Returns the `xz` program that the wrapper scripts run where upstream runs `xz`.
 ///
@@ -15,4 +16,16 @@ pub fn xz_program() -> PathBuf {
         .and_then(|exe| Some(exe.parent()?.join(&name)))
         .filter(|path| path.is_file())
         .unwrap_or_else(|| PathBuf::from("xz"))
+}
+
+/// Returns a command that runs [`xz_program`] like the wrapper scripts run `xz`.
+///
+/// Like the `xz` that upstream finds in `PATH`, it is invoked as `xz`, so that it prefixes its
+/// messages with that name.
+pub fn xz_command() -> Command {
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut command = Command::new(xz_program());
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::arg0(&mut command, "xz");
+    command
 }

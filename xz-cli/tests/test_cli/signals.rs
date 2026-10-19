@@ -1120,6 +1120,34 @@ fn closed_stdout_of_wrapper_children() {
     }
 }
 
+/// Like upstream, whose `sed` prefixes the output of a `grep` that doesn't support `--label`,
+/// xzgrep exits with 128 plus `SIGPIPE` when writing that output to a closed pipe, or with
+/// status 2 if the parent has left `SIGPIPE` ignored.
+#[test]
+fn closed_stdout_of_xzgrep_prefixed_output() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture = BrokenPipeFixture::new();
+    let grep = fixture.dir.path().join("grep-without-label");
+    std::fs::write(
+        &grep,
+        "#!/bin/sh\ncase \"$*\" in *--label*) exit 2;; esac\nexec grep \"$@\"\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&grep, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    for (action, code) in [(libc::SIG_DFL, 128 + libc::SIGPIPE), (libc::SIG_IGN, 2)] {
+        let args = [Path::new("a"), Path::new("a.xz"), Path::new("b.xz")];
+        let mut command =
+            ChildGuard::command("xzgrep", &args, &[("GREP", &grep)], libc::SIGPIPE, action);
+        command
+            .current_dir(fixture.dir.path())
+            .stdout(closed_pipe());
+        let (status, stderr) = ChildGuard::spawn(&mut command).wait();
+        assert_eq!(status.code(), Some(code), "{status:?}: {stderr}");
+    }
+}
+
 /// Like upstream, whose `printf` is terminated by `SIGPIPE`, `xzgrep -l` and `-L` exit with
 /// 128 plus `SIGPIPE` when writing a file name to a closed pipe, without searching the
 /// further files, and `--help` and `--version` are terminated by `SIGPIPE` like the shell

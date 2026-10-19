@@ -5,15 +5,13 @@
 
 use std::env;
 use std::ffi::{OsStr, OsString};
-use std::io::{self, Write};
+use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{self, Child, Command, Stdio};
+use std::process::{self, Child, ChildStdout, Command, Stdio};
 
 use xz_cli::{
-    decompress_file, format_diagnostic_for_stderr, inherit_ignored_sigpipe, open_input,
-    open_input_file, restore_default_sigpipe, shell_exit_status, sigpipe_exit_status, CliConfig,
-    Diagnostic, DiagnosticCause, Error, IoErrorNoCode, OperationMode, Severity,
-    DEFAULT_BUFFER_SIZE,
+    inherit_ignored_sigpipe, restore_default_sigpipe, shell_exit_status, sigpipe_exit_status,
+    xz_command, IoErrorNoCode, ScriptCommand,
 };
 
 const PROGRAM_NAME: &str = "xzgrep";
@@ -68,18 +66,13 @@ fn main() {
 /// - `128` plus the signal number: `grep` or a decompressor was terminated by a signal, so
 ///   the remaining files were not searched
 fn run(parsed: &opts::ParsedArgs) -> i32 {
+    // Like upstream, `-` may be given with other files and more than once: each one is
+    // decompressed from what is left of standard input.
     let files = if parsed.files.is_empty() {
         vec![PathBuf::from("-")]
     } else {
         parsed.files.clone()
     };
-
-    // stdin cannot be meaningfully consumed more than once.
-    let stdin_count = files.iter().filter(|file| *file == Path::new("-")).count();
-    if stdin_count > 0 && files.len() > 1 {
-        eprintln!("{PROGRAM_NAME}: '-' can only be used as the sole input");
-        return 2;
-    }
 
     let output = if parsed.files_with_matches {
         OutputMode::FilesWithMatches
@@ -87,10 +80,10 @@ fn run(parsed: &opts::ParsedArgs) -> i32 {
         OutputMode::FilesWithoutMatch
     } else if !parsed.with_filename && (files.len() == 1 || parsed.no_filename) {
         OutputMode::Plain
-    } else if grep_supports_label(&parsed.grep_program, &parsed.grep_base_args) {
+    } else if grep_supports_label(&parsed.grep) {
         OutputMode::Label
     } else {
-        OutputMode::WithFilename
+        OutputMode::Prefixed
     };
 
     let mut res: i32 = 1; // 1: no matches yet
@@ -124,11 +117,8 @@ fn run(parsed: &opts::ParsedArgs) -> i32 {
 /// Returns the exit status of [`write_stdout`].
 fn print_usage(parsed: &opts::ParsedArgs) -> i32 {
     let name = parsed.program_name.to_string_lossy();
-    let grep_display = std::iter::once(&parsed.grep_program)
-        .chain(&parsed.grep_base_args)
-        .map(|word| word.to_string_lossy())
-        .collect::<Vec<_>>()
-        .join(" ");
+    let grep_text = parsed.grep.text();
+    let grep_display = grep_text.to_string_lossy();
     let usage = format!(
         "Usage: {name} [OPTION]... [-e] PATTERN [FILE]...\n\
 Look for instances of PATTERN in the input FILEs, using their\n\
@@ -160,8 +150,19 @@ fn write_stdout(bytes: &[u8]) -> i32 {
     let mut stdout = io::stdout().lock();
     match stdout.write_all(bytes).and_then(|()| stdout.flush()) {
         Ok(()) => 0,
-        Err(err) if err.kind() == io::ErrorKind::BrokenPipe => sigpipe_exit_status().unwrap_or(2),
-        Err(_) => 2,
+        Err(err) => write_error_status(&err),
+    }
+}
+
+/// Returns the exit status of a command of the upstream script that failed to write to
+/// standard output with `err`: 128 plus `SIGPIPE` if standard output is a closed pipe and
+/// `SIGPIPE` hasn't been left ignored, since the command is then terminated by it, and `2`
+/// otherwise.
+fn write_error_status(err: &io::Error) -> i32 {
+    if err.kind() == io::ErrorKind::BrokenPipe {
+        sigpipe_exit_status().unwrap_or(2)
+    } else {
+        2
     }
 }
 
@@ -176,9 +177,9 @@ enum OutputMode {
     Plain,
     /// Prefix the matching lines with the file name using `grep -H --label`.
     Label,
-    /// Prefix the matching lines with the name `grep` uses for stdin, because it doesn't
-    /// support `--label`.
-    WithFilename,
+    /// Prefix each line of the output of `grep` with the file name in this process, because
+    /// `grep` doesn't support `--label`, like upstream does with `sed`.
+    Prefixed,
 }
 
 /// Outcome of decompressing a file for `grep`.
@@ -196,9 +197,10 @@ enum DecompressorStatus {
 /// Program that decompresses a file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Decompressor {
-    /// Decompress in this process like `xz -cdfqQ --format=auto`, which copies data in an
-    /// unknown format unchanged.
-    Builtin,
+    /// Run `xz --format=auto -cdfqQ` (see [`xz_command`]), which copies data in an unknown
+    /// format unchanged. Like upstream, it reads its options from `XZ_DEFAULTS` and `XZ_OPT`
+    /// too, which may set e.g. a memory usage limit.
+    Xz,
     /// Run an external decompressor: its program and the arguments that precede `--` and
     /// the file name.
     External(&'static str, &'static [&'static str]),
@@ -230,7 +232,7 @@ fn decompressor_for(file: &Path) -> Decompressor {
     } else if has_suffix(b"lz4") {
         Decompressor::External("lz4", &["-cdf"])
     } else {
-        Decompressor::Builtin
+        Decompressor::Xz
     }
 }
 
@@ -251,38 +253,52 @@ fn search_file(
     file: &Path,
     output: OutputMode,
 ) -> (i32, DecompressorStatus) {
-    let mut grep = Command::new(&parsed.grep_program);
-    grep.args(&parsed.grep_base_args);
+    let mut grep = parsed.grep.command();
     grep.args(&parsed.grep_args);
     match output {
         OutputMode::FilesWithMatches | OutputMode::FilesWithoutMatch => {
             grep.arg("-q");
         }
-        OutputMode::Plain => {}
+        OutputMode::Plain | OutputMode::Prefixed => {}
         OutputMode::Label if file != Path::new("-") => {
             grep.arg("-H").arg("--label").arg(file);
         }
         // If reading from stdin, let grep use whatever name it prefers for stdin.
-        OutputMode::Label | OutputMode::WithFilename => {
+        OutputMode::Label => {
             grep.arg("-H");
         }
     }
-    grep.stdout(Stdio::inherit()).stderr(Stdio::inherit());
+    grep.stderr(Stdio::inherit());
     prepare_child(&mut grep);
 
-    let (grep_status, decompressor) = match decompressor_for(file) {
-        Decompressor::Builtin => run_with_builtin_decompressor(&parsed.program_name, grep, file),
+    let mut decompressor = match decompressor_for(file) {
+        Decompressor::Xz => {
+            let mut xz = xz_command();
+            xz.args(["--format=auto", "-cdfqQ"]);
+            xz
+        }
         Decompressor::External(program, args) => {
-            let mut decompressor = Command::new(program);
-            decompressor.args(args).arg("--").arg(file);
-            decompressor
-                .stdin(Stdio::inherit())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::inherit());
-            prepare_child(&mut decompressor);
-            run_with_external_decompressor(&parsed.program_name, grep, decompressor)
+            let mut command = Command::new(program);
+            command.args(args);
+            command
         }
     };
+    decompressor
+        .arg("--")
+        .arg(file)
+        .stdin(Stdio::inherit())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit());
+    prepare_child(&mut decompressor);
+
+    // Upstream appends a colon to the file name, which `sed` then prefixes to each line.
+    let prefix = (output == OutputMode::Prefixed).then(|| {
+        let mut prefix = file.as_os_str().as_encoded_bytes().to_vec();
+        prefix.push(b':');
+        prefix
+    });
+    let (grep_status, decompressor) =
+        run_pipeline(&parsed.program_name, grep, decompressor, prefix.as_deref());
 
     let r = match output {
         OutputMode::FilesWithMatches if grep_status == 0 => write_file_name(file),
@@ -312,35 +328,18 @@ fn write_file_name(file: &Path) -> i32 {
     write_stdout(&line)
 }
 
-/// Runs `grep` and decompresses `file` into its stdin in this process.
-///
-/// Returns the exit status of `grep` and the outcome of decompression.
-fn run_with_builtin_decompressor(
-    program_name: &OsStr,
-    mut grep: Command,
-    file: &Path,
-) -> (i32, DecompressorStatus) {
-    grep.stdin(Stdio::piped());
-    let mut child = match spawn(program_name, &mut grep) {
-        Ok(child) => child,
-        Err(status) => return (status, DecompressorStatus::Success),
-    };
-
-    let decompressor = match child.stdin.take() {
-        Some(stdin) => decompress_builtin(file, stdin),
-        None => DecompressorStatus::Success,
-    };
-
-    (wait(program_name, &mut child), decompressor)
-}
-
 /// Runs `decompressor` with its output piped into `grep`.
 ///
-/// Returns the exit status of `grep` and the outcome of decompression.
-fn run_with_external_decompressor(
+/// If `prefix` is given, the output of `grep` is copied to stdout with `prefix` before each
+/// line (see [`OutputMode::Prefixed`]). Otherwise `grep` writes to stdout itself.
+///
+/// Returns the exit status of `grep`, which is that of copying its output instead if that is
+/// larger, and the outcome of decompression.
+fn run_pipeline(
     program_name: &OsStr,
     mut grep: Command,
     mut decompressor: Command,
+    prefix: Option<&[u8]>,
 ) -> (i32, DecompressorStatus) {
     let mut decompressor = spawn(program_name, &mut decompressor).ok();
 
@@ -349,13 +348,32 @@ fn run_with_external_decompressor(
         .and_then(|child| child.stdout.take())
         .map_or_else(Stdio::null, Stdio::from);
     grep.stdin(grep_input);
+    grep.stdout(if prefix.is_some() {
+        Stdio::piped()
+    } else {
+        Stdio::inherit()
+    });
     let grep_child = spawn(program_name, &mut grep);
     // Close the copy of the read end of the pipe that `grep` holds, so that the
     // decompressor isn't left blocked writing to it if grep exits early or couldn't be
     // started.
     drop(grep);
     let grep_status = match grep_child {
-        Ok(mut child) => wait(program_name, &mut child),
+        Ok(mut child) => {
+            // Like the status of `sed` in upstream, a failure to copy the output makes the
+            // status at least 2. Dropping the output once copying has stopped makes `grep`
+            // fail to write any more of it, like it does when `sed` exits.
+            let copy_status = match (prefix, child.stdout.take()) {
+                (Some(prefix), Some(output)) => copy_with_prefix(output, prefix),
+                _ => 0,
+            };
+            let status = wait(program_name, &mut child);
+            if copy_status == 0 {
+                status
+            } else {
+                status.max(copy_status.max(2))
+            }
+        }
         Err(status) => status,
     };
 
@@ -369,6 +387,35 @@ fn run_with_external_decompressor(
         None => DecompressorStatus::Failed,
     };
     (grep_status, decompressor_status)
+}
+
+/// Copies the output of `grep` to stdout with `prefix` before each line, like the `sed
+/// "s|^|$i|"` of upstream, which prefixes an incomplete last line too.
+///
+/// Returns `0` on success and otherwise the exit status of `sed` failing like this: that of
+/// [`write_error_status`] if writing fails, or `2` if reading fails.
+fn copy_with_prefix(output: ChildStdout, prefix: &[u8]) -> i32 {
+    let mut input = BufReader::new(output);
+    let mut stdout = io::stdout().lock();
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        match input.read_until(b'\n', &mut line) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(_) => return 2,
+        }
+        if let Err(err) = stdout
+            .write_all(prefix)
+            .and_then(|()| stdout.write_all(&line))
+        {
+            return write_error_status(&err);
+        }
+    }
+    match stdout.flush() {
+        Ok(()) => 0,
+        Err(err) => write_error_status(&err),
+    }
 }
 
 /// Returns `true` if `status` is that of a process terminated by `SIGPIPE`, which happens
@@ -423,68 +470,11 @@ fn wait(program_name: &OsStr, child: &mut Child) -> i32 {
     }
 }
 
-/// Decompresses `file` (`-` for stdin) into `output` like `xz -cdfqQ --format=auto` does,
-/// reporting errors like it.
-///
-/// Unlike the `xz` that upstream runs, this doesn't read options from `XZ_OPT`, which the
-/// `xz` of this project doesn't support either. It is called only once `grep` has been
-/// started, so if that fails, `file` isn't opened and errors with it aren't reported, but the
-/// exit status is the same.
-fn decompress_builtin(file: &Path, output: impl Write) -> DecompressorStatus {
-    // Like `xz -cdfqQ` that upstream runs, there is no memory usage limit. `--stdout` with
-    // `--force` copies data in an unknown format unchanged, and `-qQ` hides warnings and
-    // keeps them from affecting the exit status.
-    let config = CliConfig {
-        mode: OperationMode::Decompress,
-        stdout: true,
-        force: true,
-        quiet: 1,
-        no_warn: true,
-        ..CliConfig::default()
-    };
-
-    let is_stdin = file == Path::new("-");
-    let input = if is_stdin {
-        open_input(file)
-    } else {
-        open_input_file(file, &config).map(|input| {
-            Box::new(io::BufReader::with_capacity(DEFAULT_BUFFER_SIZE, input)) as Box<dyn io::Read>
-        })
-    };
-    let result = input.and_then(|input| decompress_file(input, output, &config));
-
-    let cause = match result {
-        Ok(_) => return DecompressorStatus::Success,
-        // grep may exit early (e.g. `-q`), which closes its stdin.
-        Err(cause) if is_broken_pipe(&cause) => return DecompressorStatus::Success,
-        Err(cause) => cause,
-    };
-    let severity = cause.severity();
-    let diagnostic = Diagnostic::new(cause, "xz", (!is_stdin).then_some(file));
-    if let Some(message) = format_diagnostic_for_stderr(config.quiet, &diagnostic) {
-        eprintln!("{message}");
-    }
-    if severity == Severity::Warning && config.no_warn {
-        DecompressorStatus::Success
-    } else {
-        DecompressorStatus::Failed
-    }
-}
-
-/// Returns `true` if writing the decompressed data failed because `grep` closed its stdin.
-fn is_broken_pipe(cause: &DiagnosticCause) -> bool {
-    matches!(
-        cause.as_error(),
-        Some(Error::WriteCodedOutput { source }) if source.kind() == io::ErrorKind::BrokenPipe
-    )
-}
-
 /// Checks whether the `grep` implementation supports `-H --label` (GNU and *BSDs), which
 /// lets it prefix lines read from stdin with the name of the file.
-fn grep_supports_label(grep_program: &OsStr, grep_base_args: &[OsString]) -> bool {
-    let mut command = Command::new(grep_program);
+fn grep_supports_label(grep: &ScriptCommand) -> bool {
+    let mut command = grep.command();
     command
-        .args(grep_base_args)
         .args(["-H", "--label=f", "x"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -537,7 +527,7 @@ mod tests {
         ] {
             assert_eq!(
                 decompressor_for(Path::new(name)),
-                Decompressor::Builtin,
+                Decompressor::Xz,
                 "{name}"
             );
         }

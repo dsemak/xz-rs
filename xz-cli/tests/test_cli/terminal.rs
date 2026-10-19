@@ -627,3 +627,34 @@ fn xzmore_reads_one_byte_per_answer() {
     // The standard input of xzmore shares the file offset with `stdin`.
     assert_eq!(stdin.stream_position().unwrap(), 2);
 }
+
+/// Like upstream, xzmore without files shows how to use it instead of reading standard input
+/// that is a terminal, and exits with status 1. Standard input that is not a terminal is
+/// shown in the pager.
+#[test]
+fn xzmore_without_files_on_terminal_prints_usage() {
+    let dir = tempfile::tempdir().unwrap();
+    let pty = Pty::open();
+    let usage = b"Usage: xzmore [OPTION]... [FILE]...\n";
+
+    let output = run("xzmore", &[], dir.path(), pty.stdio(), None);
+    assert_eq!(output.code, Some(1), "{}", output.stderr);
+    assert!(
+        output.stdout.starts_with(usage),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert_eq!(output.stderr, "");
+
+    let input = dir.path().join("input");
+    std::fs::write(&input, b"plain\n").unwrap();
+    let output = BinaryType::cargo("xzmore")
+        .command()
+        .current_dir(dir.path())
+        .env("PAGER", "cat")
+        .stdin(File::open(&input).unwrap())
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(output.stdout, b"plain\n");
+}

@@ -757,7 +757,7 @@ pub(crate) fn aborted_io_error() -> io::Error {
 ///
 /// Like upstream, the error that this makes the operation fail with is not reported, unlike
 /// an error that happens to occur after a signal has been caught.
-pub fn io_aborted() -> bool {
+pub(crate) fn io_aborted() -> bool {
     IO_ABORTED.load(Ordering::Relaxed)
 }
 

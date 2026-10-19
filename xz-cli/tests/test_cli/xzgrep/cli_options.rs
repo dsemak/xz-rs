@@ -152,3 +152,109 @@ add_test!(options_after_operands, async {
     assert_eq!(out.status.code(), Some(2));
     assert_eq!(out.stdout, format!("{xz}:two\n"));
 });
+
+// Like upstream, whose `xz` reads its options from `XZ_DEFAULTS` and `XZ_OPT`, they apply to
+// decompression, e.g. a memory usage limit or `--single-stream`, and errors in them are
+// reported by `xz`.
+add_test!(xz_options_from_environment_apply_like_upstream, async {
+    let (mut fixture, _, xz) = sample_fixture().await;
+    let stream = std::fs::read(&xz).unwrap();
+    let concatenated = fixture.path("concatenated.xz");
+    std::fs::write(&concatenated, [stream.as_slice(), &stream].concat()).unwrap();
+
+    for (env, code, stdout) in [
+        (("XZ_OPT", "--single-stream"), 0, "1\n"),
+        (("XZ_DEFAULTS", "--single-stream"), 0, "1\n"),
+        (("XZ_OPT", "--memlimit=1"), 2, "0\n"),
+        (("XZ_DEFAULTS", "--bogus"), 2, "0\n"),
+    ] {
+        let out = fixture
+            .run_cargo_like_upstream_with_env("xzgrep", &["-c", "two", &concatenated], b"", &[env])
+            .await;
+        assert_eq!(out.status.code(), Some(code), "{env:?}: {}", out.stderr);
+        assert_eq!(out.stdout, stdout, "{env:?}");
+        assert_eq!(out.stderr.is_empty(), code == 0, "{env:?}: {}", out.stderr);
+    }
+});
+
+// Like upstream, which runs `GREP` with `eval`, the shell parses it, so that it may hold
+// quoted arguments, variable assignments or several commands.
+#[cfg(unix)]
+add_test!(grep_env_is_run_by_the_shell_like_upstream, async {
+    let (mut fixture, _, xz) = sample_fixture().await;
+
+    for (grep, stdout) in [
+        ("grep -e 'one' -e \"$(echo three)\"", "one\ntwo\nthree\n"),
+        ("LC_ALL=C grep -i", "two\nTwo\n"),
+        ("echo first; grep", "first\ntwo\n"),
+    ] {
+        let out = fixture
+            .run_cargo_like_upstream_with_env("xzgrep", &["-e", "two", &xz], b"", &[("GREP", grep)])
+            .await;
+        assert_eq!(out.status.code(), Some(0), "{grep}: {}", out.stderr);
+        assert_eq!(out.stdout, stdout, "{grep}");
+        assert_eq!(out.stderr, "", "{grep}");
+    }
+
+    // The shell reports that a command made only of the arguments cannot be found.
+    let out = fixture
+        .run_cargo_with_env("xzgrep", &["two", &xz], &[("GREP", " ")])
+        .await;
+    assert_eq!(out.status.code(), Some(127), "{}", out.stderr);
+    assert!(out.stderr.contains("-e: "), "{}", out.stderr);
+});
+
+// Like upstream, which falls back to prefixing the output of `grep` with `sed` if `grep`
+// doesn't support `--label`, the lines are prefixed with the file names as they are given,
+// special characters included, and the exit status is that of `grep` unless decompressing
+// fails. The diagnostics of `xz` are translated, hence the C locale.
+#[cfg(unix)]
+add_test!(grep_without_label_support_gets_prefixed_output, async {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (mut fixture, plain, xz) = sample_fixture().await;
+    let grep = fixture.path("grep-without-label");
+    std::fs::write(
+        &grep,
+        "#!/bin/sh\ncase \"$*\" in *--label*) exit 2;; esac\nexec grep \"$@\"\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&grep, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let special = fixture.path("a&b|c\\d\ne.xz");
+    std::fs::copy(&xz, &special).unwrap();
+    let missing = fixture.path("missing.xz");
+    let compressed = std::fs::read(&xz).unwrap();
+
+    for (args, code, stdout) in [
+        (
+            vec!["-n", "two", &xz, &plain],
+            0,
+            format!("{xz}:2:two\n{plain}:2:two\n"),
+        ),
+        (
+            vec!["-c", "o", "-", &special],
+            0,
+            format!("-:3\n{special}:3\n"),
+        ),
+        (vec!["-H", "Two", &xz], 0, format!("{xz}:Two\n")),
+        (vec!["-H", "four", &xz, &plain], 1, String::new()),
+        (vec!["-H", "two", &missing, &xz], 2, format!("{xz}:two\n")),
+    ] {
+        let out = fixture
+            .run_cargo_like_upstream_with_env(
+                "xzgrep",
+                &args,
+                &compressed,
+                &[("GREP", &grep), ("LC_ALL", "C")],
+            )
+            .await;
+        assert_eq!(out.status.code(), Some(code), "{args:?}: {}", out.stderr);
+        assert_eq!(out.stdout, stdout, "{args:?}");
+        if code == 2 {
+            let expected = format!("xz: {missing}: No such file or directory\n");
+            assert_eq!(out.stderr, expected, "{args:?}");
+        } else {
+            assert_eq!(out.stderr, "", "{args:?}");
+        }
+    }
+});

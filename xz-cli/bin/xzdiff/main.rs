@@ -4,10 +4,10 @@
 //! decompressing them to disk.
 
 use std::env;
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsString;
 use std::process;
 
-use xz_cli::{caught_signal, install_signal_handlers};
+use xz_cli::{caught_signal, install_signal_handlers, ScriptCommand};
 
 const PROGRAM_NAME: &str = "xzdiff";
 
@@ -19,7 +19,6 @@ fn main() {
         eprintln!("{PROGRAM_NAME}: Cannot establish signal handlers");
         process::exit(2);
     }
-    compare::ignore_sigpipe();
     compare::restore_default_sigchld();
 
     let code = run();
@@ -51,7 +50,7 @@ fn run() -> i32 {
     let parsed = opts::parse_args(&args);
 
     if parsed.show_help {
-        print_usage(&parsed.diff_program);
+        print_usage(&parsed.diff_command);
         return 0;
     }
 
@@ -62,15 +61,16 @@ fn run() -> i32 {
 
     compare::run(
         PROGRAM_NAME,
-        &parsed.diff_program,
+        &parsed.diff_command,
         &parsed.diff_args,
         &parsed.operands,
     )
 }
 
 /// Print usage text to stdout.
-fn print_usage(diff_program: &OsStr) {
-    let diff_display = diff_program.to_string_lossy();
+fn print_usage(diff_command: &ScriptCommand) {
+    let diff_text = diff_command.text();
+    let diff_display = diff_text.to_string_lossy();
     println!(
         "Usage: xzdiff [OPTION]... FILE1 [FILE2]\n\
 Compare FILE1 to FILE2, using their uncompressed contents if they are\n\

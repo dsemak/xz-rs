@@ -16,7 +16,7 @@ use std::process::{self, Command, Stdio};
 
 use xz_cli::{
     caught_signal, exit_if_signaled, exit_if_terminated_by_signal, inherit_ignored_sigpipe,
-    install_signal_handlers, shell_exit_status, xz_program, AbortOnSignal, IoErrorNoCode,
+    install_signal_handlers, shell_exit_status, xz_command, AbortOnSignal, IoErrorNoCode,
 };
 
 const PROGRAM_NAME: &str = "xzmore";
@@ -75,6 +75,11 @@ fn run() -> Result<i32, String> {
     }
 
     if parsed.files.is_empty() {
+        // Like upstream, don't wait for input typed on a terminal, but show how to use it.
+        if io::stdin().is_terminal() {
+            print_usage();
+            return Ok(1);
+        }
         return page(&parsed, None);
     }
 
@@ -139,7 +144,7 @@ fn page_files(parsed: &opts::ParsedArgs, files: &[PathBuf]) -> Result<i32, Strin
 /// Shows the decompressed contents of `file`, or of standard input if it is `None`, in the
 /// pager.
 ///
-/// Like the `xz -cdfqQ | eval "$PAGER"` pipeline of upstream, the output of [`xz_program`] is
+/// Like the `xz -cdfqQ | eval "$PAGER"` pipeline of upstream, the output of [`xz_command`] is
 /// piped into the pager, which shows the data as it is decompressed. The pager is run as a
 /// shell command (see [`shell_command`]), so that `PAGER` may hold arguments. Like the shell
 /// does, the pager is run even if `xz` cannot be started, which is reported, and the exit
@@ -151,11 +156,7 @@ fn page_files(parsed: &opts::ParsedArgs, files: &[PathBuf]) -> Result<i32, Strin
 /// Returns the exit code of the pager like the shell reports it. This process is terminated
 /// by the signal that terminated the pager.
 fn page(parsed: &opts::ParsedArgs, file: Option<&Path>) -> Result<i32, String> {
-    let program = xz_program();
-    let mut xz = Command::new(&program);
-    // Like the `xz` that upstream runs from `PATH`, it prefixes its messages with `xz`.
-    #[cfg(unix)]
-    std::os::unix::process::CommandExt::arg0(&mut xz, "xz");
+    let mut xz = xz_command();
     xz.args(["--format=auto", "-cdfqQ"]);
     if let Some(file) = file {
         xz.arg("--").arg(file);
@@ -167,7 +168,7 @@ fn page(parsed: &opts::ParsedArgs, file: Option<&Path>) -> Result<i32, String> {
         Err(err) => {
             eprintln!(
                 "{PROGRAM_NAME}: {}: {}",
-                program.display(),
+                xz.get_program().to_string_lossy(),
                 IoErrorNoCode::new(err)
             );
             None

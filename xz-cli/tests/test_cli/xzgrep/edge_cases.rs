@@ -26,16 +26,34 @@ add_test!(missing_compressed_file_yields_exit_2, async {
     assert!(out.status.code() == Some(2));
 });
 
-// `-` cannot be combined with other files.
-add_test!(dash_with_other_files_is_error, async {
-    let mut fixture = Fixture::with_file("a.txt", b"foo\n");
+// Like upstream, `-` may be combined with other files and given more than once: each one is
+// decompressed from what is left of standard input, so the second one is empty. The name
+// that `grep` gives standard input is translated by GNU grep, hence the C locale.
+add_test!(dash_with_other_files_matches_upstream, async {
+    let (mut fixture, _, xz) = sample_fixture().await;
+    let compressed = std::fs::read(&xz).unwrap();
 
-    let out = fixture.run_cargo("xz", &[&fixture.path("a.txt")]).await;
-    assert!(out.status.success());
+    let out = fixture
+        .run_cargo_like_upstream_with_env(
+            "xzgrep",
+            &["two", "-", &xz],
+            &compressed,
+            &[("LC_ALL", "C")],
+        )
+        .await;
+    assert_eq!(out.status.code(), Some(0), "{}", out.stderr);
+    assert_eq!(out.stdout, format!("(standard input):two\n{xz}:two\n"));
 
-    let a_xz = fixture.compressed_path("a.txt");
-    let out = fixture.run_cargo("xzgrep", &["foo", "-", &a_xz]).await;
-    assert!(out.status.code() == Some(2));
+    let out = fixture
+        .run_cargo_like_upstream_with_env(
+            "xzgrep",
+            &["-c", "two", "-", "-"],
+            &compressed,
+            &[("LC_ALL", "C")],
+        )
+        .await;
+    assert_eq!(out.status.code(), Some(0), "{}", out.stderr);
+    assert_eq!(out.stdout, "(standard input):1\n(standard input):0\n");
 });
 
 // An error with one file is reported with the file name, and the remaining files are still

@@ -10,6 +10,8 @@ use std::ffi::{OsStr, OsString};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
+use xz_cli::ScriptCommand;
+
 /// Short options that don't take an argument and can be followed by other options in the
 /// same command-line argument (e.g. `-in`). Digits are an alias for `-C` in GNU `grep`.
 const CLUSTERABLE_SHORT_OPTIONS: &[u8] = b"0123456789abcdEFGhHiIKlLnoPqrRsTuUvVwxyzZ";
@@ -31,7 +33,7 @@ const UNSUPPORTED_LONG_OPTION_PREFIXES: &[&str] = &["--di", "--exc", "--inc", "-
 /// Environment variables that affect argument handling.
 #[derive(Debug, Clone, Default)]
 pub struct Environment {
-    /// Value of `GREP`: the `grep` command to run, possibly with arguments.
+    /// Value of `GREP`: the shell command that runs `grep`.
     pub grep: Option<OsString>,
     /// Whether `POSIXLY_CORRECT` is set, which ends option parsing at the first operand.
     pub posixly_correct: bool,
@@ -55,11 +57,9 @@ pub struct ParsedArgs {
     pub program_name: OsString,
     /// Name of the wrapper mode (`xzgrep`, `xzegrep` or `xzfgrep`), used in the version text.
     pub invoked_as: OsString,
-    /// `grep` binary to execute: the first word of `GREP` if set, `grep` otherwise.
-    pub grep_program: OsString,
-    /// Arguments that are part of the `grep` command: the other words of `GREP` if set,
-    /// otherwise `-E`/`-F` for `xzegrep`/`xzfgrep`.
-    pub grep_base_args: Vec<OsString>,
+    /// The `grep` command: `GREP` if it is set and not empty, otherwise `grep`, with `-E` or
+    /// `-F` for `xzegrep` or `xzfgrep`.
+    pub grep: ScriptCommand,
     /// Options and pattern specification forwarded to the underlying `grep` invocation.
     pub grep_args: Vec<OsString>,
     /// FILE operands as provided by the user (may be empty, meaning stdin).
@@ -94,20 +94,12 @@ pub fn parse_args(
     environment: &Environment,
 ) -> Result<ParsedArgs, String> {
     let program_name = basename(argv0);
-    let (default_grep_args, invoked_as) = wrapper_mode_from_argv0(&program_name);
-
-    // Like `${GREP:-grep}`, an empty `GREP` selects the default.
-    let grep_words = environment.grep.as_deref().map(split_words);
-    let (grep_program, grep_base_args) = match grep_words.as_deref() {
-        Some([program, args @ ..]) => (program.clone(), args.to_vec()),
-        _ => (OsString::from("grep"), default_grep_args),
-    };
+    let (default_grep, invoked_as) = wrapper_mode_from_argv0(&program_name);
 
     let mut parsed = ParsedArgs {
         program_name,
         invoked_as,
-        grep_program,
-        grep_base_args,
+        grep: ScriptCommand::from_env(environment.grep.clone(), default_grep),
         grep_args: Vec::new(),
         files: Vec::new(),
         show_help: false,
@@ -219,18 +211,18 @@ fn basename(path: &OsStr) -> OsString {
 
 /// Determine wrapper mode based on the executable name.
 ///
-/// Returns the arguments to pass to the default `grep` and the name of the mode.
-fn wrapper_mode_from_argv0(invoked_as: &OsStr) -> (Vec<OsString>, OsString) {
+/// Returns the default `grep` command and the name of the mode.
+fn wrapper_mode_from_argv0(invoked_as: &OsStr) -> (&'static [&'static str], OsString) {
     // Match upstream `xzgrep` behavior: if invoked as xzegrep/xzfgrep,
     // prefer the corresponding grep mode.
     let name = invoked_as.to_string_lossy();
     if name.contains("egrep") {
-        return (vec![OsString::from("-E")], OsString::from("xzegrep"));
+        return (&["grep", "-E"], OsString::from("xzegrep"));
     }
     if name.contains("fgrep") {
-        return (vec![OsString::from("-F")], OsString::from("xzfgrep"));
+        return (&["grep", "-F"], OsString::from("xzfgrep"));
     }
-    (Vec::new(), OsString::from("xzgrep"))
+    (&["grep"], OsString::from("xzgrep"))
 }
 
 /// Returns where to split an argument holding more than one short option of which the first
@@ -280,27 +272,6 @@ fn is_unsupported_option(bytes: &[u8], text: &str) -> bool {
 /// Returns `true` if `text` is `long` or an abbreviation of it at least `min_len` bytes long.
 fn is_long_option_abbreviation(text: &str, long: &str, min_len: usize) -> bool {
     text.len() >= min_len && long.starts_with(text)
-}
-
-/// Splits `value` into words separated by spaces, tabs and newlines, like the shell splits
-/// an unquoted variable expansion with the default `IFS`.
-fn split_words(value: &OsStr) -> Vec<OsString> {
-    let bytes = value.as_encoded_bytes();
-    let mut words = Vec::new();
-    let mut start = 0;
-    for end in bytes
-        .iter()
-        .enumerate()
-        .filter(|(_, b)| matches!(b, b' ' | b'\t' | b'\n'))
-        .map(|(i, _)| i)
-        .chain(std::iter::once(bytes.len()))
-    {
-        if end > start {
-            words.push(ascii_bounded_slice(value, start..end).to_os_string());
-        }
-        start = end + 1;
-    }
-    words
 }
 
 /// Returns the part of `s` in the byte `range` of its encoded bytes.
@@ -472,26 +443,27 @@ mod tests {
         assert_eq!(parsed.grep_args, os(&["-e", "pat"]));
     }
 
-    /// Invoking as `xzegrep` should inject `-E` unless `GREP` is set.
+    /// Invoking as `xzegrep` should inject `-E` unless `GREP` is set and not empty, which is
+    /// kept as it is for the shell.
     #[test]
     fn parse_args_detects_xzegrep_mode() {
         let args = os(&["p"]);
-        let parsed = parse_args(
-            OsStr::new("/usr/bin/xzegrep"),
-            &args,
-            &Environment::default(),
-        )
-        .unwrap();
-        assert_eq!(parsed.invoked_as, OsString::from("xzegrep"));
-        assert_eq!(parsed.grep_program, OsString::from("grep"));
-        assert_eq!(parsed.grep_base_args, os(&["-E"]));
-
-        let environment = Environment {
-            grep: Some(OsString::from(" ggrep\t-i  -w\n")),
-            ..Environment::default()
+        let parse_with_grep = |grep: Option<&str>| {
+            let environment = Environment {
+                grep: grep.map(OsString::from),
+                ..Environment::default()
+            };
+            parse_args(OsStr::new("/usr/bin/xzegrep"), &args, &environment).unwrap()
         };
-        let parsed = parse_args(OsStr::new("/usr/bin/xzegrep"), &args, &environment).unwrap();
-        assert_eq!(parsed.grep_program, OsString::from("ggrep"));
-        assert_eq!(parsed.grep_base_args, os(&["-i", "-w"]));
+
+        let parsed = parse_with_grep(None);
+        assert_eq!(parsed.invoked_as, OsString::from("xzegrep"));
+        assert_eq!(parsed.grep, ScriptCommand::Default(&["grep", "-E"]));
+        let parsed = parse_with_grep(Some(""));
+        assert_eq!(parsed.grep, ScriptCommand::Default(&["grep", "-E"]));
+
+        let grep = " ggrep\t-e  'a b'\n";
+        let parsed = parse_with_grep(Some(grep));
+        assert_eq!(parsed.grep, ScriptCommand::Shell(OsString::from(grep)));
     }
 }

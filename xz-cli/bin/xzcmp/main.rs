@@ -5,10 +5,10 @@
 //! of the decompressed content, similar to 'cmp' for regular files.
 
 use std::env;
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsString;
 use std::process;
 
-use xz_cli::{caught_signal, install_signal_handlers};
+use xz_cli::{caught_signal, install_signal_handlers, ScriptCommand};
 
 const PROGRAM_NAME: &str = "xzcmp";
 
@@ -21,7 +21,6 @@ fn main() {
         eprintln!("{PROGRAM_NAME}: Cannot establish signal handlers");
         process::exit(2);
     }
-    compare::ignore_sigpipe();
     compare::restore_default_sigchld();
 
     let code = run();
@@ -53,7 +52,7 @@ fn run() -> i32 {
     let parsed = opts::parse_args(&args);
 
     if parsed.show_help {
-        print_usage(&parsed.cmp_program);
+        print_usage(&parsed.cmp_command);
         return 0;
     }
 
@@ -64,15 +63,16 @@ fn run() -> i32 {
 
     compare::run(
         PROGRAM_NAME,
-        &parsed.cmp_program,
+        &parsed.cmp_command,
         &parsed.cmp_args,
         &parsed.operands,
     )
 }
 
 /// Print usage text to stdout.
-fn print_usage(cmp_program: &OsStr) {
-    let cmp_display = cmp_program.to_string_lossy();
+fn print_usage(cmp_command: &ScriptCommand) {
+    let cmp_text = cmp_command.text();
+    let cmp_display = cmp_text.to_string_lossy();
     println!(
         "Usage: xzcmp [OPTION]... FILE1 [FILE2]\n\
 Compare FILE1 to FILE2, using their uncompressed contents if they are\n\

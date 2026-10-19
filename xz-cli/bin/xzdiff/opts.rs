@@ -4,11 +4,13 @@ use std::env;
 use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
 
+use xz_cli::ScriptCommand;
+
 /// Parsed command-line arguments for `xzdiff`.
 #[derive(Debug, Clone)]
 pub struct ParsedArgs {
-    /// `diff` binary to execute (defaults to `diff`, can be overridden via `DIFF`).
-    pub diff_program: OsString,
+    /// The `diff` command: `DIFF` if it is set and not empty, otherwise `diff`.
+    pub diff_command: ScriptCommand,
     /// Options forwarded to the underlying `diff` invocation.
     pub diff_args: Vec<OsString>,
     /// FILE1 [FILE2] operands as provided by the user.
@@ -24,7 +26,7 @@ pub struct ParsedArgs {
 /// This intentionally does *not* validate options: unknown flags are forwarded to `diff`
 /// to match upstream behavior.
 pub fn parse_args(args: &[OsString]) -> ParsedArgs {
-    let diff_program = env::var_os("DIFF").unwrap_or_else(|| OsString::from("diff"));
+    let diff_command = ScriptCommand::from_env(env::var_os("DIFF"), &["diff"]);
 
     let mut diff_args = Vec::new();
     let mut operands = Vec::new();
@@ -66,7 +68,7 @@ pub fn parse_args(args: &[OsString]) -> ParsedArgs {
     }
 
     ParsedArgs {
-        diff_program,
+        diff_command,
         diff_args,
         operands,
         show_help,

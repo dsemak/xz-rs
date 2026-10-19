@@ -32,20 +32,20 @@ pub use error::{
 };
 pub use filters::{filters_help, FilterChains};
 pub use io::{
-    generate_output_filename, open_input, open_input_file, open_output, validate_suffix,
-    write_stdout,
+    generate_output_filename, open_input_file, open_output, validate_suffix, write_stdout,
 };
 pub use operations::{check_compression_settings, compress_file, decompress_file};
 pub use process::{process_file, run_cli, run_cli_with_listed_files, ListedFiles};
 pub use signals::{
     caught_signal, exit_if_signaled, exit_if_terminated_by_signal, inherit_ignored_sigpipe,
-    install_signal_handlers, io_aborted, restore_default_sigpipe, shell_exit_status,
-    sigpipe_exit_status, AbortOnSignal,
+    install_signal_handlers, restore_default_sigpipe, shell_exit_status, sigpipe_exit_status,
+    AbortOnSignal,
 };
 pub use terminal::check_compressed_output;
 pub use utils::argfiles;
 pub use utils::nonprint::init_locale;
 pub use utils::progname::progname;
-pub use utils::xz_program::xz_program;
+pub use utils::script_command::ScriptCommand;
+pub use utils::xz_program::{xz_command, xz_program};
 pub use xz_args::Invocation;
 pub use xz_main::xz_main;

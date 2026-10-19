@@ -4,11 +4,13 @@ use std::env;
 use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
 
+use xz_cli::ScriptCommand;
+
 /// Parsed command-line arguments for `xzcmp`.
 #[derive(Debug, Clone)]
 pub struct ParsedArgs {
-    /// `cmp` binary to execute (defaults to `cmp`, can be overridden via `CMP`).
-    pub cmp_program: OsString,
+    /// The `cmp` command: `CMP` if it is set and not empty, otherwise `cmp`.
+    pub cmp_command: ScriptCommand,
     /// Options forwarded to the underlying `cmp` invocation.
     pub cmp_args: Vec<OsString>,
     /// FILE1 [FILE2] operands as provided by the user.
@@ -24,7 +26,7 @@ pub struct ParsedArgs {
 /// This intentionally does *not* validate options: unknown flags are forwarded to `cmp`
 /// to match upstream behavior.
 pub fn parse_args(args: &[OsString]) -> ParsedArgs {
-    let cmp_program = env::var_os("CMP").unwrap_or_else(|| OsString::from("cmp"));
+    let cmp_command = ScriptCommand::from_env(env::var_os("CMP"), &["cmp"]);
 
     let mut cmp_args = Vec::new();
     let mut operands = Vec::new();
@@ -66,7 +68,7 @@ pub fn parse_args(args: &[OsString]) -> ParsedArgs {
     }
 
     ParsedArgs {
-        cmp_program,
+        cmp_command,
         cmp_args,
         operands,
         show_help,

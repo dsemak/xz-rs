@@ -194,44 +194,6 @@ fn strip_name_suffix<'a>(name: &'a OsStr, suffix: &str) -> Option<&'a OsStr> {
     matches.then(|| unsafe { OsStr::from_encoded_bytes_unchecked(&bytes[..stem_len]) })
 }
 
-/// Opens an input reader for the given path, or stdin if path is empty.
-///
-/// # Parameters
-///
-/// * `path` - Path to the input file, `"-"` for stdin, or empty string for stdin
-///
-/// # Returns
-///
-/// A trait object implementing [`io::Read`] that wraps either:
-///
-/// - A buffered file reader for non-empty paths
-/// - A buffered stdin reader for empty paths
-///
-/// Reading fails once a signal that aborts the operation has been caught (see
-/// [`crate::install_signal_handlers`]).
-///
-/// # Errors
-///
-/// Returns an error if the file cannot be opened.
-pub fn open_input(path: &Path) -> Result<Box<dyn io::Read>> {
-    let path = (!path.as_os_str().is_empty() && path != Path::new("-")).then_some(path);
-
-    let Some(path) = path else {
-        return Ok(open_stdin());
-    };
-
-    let file = File::open(path).map_err(|source| {
-        DiagnosticCause::from(Error::OpenInput {
-            source: IoErrorNoCode::new(source),
-        })
-    })?;
-
-    Ok(Box::new(io::BufReader::with_capacity(
-        DEFAULT_BUFFER_SIZE,
-        AbortOnSignal::new(file),
-    )))
-}
-
 /// Returns a buffered reader of stdin, which may be in non-blocking mode (see
 /// [`NonblockingMode`]).
 ///

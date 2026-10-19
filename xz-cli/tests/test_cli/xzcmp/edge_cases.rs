@@ -151,28 +151,40 @@ add_test!(compressed_file_is_compared_to_standard_input, async {
 });
 
 // Like a shell, a cmp program that cannot be found is reported with exit status 127, also
-// while files are being decompressed for it.
+// while files are being decompressed for it. The default `cmp` is reported with the name of
+// the tool, and a `CMP` command by the shell that runs it, like upstream does with `eval`.
 add_test!(missing_cmp_program_exits_with_127, async {
     let mut fixture = Fixture::with_files(&["a", "b"], &[b"a\n", b"b\n"]);
     let (a, b) = (fixture.path("a"), fixture.path("b"));
     let (a_xz, b_xz) = (fixture.path("a.xz"), fixture.path("b.xz"));
     write_xz(&mut fixture, &a_xz, b"a\n").await;
     write_xz(&mut fixture, &b_xz, b"b\n").await;
+    let empty_dir = fixture.path("empty");
+    std::fs::create_dir(&empty_dir).unwrap();
 
-    for (program, message) in [
-        ("xz-rs-no-such-cmp", "command not found"),
-        ("/nonexistent/cmp", "No such file or directory"),
-    ] {
-        for args in [[&a, &b], [&a_xz, &b], [&a_xz, &b_xz]] {
-            let args = [args[0].as_str(), args[1].as_str()];
+    for args in [[&a, &b], [&a_xz, &b], [&a_xz, &b_xz]] {
+        let args = [args[0].as_str(), args[1].as_str()];
+        let out = fixture
+            .run_with_stdin_raw_env(
+                BinaryType::cargo("xzcmp"),
+                &args,
+                b"",
+                &[("PATH", &empty_dir)],
+            )
+            .await;
+        assert_eq!(out.status.code(), Some(127), "{args:?}: {}", out.stderr);
+        assert_eq!(out.stderr, "xzcmp: cmp: command not found\n", "{args:?}");
+
+        #[cfg(unix)]
+        for program in ["xz-rs-no-such-cmp", "/nonexistent/cmp"] {
             let out = fixture
                 .run_with_stdin_raw_env(BinaryType::cargo("xzcmp"), &args, b"", &[("CMP", program)])
                 .await;
             assert_eq!(out.status.code(), Some(127), "{args:?}: {}", out.stderr);
-            assert_eq!(
-                out.stderr,
-                format!("xzcmp: {program}: {message}\n"),
-                "{args:?}"
+            assert!(
+                out.stderr.starts_with("sh: ") && out.stderr.contains(program),
+                "{args:?}: {}",
+                out.stderr
             );
         }
     }
