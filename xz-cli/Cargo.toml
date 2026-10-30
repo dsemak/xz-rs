@@ -117,7 +117,6 @@ name = "xzmore"
 path = "bin/xzmore/main.rs"
 
 [dependencies]
-clap = { version = "4.0", features = ["derive", "color"] }
 libc = "0.2"
 thiserror = "2.0"
 tempfile = "3.8"

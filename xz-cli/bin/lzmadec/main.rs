@@ -16,9 +16,7 @@ use xz_core::config::DecodeMode;
 const LZMADEC: Tool = Tool {
     name: "lzmadec",
     format: DecodeMode::Lzma,
-    about: "Small .lzma decompressor",
-    long_about: "lzmadec is identical to xzdec except that lzmadec supports .lzma files instead \
-                 of .xz files.",
+    format_name: "lzma",
 };
 
 fn main() {

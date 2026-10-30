@@ -13,10 +13,7 @@ use xz_core::config::DecodeMode;
 const XZDEC: Tool = Tool {
     name: "xzdec",
     format: DecodeMode::Xz,
-    about: "Small .xz decompressor",
-    long_about: "xzdec is a liblzma-based decompression-only tool for .xz (and only .xz) files. \
-                 xzdec is intended to work as a drop-in replacement for xz(1) in the most common \
-                 situations where a script has been written to use xz --decompress --stdout.",
+    format_name: "xz",
 };
 
 fn main() {

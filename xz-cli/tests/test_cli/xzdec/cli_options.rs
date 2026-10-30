@@ -1,6 +1,35 @@
+use xz_core::LiblzmaVersion;
+
 use crate::add_test;
-use crate::common::{generate_random_data, generated_text, BinaryType, Fixture};
+use crate::common::{generate_random_data, generated_text, Fixture};
+use crate::xz::options::getopt;
 use crate::KB;
+
+/// Text of `xzdec --help` when it is invoked as `xzdec`, like that of upstream without the
+/// addresses for reporting bugs and of the home page of XZ Utils.
+const HELP: &str = "\
+Usage: xzdec [OPTION]... [FILE]...
+Decompress files in the .xz format to standard output.
+
+  -d, --decompress   (ignored, only decompression is supported)
+  -k, --keep         (ignored, files are never deleted)
+  -c, --stdout       (ignored, output is always written to standard output)
+  -q, --quiet        specify *twice* to suppress errors
+  -Q, --no-warn      (ignored, the exit status 2 is never used)
+  -h, --help         display this help and exit
+  -V, --version      display the version number and exit
+
+With no FILE, or when FILE is -, read standard input.
+";
+
+/// Returns a fixture with the file `a.xz`, the compressed [`generated_text`].
+async fn fixture_with_xz_file() -> Fixture {
+    let mut fixture = Fixture::with_file("a", &generated_text());
+    let a = fixture.path("a");
+    let output = fixture.run_cargo("xz", &["-T1", &a]).await;
+    assert!(output.status.success(), "{}", output.stderr);
+    fixture
+}
 
 // Test xzdec with files compressed at different levels
 add_test!(different_compression_levels, async {
@@ -87,24 +116,6 @@ add_test!(minimal_options, async {
     assert!(output.stdout_raw == data);
 });
 
-// Test xzdec with --help (if supported)
-add_test!(help_option, async {
-    let mut fixture = Fixture::with_file("dummy.txt", b"dummy");
-
-    // Try --help
-    let output = fixture.run_cargo("xzdec", &["--help"]).await;
-    assert!(output.status.success());
-});
-
-// Test xzdec with --version (if supported)
-add_test!(version_option, async {
-    let mut fixture = Fixture::with_file("dummy.txt", b"dummy");
-
-    // Try --version
-    let output = fixture.run_cargo("xzdec", &["--version"]).await;
-    assert!(output.status.success());
-});
-
 // Test xzdec with no arguments (reads from stdin, should fail with empty input)
 add_test!(no_arguments, async {
     let mut fixture = Fixture::with_file("dummy.txt", b"dummy");
@@ -135,31 +146,144 @@ add_test!(memory_limited_compression, async {
     assert!(output.stdout_raw == data);
 });
 
-// Test that the memory usage limit, which upstream xzdec doesn't support, is parsed like in
-// upstream xz, including percentages and `max`.
-add_test!(memlimit_is_parsed_like_xz, async {
-    let data = generated_text();
-    let mut fixture = Fixture::with_file("input", b"");
-    let compressed = fixture
-        .run_with_stdin_raw(BinaryType::cargo("xz"), &["-T1", "-c"], &data)
-        .await
-        .stdout_raw;
+// Test that, like upstream, `-h` and `-V` print the same texts as their long options, which
+// may be abbreviated, and that the first of them wins without parsing the rest.
+add_test!(help_and_version_like_upstream, async {
+    let mut fixture = Fixture::with_files(&[], &[]);
 
-    for limit in ["50%", "max", "1Gi"] {
-        let output = fixture
-            .run_with_stdin_raw(BinaryType::cargo("xzdec"), &["-M", limit], &compressed)
-            .await;
-        assert!(output.status.success(), "{limit}: {}", output.stderr);
-        assert!(output.stdout_raw == data, "{limit}");
+    for args in [
+        &["-h"][..],
+        &["--help"],
+        &["--he"],
+        &["-qq", "-h", "-x"],
+        &["nope", "--h", "-V"],
+    ] {
+        let output = fixture.run_cargo("xzdec", args).await;
+        assert!(output.status.success(), "{args:?}: {}", output.stderr);
+        assert_eq!(output.stdout, HELP, "{args:?}");
+        assert_eq!(output.stderr, "", "{args:?}");
     }
 
+    let version = format!(
+        "xzdec (xz-rs) {}\nliblzma {LiblzmaVersion}\n",
+        env!("CARGO_PKG_VERSION")
+    );
+    for args in [&["-V"][..], &["--version"], &["--vers"], &["-Vh"]] {
+        let output = fixture.run_cargo("xzdec", args).await;
+        assert!(output.status.success(), "{args:?}: {}", output.stderr);
+        assert_eq!(output.stdout, version, "{args:?}");
+        assert_eq!(output.stderr, "", "{args:?}");
+    }
+});
+
+// Test that, like upstream, the options of xz that xzdec lacks, including the memory usage
+// limit, and arguments of options are reported like `getopt_long()` does, even after `-qq`.
+add_test!(invalid_options_like_upstream, async {
+    let mut fixture = fixture_with_xz_file().await;
+    let a = fixture.compressed_path("a");
+
+    for (args, bsd, gnu) in [
+        (&["-x"][..], "invalid option -- x", "invalid option -- 'x'"),
+        (&["-T4"], "invalid option -- T", "invalid option -- 'T'"),
+        (
+            &["-qq", "-v"],
+            "invalid option -- v",
+            "invalid option -- 'v'",
+        ),
+        (
+            &["-x", "-h"],
+            "invalid option -- x",
+            "invalid option -- 'x'",
+        ),
+        (&["-M1MiB"], "invalid option -- M", "invalid option -- 'M'"),
+        (
+            &["--memlimit=1MiB"],
+            "unrecognized option `--memlimit=1MiB'",
+            "unrecognized option '--memlimit=1MiB'",
+        ),
+        (
+            &["--memory", "1MiB"],
+            "unrecognized option `--memory'",
+            "unrecognized option '--memory'",
+        ),
+        (
+            &["--verbose"],
+            "unrecognized option `--verbose'",
+            "unrecognized option '--verbose'",
+        ),
+        (
+            &["--help=x"],
+            "option `--help' doesn't allow an argument",
+            "option '--help' doesn't allow an argument",
+        ),
+        (
+            &["--kee=1"],
+            "option `--kee' doesn't allow an argument",
+            "option '--keep' doesn't allow an argument",
+        ),
+        (&[&a, "-x"], "invalid option -- x", "invalid option -- 'x'"),
+    ] {
+        let output = fixture.run_cargo_like_upstream("xzdec", args, b"").await;
+        assert_eq!(output.status.code(), Some(1), "{args:?}");
+        assert!(output.stdout_raw.is_empty(), "{args:?}");
+        assert_eq!(output.stderr, getopt("xzdec", bsd, gnu), "{args:?}");
+    }
+});
+
+// Test that, like upstream, the options of xz that xzdec ignores are accepted abbreviated.
+add_test!(ignored_options_may_be_abbreviated, async {
+    let mut fixture = fixture_with_xz_file().await;
+    let a = fixture.compressed_path("a");
+
     let output = fixture
-        .run_with_stdin_raw(BinaryType::cargo("xzdec"), &["-M", "bogus"], &compressed)
+        .run_cargo_like_upstream(
+            "xzdec",
+            &[
+                "--decomp", "--st", "--to", "--un", "--k", "--no", "--qu", "-dkcQ", &a,
+            ],
+            b"",
+        )
+        .await;
+    assert!(output.status.success(), "{}", output.stderr);
+    assert!(output.stdout_raw == generated_text());
+});
+
+// Test that, like upstream, the options end at `--`, or at the first file if
+// `POSIXLY_CORRECT` is set, so that the files are decompressed until one can't be opened.
+add_test!(options_end_like_upstream, async {
+    let mut fixture = fixture_with_xz_file().await;
+    let a = fixture.compressed_path("a");
+
+    let output = fixture
+        .run_cargo_like_upstream_with_env(
+            "xzdec",
+            &[&a, "-d", &a],
+            b"",
+            &[("POSIXLY_CORRECT", "1")],
+        )
+        .await;
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout_raw == generated_text());
+    assert_eq!(output.stderr, "xzdec: -d: No such file or directory\n");
+
+    let output = fixture
+        .run_cargo_like_upstream("xzdec", &["--", "-h"], b"")
         .await;
     assert_eq!(output.status.code(), Some(1));
     assert!(output.stdout_raw.is_empty());
-    assert_eq!(
-        output.stderr,
-        "xzdec: bogus: Value is not a non-negative decimal integer\n"
-    );
+    assert_eq!(output.stderr, "xzdec: -h: No such file or directory\n");
+});
+
+// Test that, like upstream, a file with an empty name fails to be opened instead of being
+// skipped like with xz.
+add_test!(empty_filename_like_upstream, async {
+    let mut fixture = fixture_with_xz_file().await;
+    let a = fixture.compressed_path("a");
+
+    let output = fixture
+        .run_cargo_like_upstream("xzdec", &[&a, "", &a], b"")
+        .await;
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout_raw == generated_text());
+    assert_eq!(output.stderr, "xzdec: : No such file or directory\n");
 });

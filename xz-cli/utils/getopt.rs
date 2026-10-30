@@ -18,6 +18,7 @@
 
 use std::ffi::{OsStr, OsString};
 use std::fmt;
+use std::io::{self, Write};
 
 /// Whether an option takes an argument.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -160,6 +161,23 @@ impl Error {
         } else {
             message
         }
+    }
+
+    /// Prints the error to stderr like `getopt_long()` of the platform does, for the program
+    /// named `program` in its other messages (see [`program_name`]).
+    ///
+    /// Like `getopt_long()`, the names in the message are printed as given, even if they
+    /// aren't valid UTF-8, after the name it uses for the program. A failure to report the
+    /// error can't be reported.
+    pub(crate) fn report(&self, program: &str) {
+        let message = [
+            &program_name(program),
+            b": ".as_slice(),
+            &self.message(),
+            b"\n",
+        ]
+        .concat();
+        let _ = io::stderr().write_all(&message);
     }
 
     /// Returns the message of the BSD C library, which quotes names in `` `...' `` and names

@@ -49,7 +49,7 @@ pub(super) const BSD_GETOPT: bool = cfg!(any(
 
 /// Returns the message of `getopt_long()` of the platform prefixed with `program`: `bsd` on
 /// macOS and the BSDs, whose C library upstream uses there, and `gnu` elsewhere.
-pub(super) fn getopt(program: &str, bsd: &str, gnu: &str) -> String {
+pub(crate) fn getopt(program: &str, bsd: &str, gnu: &str) -> String {
     let message = if BSD_GETOPT { bsd } else { gnu };
     format!("{program}: {message}\n")
 }

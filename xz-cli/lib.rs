@@ -18,6 +18,7 @@ mod terminal;
 mod utils;
 mod xz_args;
 mod xz_main;
+mod xzdec_args;
 
 #[cfg(test)]
 mod tests;
@@ -51,3 +52,4 @@ pub use utils::script_command::ScriptCommand;
 pub use utils::xz_program::{xz_command, xz_program};
 pub use xz_args::Invocation;
 pub use xz_main::xz_main;
+pub use xzdec_args::{parse_xzdec_args, XzdecArgs, XzdecCommand};

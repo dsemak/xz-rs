@@ -1,6 +1,5 @@
 //! Program of `xz` and of the programs that are `xz` under another name, like `unxz`.
 
-use std::io::{self, Write};
 use std::path::Path;
 use std::process;
 
@@ -18,7 +17,6 @@ use crate::signals::{
 };
 use crate::terminal::check_compressed_output;
 use crate::utils::argfiles::{NameList, Names};
-use crate::utils::getopt;
 use crate::utils::nonprint::init_locale;
 use crate::utils::progname::progname;
 use crate::xz_args::{parse_args, Exit, Invocation, XzArgs};
@@ -126,17 +124,7 @@ fn exit_early(program: &str, exit: Exit) -> ! {
         }
         Exit::Usage { error, quiet } => {
             if let Some(error) = error {
-                // Like `getopt_long()`, the names in the message are printed as given, even if
-                // they aren't valid UTF-8, after the name it uses for the program. A failure to
-                // report the error can't be reported.
-                let message = [
-                    &getopt::program_name(program),
-                    b": ".as_slice(),
-                    &error.message(),
-                    b"\n",
-                ]
-                .concat();
-                let _ = io::stderr().write_all(&message);
+                error.report(program);
             }
             if quiet == 0 {
                 eprintln!("{program}: Try '{program} --help' for more information.");

@@ -5,9 +5,8 @@ use std::path::PathBuf;
 use std::process;
 
 use xz_cli::{
-    format_diagnostic_for_stderr, format_option_error, init_locale, progname,
-    restore_default_sigpipe, run_cli, CliConfig, Diagnostic, DiagnosticCause, Error, ExitStatus,
-    IoErrorNoCode, Warning,
+    format_diagnostic_for_stderr, init_locale, progname, restore_default_sigpipe, run_cli,
+    CliConfig, Diagnostic, DiagnosticCause, Error, ExitStatus, IoErrorNoCode, Warning,
 };
 use xz_core::BackendError;
 
@@ -18,8 +17,9 @@ use crate::opts::{Tool, XzDecOpts};
 ///
 /// Upstream `xzdec` has no warnings: it doesn't ask liblzma to tell about integrity checks
 /// that it doesn't support, so Streams whose integrity check isn't verified aren't reported,
-/// and it fails to read a directory instead of skipping it. Read and write errors, corrupt
-/// data and unsupported options are worded differently from upstream `xz`.
+/// and it fails to read a directory and to open a file with an empty name instead of skipping
+/// them. Read and write errors, corrupt data and unsupported options are worded differently
+/// from upstream `xz`.
 fn upstream_diagnostic(diagnostic: Diagnostic) -> Option<Diagnostic> {
     let cause = match diagnostic.cause {
         DiagnosticCause::Error(Error::Decompression { message }) => Error::Decompression {
@@ -28,6 +28,9 @@ fn upstream_diagnostic(diagnostic: Diagnostic) -> Option<Diagnostic> {
         DiagnosticCause::Warning(Warning::UnsupportedCheck) => return None,
         DiagnosticCause::Warning(Warning::Directory) => Error::XzdecReadInput {
             source: IoErrorNoCode::new(is_a_directory()),
+        },
+        DiagnosticCause::Error(Error::EmptyFilename) => Error::OpenInput {
+            source: IoErrorNoCode::new(no_such_file()),
         },
         DiagnosticCause::Error(Error::ReadInput { source }) => Error::XzdecReadInput { source },
         DiagnosticCause::Error(Error::WriteCodedOutput { source }) => {
@@ -66,6 +69,20 @@ fn is_a_directory() -> io::Error {
     }
 }
 
+/// Returns the error that opening a file with an empty name fails with, which upstream
+/// `xzdec` reports.
+fn no_such_file() -> io::Error {
+    #[cfg(unix)]
+    {
+        io::Error::from_raw_os_error(libc::ENOENT)
+    }
+    // Elsewhere, raw OS error codes are not errno values, so the text is spelled out.
+    #[cfg(not(unix))]
+    {
+        io::Error::other("No such file or directory")
+    }
+}
+
 /// Decompresses the input files `files` to stdout, or stdin if `files` is empty, reporting
 /// the diagnostics the way upstream `xzdec` named `program` does.
 ///
@@ -99,18 +116,10 @@ pub fn run(tool: &Tool) {
     init_locale();
     // Like upstream, the messages are prefixed with the name the program is invoked with.
     let program = progname(tool.name);
-    let opts = XzDecOpts::parse_for(tool);
-    let config = match opts.config(tool.format) {
-        Ok(config) => config,
-        Err(err) => {
-            if opts.quiet < 2 {
-                eprintln!("{}", format_option_error(&program, &*err));
-            }
-            process::exit(1);
-        }
-    };
     // Like upstream, signals are not handled, so a closed pipe on stdout terminates the program.
     restore_default_sigpipe();
+    let opts = XzDecOpts::parse_for(tool, &program);
+    let config = opts.config(tool.format);
     // Like upstream, which exits as soon as it has reported an error, the files after the one
     // that failed are not decompressed.
     let files = opts.files();

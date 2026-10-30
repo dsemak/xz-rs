@@ -10,6 +10,6 @@ mod interop;
 mod invocation;
 mod list;
 mod memlimit;
-mod options;
+pub(crate) mod options;
 mod progress;
 mod vectors;

@@ -2,7 +2,7 @@
 
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
-use std::io::{self, IsTerminal, Read, Write};
+use std::io::{self, IsTerminal, Read};
 use std::process;
 
 use xz_core::{BackendError, Lzma1Properties, LZMA_ALONE_HEADER_SIZE};
@@ -73,17 +73,7 @@ pub fn lzmainfo_main() {
             out.finish(program, true);
         }
         Err(error) => {
-            // Like `getopt_long()`, the names in the message are printed as given, even if
-            // they aren't valid UTF-8, after the name it uses for the program. A failure to
-            // report the error can't be reported.
-            let message = [
-                &getopt::program_name(program),
-                b": ".as_slice(),
-                &error.message(),
-                b"\n",
-            ]
-            .concat();
-            let _ = io::stderr().write_all(&message);
+            error.report(program);
             process::exit(1);
         }
     };
