@@ -194,6 +194,42 @@ pub(crate) fn lzma_alone_decoder(memlimit: u64, stream: &mut Stream) -> Result<(
     result_from_lzma_ret(ret, ())
 }
 
+/// Decode the properties of the LZMA1 filter via `lzma_properties_decode`.
+pub(crate) fn lzma_lzma1_properties_decode(
+    props: &[u8; decoder::LZMA1_PROPERTIES_SIZE],
+) -> Result<decoder::Lzma1Properties> {
+    let mut filter = liblzma_sys::lzma_filter {
+        id: encoder::options::FilterType::Lzma1 as u64,
+        options: ptr::null_mut(),
+    };
+    // SAFETY: `filter` names the LZMA1 filter and `props` is valid for reads of its length.
+    // The options are allocated with the default allocator.
+    let ret = unsafe {
+        liblzma_sys::lzma_properties_decode(
+            ptr::from_mut(&mut filter),
+            ptr::null(),
+            props.as_ptr(),
+            props.len(),
+        )
+    };
+    result_from_lzma_ret(ret, ())?;
+    // SAFETY: On success, liblzma has set the options to an `lzma_options_lzma` allocated with
+    // the default allocator, which is `malloc`, so it is freed with `free` like upstream
+    // `lzmainfo` does (see `take_allocated_string`).
+    let properties = unsafe {
+        let options = filter.options.cast::<liblzma_sys::lzma_options_lzma>();
+        let properties = decoder::Lzma1Properties {
+            dict_size: (*options).dict_size,
+            lc: (*options).lc,
+            lp: (*options).lp,
+            pb: (*options).pb,
+        };
+        libc::free(filter.options);
+        properties
+    };
+    Ok(properties)
+}
+
 /// Populate `lzma_options_lzma` from an `xz(1)`-compatible preset via `lzma_lzma_preset`.
 pub(crate) fn lzma_lzma_preset(
     options: &mut liblzma_sys::lzma_options_lzma,

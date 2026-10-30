@@ -1007,8 +1007,8 @@ fn build_decompression_options(
     };
     let unknown_input_policy = if to_stdout && config.force {
         UnknownInputPolicy::Passthrough
-    } else if config.report_short_input_truncated {
-        UnknownInputPolicy::ErrorUnlessTruncated
+    } else if config.leave_format_to_decoder {
+        UnknownInputPolicy::Decode
     } else {
         UnknownInputPolicy::Error
     };

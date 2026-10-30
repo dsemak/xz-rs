@@ -12,7 +12,7 @@ use crate::config::{
 use crate::error::{BackendError, Error, Result};
 use crate::header::{
     is_decode_format_for_mode, read_decode_format_probe_prefix, InputFormat,
-    DECODE_FORMAT_PROBE_SIZE, LZIP_HEADER_MAGIC, XZ_STREAM_HEADER_SIZE,
+    DECODE_FORMAT_PROBE_SIZE, LZIP_HEADER_MAGIC,
 };
 use crate::io::read_retrying;
 #[cfg(feature = "async")]
@@ -90,9 +90,8 @@ impl DecompressionProbe {
     ///
     /// # Errors
     ///
-    /// Returns [`BackendError::FormatError`] for unrecognized input that isn't passed
-    /// through, or [`BackendError::BufError`] for input too short to be recognized under
-    /// [`UnknownInputPolicy::ErrorUnlessTruncated`].
+    /// Returns [`BackendError::FormatError`] for unrecognized input that is neither passed
+    /// through nor left to the decoder.
     pub fn check_format(&self) -> Result<()> {
         match self.rejection {
             Some(err) => Err(err.into()),
@@ -121,25 +120,21 @@ impl DecompressionProbe {
     /// Classifies the probe prefix like upstream `xz` does before initializing a decoder.
     ///
     /// Input that isn't in a format accepted by the decode mode (including empty input) is
-    /// either passed through unchanged or marked to be rejected by [`Self::check_format`],
-    /// depending on the unknown-input policy.
+    /// passed through unchanged, left to the decoder, or marked to be rejected by
+    /// [`Self::check_format`], depending on the unknown-input policy.
     fn classify(prefix: Vec<u8>, options: &DecompressionOptions) -> Self {
         if is_decode_format_for_mode(&prefix, options.mode()) {
             return Self::decoded(prefix);
         }
 
         match options.unknown_input_policy() {
+            UnknownInputPolicy::Decode => Self::decoded(prefix),
             UnknownInputPolicy::Passthrough => Self {
                 prefix,
                 status: DecompressionStatus::Passthrough,
                 rejection: None,
             },
-            UnknownInputPolicy::ErrorUnlessTruncated if prefix.len() < XZ_STREAM_HEADER_SIZE => {
-                Self::rejected(prefix, BackendError::BufError)
-            }
-            UnknownInputPolicy::Error | UnknownInputPolicy::ErrorUnlessTruncated => {
-                Self::rejected(prefix, BackendError::FormatError)
-            }
+            UnknownInputPolicy::Error => Self::rejected(prefix, BackendError::FormatError),
         }
     }
 

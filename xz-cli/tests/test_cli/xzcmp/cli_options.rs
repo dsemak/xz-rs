@@ -85,3 +85,23 @@ add_test!(cmp_env_is_run_by_the_shell_like_upstream, async {
         assert_eq!(out.stderr, "", "{command}");
     }
 });
+
+// Test that `lzcmp`, which upstream installs as a link to xzdiff that compares like xzcmp
+// when invoked by that name, is installed and compares like `cmp`.
+add_test!(lzcmp_compares_like_xzcmp, async {
+    let mut fixture = Fixture::with_files(&[], &[]);
+    let [a, b] = ["a.xz", "b.xz"].map(|f| fixture.path(f));
+    write_xz(&mut fixture, &a, b"same\nfirst\n").await;
+    write_xz(&mut fixture, &b, b"same\nsecond\n").await;
+
+    let out = fixture.run_cargo("lzcmp", &[&a, &a]).await;
+    assert_eq!(out.status.code(), Some(0), "{}", out.stderr);
+    assert_eq!(out.stdout, "");
+
+    let lzcmp = fixture.run_cargo("lzcmp", &["-s", &a, &b]).await;
+    let xzcmp = fixture.run_cargo("xzcmp", &["-s", &a, &b]).await;
+    assert_eq!(lzcmp.status.code(), Some(1), "{}", lzcmp.stderr);
+    assert!(lzcmp == xzcmp);
+    let lzcmp = fixture.run_cargo("lzcmp", &[&a, &b]).await;
+    assert!(lzcmp.stdout.contains("differ"), "{}", lzcmp.stdout);
+});

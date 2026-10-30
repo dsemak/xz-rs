@@ -1,4 +1,4 @@
-use super::run_xzless;
+use super::{run_lzless, run_xzless};
 use crate::add_test;
 use crate::common::Fixture;
 
@@ -228,3 +228,25 @@ mod fake_less {
         );
     }
 }
+
+// Test that `lzless`, which upstream installs as a link to xzless, is installed and is
+// xzless, which upstream prints the version of under that name too, and that it shows the
+// decompressed content of `.lzma` files.
+add_test!(lzless_is_xzless, async {
+    let mut fixture = Fixture::with_file("a", b"line one\nline two\n");
+
+    let lzless = fixture.run_cargo("lzless", &["--version"]).await;
+    let xzless = fixture.run_cargo("xzless", &["--version"]).await;
+    assert!(lzless.status.success(), "{}", lzless.stderr);
+    assert!(lzless.stdout.starts_with("xzless "), "{}", lzless.stdout);
+    assert!(lzless == xzless);
+
+    let out = fixture.run_cargo("lzma", &["-k", &fixture.path("a")]).await;
+    assert!(out.status.success(), "{}", out.stderr);
+    let file = fixture.lzma_path("a");
+    let Some(out) = run_lzless(&mut fixture, &[&file]).await else {
+        return;
+    };
+    assert_eq!(out.status.code(), Some(0), "{}", out.stderr);
+    assert!(out.stdout_raw == b"line one\nline two\n");
+});

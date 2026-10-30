@@ -326,7 +326,7 @@ mod tests {
 
     use tokio::io::ReadBuf;
 
-    use crate::config::{DecodeMode, DecompressionStatus, UnknownInputPolicy};
+    use crate::config::{DecodeMode, DecompressionStatus, EncodeFormat, UnknownInputPolicy};
     use crate::error::{BackendError, Error};
     use crate::io::tests::InterruptingReader;
     use crate::options::{
@@ -1179,15 +1179,58 @@ mod tests {
         assert!(output.is_empty());
     });
 
-    // Test that unknown input too short for an `.xz` stream header is reported as truncated
-    // under the `ErrorUnlessTruncated` policy, and longer unknown input as unrecognized.
-    async_test!(unknown_input_error_unless_truncated_policy, {
-        let options = DecompressionOptions::default()
-            .with_unknown_input_policy(UnknownInputPolicy::ErrorUnlessTruncated);
+    // Test that under the `Decode` policy, the decoder reports unknown input too short for an
+    // `.xz` stream header as truncated, and longer unknown input as unrecognized.
+    async_test!(unknown_input_decode_policy, {
+        let options =
+            DecompressionOptions::default().with_unknown_input_policy(UnknownInputPolicy::Decode);
         let cases = [
             (b"".as_slice(), BackendError::BufError),
             (b"data0123456", BackendError::BufError),
             (b"data01234567", BackendError::FormatError),
+        ];
+        for (input, expected) in cases {
+            let mut output = Vec::new();
+            let result = decompress_async(input, &mut output, &options).await;
+
+            assert!(
+                matches!(result, Err(crate::error::Error::Backend(err)) if err == expected),
+                "{input:?}"
+            );
+            assert!(output.is_empty());
+        }
+    });
+
+    // Test that for the `.lzma` format, the `Decode` policy leaves the header to the decoder,
+    // which accepts headers that the format check rejects, and reports the input that it
+    // doesn't recognize as it reads it, like upstream `lzmadec`.
+    async_test!(lzma_decode_policy_leaves_header_to_decoder, {
+        let mut lzma = Vec::new();
+        let options = CompressionOptions::default().with_format(EncodeFormat::Lzma);
+        compress_async(SAMPLE, &mut lzma, &options).await.unwrap();
+        // Like upstream `xz`, the format check accepts only dictionary sizes of the form
+        // 2^n or 2^n + 2^(n-1).
+        lzma[1..5].copy_from_slice(&0x13000_u32.to_le_bytes());
+        let options = DecompressionOptions::default().with_mode(DecodeMode::Lzma);
+        let result = decompress_async(lzma.as_slice(), &mut Vec::new(), &options).await;
+        assert!(matches!(
+            result,
+            Err(crate::error::Error::Backend(BackendError::FormatError))
+        ));
+
+        let options = options.with_unknown_input_policy(UnknownInputPolicy::Decode);
+        let mut output = Vec::new();
+        decompress_async(lzma.as_slice(), &mut output, &options)
+            .await
+            .unwrap();
+        assert_eq!(output, SAMPLE);
+
+        // The properties byte is decoded first, so invalid properties are reported before
+        // the rest of the header is read.
+        let cases = [
+            (b"".as_slice(), BackendError::BufError),
+            (b"\xe1", BackendError::FormatError),
+            (&lzma[..5], BackendError::BufError),
         ];
         for (input, expected) in cases {
             let mut output = Vec::new();

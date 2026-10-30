@@ -57,15 +57,17 @@ pub enum DecodeMode {
 /// Policy controlling how decompression handles input that isn't in the selected format.
 ///
 /// The policy applies to every [`DecodeMode`] except [`DecodeMode::Raw`], which has no
-/// header to recognize. Empty input is never in a recognized format.
+/// header to recognize. Empty input is never in a recognized format, but the decoder may
+/// report it differently under [`UnknownInputPolicy::Decode`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UnknownInputPolicy {
     /// Return a format error when the input doesn't look like a supported container.
     Error,
-    /// Like [`Self::Error`], but report input too short to hold an `.xz` stream header as
-    /// truncated instead of unrecognized, like upstream `xzdec`, whose decoder needs the
-    /// whole stream header before it can recognize the format.
-    ErrorUnlessTruncated,
+    /// Leave recognizing the format to the decoder of the mode, like upstream `xzdec` and
+    /// `lzmadec`, which don't check the format before decoding. The decoder reports input
+    /// that it doesn't recognize as it reads it, e.g. input too short to hold an `.xz`
+    /// stream header as truncated, and accepts every `.lzma` header that it can decode.
+    Decode,
     /// Copy the original input to the output unchanged.
     Passthrough,
 }

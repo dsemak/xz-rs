@@ -3,6 +3,8 @@ pub mod common;
 mod diagnostics;
 mod lzcat;
 mod lzma;
+mod lzmadec;
+mod lzmainfo;
 #[cfg(unix)]
 mod signals;
 #[cfg(unix)]

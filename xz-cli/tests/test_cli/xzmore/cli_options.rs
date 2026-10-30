@@ -21,3 +21,25 @@ add_test!(version_option_succeeds, async {
         .await;
     assert!(out.status.success());
 });
+
+// Test that `lzmore`, which upstream installs as a link to xzmore, is installed and is
+// xzmore, which upstream prints the version of under that name too, and that it shows the
+// decompressed content of `.lzma` files after a header.
+add_test!(lzmore_is_xzmore, async {
+    let mut fixture = Fixture::with_file("a", b"line one\nline two\n");
+
+    let lzmore = fixture.run_cargo("lzmore", &["--version"]).await;
+    let xzmore = fixture.run_cargo("xzmore", &["--version"]).await;
+    assert!(lzmore.status.success(), "{}", lzmore.stderr);
+    assert!(lzmore.stdout.starts_with("xzmore "), "{}", lzmore.stdout);
+    assert!(lzmore == xzmore);
+
+    let out = fixture.run_cargo("lzma", &["-k", &fixture.path("a")]).await;
+    assert!(out.status.success(), "{}", out.stderr);
+    let file = fixture.lzma_path("a");
+    let out = fixture
+        .run_cargo_with_env("lzmore", &[&file], &[("PAGER", "cat")])
+        .await;
+    assert!(out.status.success(), "{}", out.stderr);
+    assert!(out.stdout_raw == format!("------> {file} <------\nline one\nline two\n").as_bytes());
+});

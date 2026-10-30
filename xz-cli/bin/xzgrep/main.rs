@@ -22,7 +22,9 @@ const UNSET_ENV_VARS: &[&str] = &["GZIP", "BZIP", "BZIP2", "LZOP"];
 
 mod opts;
 
-fn main() {
+/// Runs `xzgrep`, which also runs as `xzegrep`, `xzfgrep`, `lzgrep`, `lzegrep` and `lzfgrep`,
+/// the names that upstream installs as links to it.
+pub(crate) fn main() {
     let argv0 = env::args_os()
         .next()
         .unwrap_or_else(|| OsString::from(PROGRAM_NAME));

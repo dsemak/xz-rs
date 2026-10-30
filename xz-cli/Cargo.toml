@@ -17,8 +17,52 @@ name = "lzcat"
 path = "bin/lzcat/main.rs"
 
 [[bin]]
+name = "lzcmp"
+path = "bin/lzcmp/main.rs"
+
+[[bin]]
+name = "lzdiff"
+path = "bin/lzdiff/main.rs"
+
+[[bin]]
+name = "lzegrep"
+path = "bin/lzegrep/main.rs"
+# The unit tests of the shared source run with those of the program it is from.
+test = false
+
+[[bin]]
+name = "lzfgrep"
+path = "bin/lzfgrep/main.rs"
+# The unit tests of the shared source run with those of the program it is from.
+test = false
+
+[[bin]]
+name = "lzgrep"
+path = "bin/lzgrep/main.rs"
+# The unit tests of the shared source run with those of the program it is from.
+test = false
+
+[[bin]]
+name = "lzless"
+path = "bin/lzless/main.rs"
+
+[[bin]]
 name = "lzma"
 path = "bin/lzma/main.rs"
+
+[[bin]]
+name = "lzmadec"
+path = "bin/lzmadec/main.rs"
+# The unit tests of the shared source run with those of the program it is from.
+test = false
+
+[[bin]]
+name = "lzmainfo"
+path = "bin/lzmainfo/main.rs"
+
+[[bin]]
+name = "lzmore"
+path = "bin/lzmore/main.rs"
 
 [[bin]]
 name = "unlzma"
@@ -47,6 +91,18 @@ path = "bin/xzdec/main.rs"
 [[bin]]
 name = "xzdiff"
 path = "bin/xzdiff/main.rs"
+
+[[bin]]
+name = "xzegrep"
+path = "bin/xzegrep/main.rs"
+# The unit tests of the shared source run with those of the program it is from.
+test = false
+
+[[bin]]
+name = "xzfgrep"
+path = "bin/xzfgrep/main.rs"
+# The unit tests of the shared source run with those of the program it is from.
+test = false
 
 [[bin]]
 name = "xzgrep"

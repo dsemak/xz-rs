@@ -4,6 +4,7 @@ use crate::{Action, Result, Stream};
 
 mod file_info;
 mod index;
+mod lzma1;
 pub mod options;
 mod raw;
 mod status;
@@ -12,6 +13,7 @@ mod tests;
 
 pub use file_info::FileInfoDecoder;
 pub use index::IndexDecoder;
+pub use lzma1::{Lzma1Properties, LZMA1_PROPERTIES_SIZE};
 pub use options::Options;
 pub use raw::RawDecoder;
 pub use status::{Failure, Progress, Status};

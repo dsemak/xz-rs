@@ -167,6 +167,8 @@ pub use crate::header::{
 pub use crate::threading::{cpu_threads, Threading};
 pub use buffer::{Allocator, Buffer, Deallocator, DeallocatorFn, GlobalAllocator};
 pub use config::{DecompressionOutcome, DecompressionStatus, UnknownInputPolicy};
+/// The LZMA1 options stored in the header of an `.lzma` file.
+pub use lzma_safe::Lzma1Properties;
 /// The version of the linked liblzma.
 pub use lzma_safe::Version as LiblzmaVersion;
 

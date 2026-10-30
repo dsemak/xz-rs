@@ -297,6 +297,53 @@ const CASES: &[Case] = &[
         stderr: "xzdec: Cannot write to standard output: Bad file descriptor\n",
         status: 1,
     },
+    Case {
+        program: "lzmadec",
+        args: &[],
+        setup: no_files,
+        stdin: Input::Directory,
+        stdout: Output::Pipe,
+        stderr: "lzmadec: (stdin): Error reading input file: Is a directory\n",
+        status: 1,
+    },
+    Case {
+        program: "lzmainfo",
+        args: &[],
+        setup: no_files,
+        stdin: Input::Directory,
+        stdout: Output::Pipe,
+        stderr: "lzmainfo: (stdin): Is a directory\n",
+        status: 1,
+    },
+    // Like upstream `tuklib_exit()`, lzmainfo reports a failure to write at the end, unless it
+    // has failed otherwise.
+    Case {
+        program: "lzmainfo",
+        args: &["--help"],
+        setup: no_files,
+        stdin: Input::Empty,
+        stdout: Output::ReadOnly,
+        stderr: "lzmainfo: Writing to standard output failed: Bad file descriptor\n",
+        status: 1,
+    },
+    Case {
+        program: "lzmainfo",
+        args: &[],
+        setup: no_files,
+        stdin: Input::Bytes(b"\x5d\x00\x00\x80\x00\xff\xff\xff\xff\xff\xff\xff\xff"),
+        stdout: Output::ReadOnly,
+        stderr: "lzmainfo: Writing to standard output failed: Bad file descriptor\n",
+        status: 1,
+    },
+    Case {
+        program: "lzmainfo",
+        args: &["-", "missing.lzma"],
+        setup: no_files,
+        stdin: Input::Bytes(b"\x5d\x00\x00\x80\x00\xff\xff\xff\xff\xff\xff\xff\xff"),
+        stdout: Output::ReadOnly,
+        stderr: "lzmainfo: missing.lzma: No such file or directory\n",
+        status: 1,
+    },
     // Creating the output file
     Case {
         program: "xz",

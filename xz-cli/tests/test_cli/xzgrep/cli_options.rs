@@ -258,3 +258,30 @@ add_test!(grep_without_label_support_gets_prefixed_output, async {
         }
     }
 });
+
+// Test that the names that upstream installs as links to xzgrep are installed, and that
+// like upstream, they select the `grep` program by the name they are invoked with.
+add_test!(installed_aliases_select_grep_like_upstream, async {
+    let mut fixture = Fixture::with_file("a.txt", b"abc\na.c\naxc\nfoo|bar\nbar\n");
+    let a = fixture.path("a.txt");
+    let out = fixture.run_cargo("xz", &["-k", &a]).await;
+    assert!(out.status.success(), "{}", out.stderr);
+    let a = fixture.compressed_path("a.txt");
+
+    for (name, count) in [
+        ("lzgrep", "0"),
+        ("xzegrep", "5"),
+        ("lzegrep", "5"),
+        ("xzfgrep", "0"),
+        ("lzfgrep", "0"),
+    ] {
+        let out = fixture
+            .run_cargo_like_upstream(name, &["-c", "a.c|bar", &a], b"")
+            .await;
+        assert_eq!(out.stdout, format!("{count}\n"), "{name}");
+    }
+    let out = fixture
+        .run_cargo_like_upstream("lzfgrep", &["-c", "foo|bar", &a], b"")
+        .await;
+    assert_eq!(out.stdout, "1\n");
+});

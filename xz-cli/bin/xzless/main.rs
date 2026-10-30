@@ -24,7 +24,9 @@ const LESS_METACHARS: &str = " \t\n';*?\"()<>[|&^`#\\$%=~";
 
 mod opts;
 
-fn main() {
+/// Runs `xzless`, which also runs as `lzless`, the names that upstream
+/// installs as links to it.
+pub(crate) fn main() {
     let args: Vec<OsString> = env::args_os().skip(1).collect();
     let parsed = opts::parse_args(&args);
 

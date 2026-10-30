@@ -1440,13 +1440,12 @@ mod tests {
         }
     }
 
-    /// Test that unknown input too short for an `.xz` stream header is reported as
-    /// truncated under the `ErrorUnlessTruncated` policy, and longer unknown input as
-    /// unrecognized.
+    /// Test that under the `Decode` policy, the decoder reports unknown input too short for
+    /// an `.xz` stream header as truncated, and longer unknown input as unrecognized.
     #[test]
-    fn sync_unknown_input_error_unless_truncated_policy() {
-        let options = DecompressionOptions::default()
-            .with_unknown_input_policy(UnknownInputPolicy::ErrorUnlessTruncated);
+    fn sync_unknown_input_decode_policy() {
+        let options =
+            DecompressionOptions::default().with_unknown_input_policy(UnknownInputPolicy::Decode);
         let cases = [
             (b"".as_slice(), BackendError::BufError),
             (b"data0123456", BackendError::BufError),
@@ -1468,6 +1467,46 @@ mod tests {
         let mut output = Vec::new();
         decompress(xz.as_slice(), &mut output, &options).unwrap();
         assert_eq!(output, SAMPLE);
+    }
+
+    /// Test that under the `Decode` policy, the `.lzma` decoder accepts the headers that the
+    /// format check rejects, and reports the input that it doesn't recognize as it reads it,
+    /// like upstream `lzmadec`.
+    #[test]
+    fn sync_lzma_decode_policy_leaves_header_to_decoder() {
+        let mut lzma = compress_sample(EncodeFormat::Lzma);
+        // Like upstream `xz`, the format check accepts only dictionary sizes of the form
+        // 2^n or 2^n + 2^(n-1).
+        lzma[1..5].copy_from_slice(&0x13000_u32.to_le_bytes());
+        let options = sample_decompression_options(DecodeMode::Lzma);
+        let result = decompress(lzma.as_slice(), &mut Vec::new(), &options);
+        assert!(matches!(
+            result,
+            Err(crate::error::Error::Backend(BackendError::FormatError))
+        ));
+
+        let options = options.with_unknown_input_policy(UnknownInputPolicy::Decode);
+        let mut output = Vec::new();
+        decompress(lzma.as_slice(), &mut output, &options).unwrap();
+        assert_eq!(output, SAMPLE);
+
+        // The properties byte is decoded first, so invalid properties are reported before
+        // the rest of the header is read.
+        let cases = [
+            (b"".as_slice(), BackendError::BufError),
+            (b"\xe1", BackendError::FormatError),
+            (&lzma[..5], BackendError::BufError),
+        ];
+        for (input, expected) in cases {
+            let mut output = Vec::new();
+            let result = decompress(input, &mut output, &options);
+
+            assert!(
+                matches!(result, Err(crate::error::Error::Backend(err)) if err == expected),
+                "{input:?}"
+            );
+            assert!(output.is_empty());
+        }
     }
 
     /// Test that the passthrough policy copies empty input and input that isn't in the

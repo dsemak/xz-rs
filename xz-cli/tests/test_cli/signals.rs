@@ -994,7 +994,7 @@ impl BrokenPipeFixture {
 
 /// Like upstream, writing to a closed pipe terminates the tools by `SIGPIPE` without an error
 /// message and before further files are processed: xz and the tools based on it catch it and
-/// then raise it again, while xzdec and `xz --list` don't handle it.
+/// then raise it again, while xzdec, lzmainfo and `xz --list` don't handle it.
 #[test]
 fn closed_stdout_terminates_with_sigpipe() {
     let fixture = BrokenPipeFixture::new();
@@ -1010,6 +1010,7 @@ fn closed_stdout_terminates_with_sigpipe() {
         ("unlzma", &["-c", "a.lzma", "missing"]),
         ("lzcat", &["a.lzma", "missing"]),
         ("xzdec", &["a.xz", "missing"]),
+        ("lzmainfo", &["a.lzma", "a.lzma"]),
     ] {
         let (status, stderr) = fixture.run(name, args, libc::SIG_DFL);
         let what = format!("{name} {args:?}");
@@ -1021,8 +1022,8 @@ fn closed_stdout_terminates_with_sigpipe() {
 /// Like upstream, if the parent has left `SIGPIPE` ignored, xz and the tools based on it
 /// don't report writing to a closed pipe and process the further files, without the broken
 /// pipe affecting the exit status. xzdec reports it and exits with status 1 at once. `xz
-/// --list` lists the further files and, like `tuklib_exit()`, reports it once at the end and
-/// only if no other error has been reported.
+/// --list` and lzmainfo process the further files and, like `tuklib_exit()`, report it once
+/// at the end and only if no other error has been reported.
 #[test]
 fn closed_stdout_with_sigpipe_ignored() {
     let fixture = BrokenPipeFixture::new();
@@ -1059,6 +1060,18 @@ fn closed_stdout_with_sigpipe_ignored() {
             &["a.xz", "b.xz"],
             1,
             "xzdec: Cannot write to standard output: Broken pipe\n",
+        ),
+        (
+            "lzmainfo",
+            &["a.lzma", "a.lzma"],
+            1,
+            "lzmainfo: Writing to standard output failed: Broken pipe\n",
+        ),
+        (
+            "lzmainfo",
+            &["missing", "a.lzma"],
+            1,
+            "lzmainfo: missing: No such file or directory\n",
         ),
     ] {
         let (status, stderr) = fixture.run(name, args, libc::SIG_IGN);

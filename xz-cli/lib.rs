@@ -10,6 +10,7 @@ mod error;
 mod filters;
 mod format;
 mod io;
+mod lzmainfo;
 mod operations;
 mod process;
 mod signals;
@@ -34,6 +35,7 @@ pub use filters::{filters_help, FilterChains};
 pub use io::{
     generate_output_filename, open_input_file, open_output, validate_suffix, write_stdout,
 };
+pub use lzmainfo::lzmainfo_main;
 pub use operations::{check_compression_settings, compress_file, decompress_file};
 pub use process::{process_file, run_cli, run_cli_with_listed_files, ListedFiles};
 pub use signals::{

@@ -16,7 +16,9 @@ const PROGRAM_NAME: &str = "xzcmp";
 mod compare;
 mod opts;
 
-fn main() {
+/// Runs `xzcmp`, which also runs as `lzcmp`, the names that upstream
+/// installs as links to it.
+pub(crate) fn main() {
     if install_signal_handlers().is_err() {
         eprintln!("{PROGRAM_NAME}: Cannot establish signal handlers");
         process::exit(2);

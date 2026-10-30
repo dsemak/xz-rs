@@ -14,7 +14,9 @@ const PROGRAM_NAME: &str = "xzdiff";
 mod compare;
 mod opts;
 
-fn main() {
+/// Runs `xzdiff`, which also runs as `lzdiff`, the names that upstream
+/// installs as links to it.
+pub(crate) fn main() {
     if install_signal_handlers().is_err() {
         eprintln!("{PROGRAM_NAME}: Cannot establish signal handlers");
         process::exit(2);

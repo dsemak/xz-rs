@@ -83,3 +83,16 @@ add_test!(diff_env_is_run_by_the_shell_like_upstream, async {
         assert_eq!(out.stderr, "", "{command}");
     }
 });
+
+// Test that `lzdiff`, which upstream installs as a link to xzdiff, is installed and compares
+// like `diff`.
+add_test!(lzdiff_compares_like_xzdiff, async {
+    let mut fixture = Fixture::with_files(&[], &[]);
+    let [a, b] = ["a.xz", "b.xz"].map(|f| fixture.path(f));
+    write_xz(&mut fixture, &a, b"same\nfirst\n").await;
+    write_xz(&mut fixture, &b, b"same\nsecond\n").await;
+
+    let out = fixture.run_cargo("lzdiff", &[&a, &b]).await;
+    assert_eq!(out.status.code(), Some(1), "{}", out.stderr);
+    assert_eq!(out.stdout, "2c2\n< first\n---\n> second\n");
+});

@@ -724,7 +724,7 @@ impl<'a> State<'a> {
             sparse: self.sparse,
             synchronous: self.synchronous,
             refuse_terminal: true,
-            report_short_input_truncated: false,
+            leave_format_to_decoder: false,
         };
 
         // Like upstream, this is refused before anything is processed if any input other
