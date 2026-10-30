@@ -2,11 +2,9 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::process;
 
 use xz_cli::{
-    format_option_error, parse_xzdec_args, write_stdout, CliConfig, Error, IoErrorNoCode,
-    OperationMode, XzdecCommand,
+    exit_success, parse_xzdec_args, write_stdout, CliConfig, OperationMode, XzdecCommand,
 };
 use xz_core::config::DecodeMode;
 use xz_core::LiblzmaVersion;
@@ -135,23 +133,11 @@ fn version(tool: &Tool) -> String {
     )
 }
 
-/// Prints `text` to stdout and exits `program` with status 0, or with status 1 if writing
-/// fails, which is reported unless the quiet level `quiet` suppresses errors, like upstream
-/// `tuklib_exit()`.
-///
-/// Unlike `tuklib_exit()`, which also closes stdout and stderr, an error that only closing
-/// them would report is not detected, since the standard library never closes them.
+/// Prints `text` to stdout and exits `program` like upstream `tuklib_exit()`: with status 0,
+/// or with status 1 if writing fails, which is reported unless the quiet level `quiet`
+/// suppresses errors (see [`exit_success`]).
 fn print_and_exit(program: &str, text: &str, quiet: u8) -> ! {
-    let Err(source) = write_stdout(text.as_bytes()) else {
-        process::exit(0);
-    };
-    if quiet < 2 {
-        let error = Error::WriteOutput {
-            source: IoErrorNoCode::new(source),
-        };
-        eprintln!("{}", format_option_error(program, &error));
-    }
-    process::exit(1);
+    exit_success(program, write_stdout(text.as_bytes()).err(), quiet < 2)
 }
 
 #[cfg(test)]

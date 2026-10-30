@@ -31,7 +31,7 @@ use crate::args::{
 use crate::config::{CliConfig, OperationMode};
 use crate::error::Error;
 use crate::filters::{filters_help, FilterChains};
-use crate::io::validate_suffix;
+use crate::io::{print_message, validate_suffix};
 use crate::utils::argfiles::{Delimiter, ListSource, NameList};
 use crate::utils::getopt::{self, Arg, HasArg, LongOption, Parser, ShortOption};
 use crate::utils::nonprint::{arg_text, mask_arg};
@@ -677,10 +677,10 @@ impl<'a> State<'a> {
         let block_list = match self.block_list {
             Some(_) if !compressing_to_xz => {
                 if self.verbosity >= V_WARNING {
-                    eprintln!(
+                    print_message(&format!(
                         "{}: --block-list is ignored unless compressing to the .xz format",
                         self.program
-                    );
+                    ));
                 }
                 Vec::new()
             }

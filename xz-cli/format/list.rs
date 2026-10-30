@@ -11,6 +11,7 @@ use xz_core::options::FilterType;
 
 use crate::config::CliConfig;
 use crate::error::{DiagnosticCause, Error, IoErrorNoCode, Result};
+use crate::io::stdout;
 use crate::utils::bytes::{format_size, round_up_to_mib};
 use crate::utils::nonprint::mask_nonprint;
 
@@ -726,12 +727,14 @@ impl<W: Write> Lister<W> {
 /// Returns standard output for the output of `--list`, buffered like upstream's stdio: by
 /// line if it is a terminal, which keeps it in order with the diagnostics, and fully
 /// otherwise, so that like upstream a small output is written all at once at the end.
+///
+/// Like upstream, writing fails if standard output was closed when the program was started
+/// (see [`crate::io::stdout`]).
 pub(crate) fn list_output() -> Box<dyn Write> {
-    let stdout = io::stdout();
-    if stdout.is_terminal() {
-        Box::new(stdout)
+    if io::stdout().is_terminal() {
+        Box::new(io::LineWriter::new(stdout()))
     } else {
-        Box::new(io::BufWriter::new(stdout))
+        Box::new(io::BufWriter::new(stdout()))
     }
 }
 

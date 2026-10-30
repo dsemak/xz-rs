@@ -4,6 +4,7 @@ use std::ffi::OsStr;
 use std::fs::{File, FileTimes, Metadata, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use xz_core::config::DecodeMode;
 
@@ -202,8 +203,24 @@ fn strip_name_suffix<'a>(name: &'a OsStr, suffix: &str) -> Option<&'a OsStr> {
 pub(crate) fn open_stdin() -> Box<dyn io::Read> {
     Box::new(io::BufReader::with_capacity(
         DEFAULT_BUFFER_SIZE,
-        AbortOnSignal::nonblocking(io::stdin()),
+        AbortOnSignal::nonblocking(stdin()),
     ))
+}
+
+/// Returns an unbuffered reader of standard input.
+///
+/// On Unix, this reads the file descriptor directly like upstream, which unlike
+/// [`io::Stdin`] fails if standard input was closed when the program was started (see
+/// [`crate::utils::std_streams`]).
+#[cfg(unix)]
+pub(crate) fn stdin() -> RawStdio {
+    RawStdio(libc::STDIN_FILENO)
+}
+
+/// Returns a reader of standard input.
+#[cfg(not(unix))]
+pub(crate) fn stdin() -> io::Stdin {
+    io::stdin()
 }
 
 /// Puts standard input or output into non-blocking mode until it is dropped, like upstream xz
@@ -595,7 +612,8 @@ pub fn open_output(path: Option<&Path>, config: &CliConfig) -> Result<Box<dyn io
 /// Writes `data` to standard output and flushes it, like upstream writes the text of an
 /// option such as `--filters-help`.
 ///
-/// Unlike [`io::stdout`], this reports an error if standard output is closed (`EBADF`).
+/// Unlike [`io::stdout`], this reports an error if standard output was closed when the
+/// program was started (`EBADF`, see [`crate::utils::std_streams`]).
 ///
 /// # Errors
 ///
@@ -608,38 +626,86 @@ pub fn write_stdout(data: &[u8]) -> io::Result<()> {
 
 /// Returns an unbuffered writer for standard output.
 ///
-/// On Unix, this writes to the file descriptor directly like upstream. [`io::Stdout`] keeps
-/// the end of the data after the last newline in a buffer of its own and retries writing it
-/// when interrupted, so a signal could not abort writing that to a full pipe.
+/// On Unix, this writes to the file descriptor directly like upstream, which unlike
+/// [`io::Stdout`] fails if standard output was closed when the program was started (see
+/// [`crate::utils::std_streams`]). [`io::Stdout`] also keeps the end of the data after the
+/// last newline in a buffer of its own and retries writing it when interrupted, so a signal
+/// could not abort writing that to a full pipe.
 #[cfg(unix)]
-fn stdout() -> RawStdout {
-    RawStdout
+pub(crate) fn stdout() -> RawStdio {
+    RawStdio(libc::STDOUT_FILENO)
 }
 
 /// Returns a writer for standard output.
 #[cfg(not(unix))]
-fn stdout() -> io::Stdout {
+pub(crate) fn stdout() -> io::Stdout {
     io::stdout()
 }
 
-/// Writes to the standard output file descriptor without buffering or retrying.
+/// Whether writing to standard error with [`write_stderr`] has failed, like the error
+/// indicator of `stderr` that upstream `tuklib_exit()` checks.
+static STDERR_FAILED: AtomicBool = AtomicBool::new(false);
+
+/// Writes `data` to standard error, remembering a failure (see [`stderr_failed`]) instead
+/// of reporting it, like upstream prints its messages.
+///
+/// On Unix, this writes to the file descriptor directly, which unlike [`io::Stderr`] fails
+/// if standard error was closed when the program was started (see
+/// [`crate::utils::std_streams`]).
+pub(crate) fn write_stderr(data: &[u8]) {
+    #[cfg(unix)]
+    let result = io::Write::write_all(&mut RawStdio(libc::STDERR_FILENO), data);
+    #[cfg(not(unix))]
+    let result = io::Write::write_all(&mut io::stderr().lock(), data);
+    if result.is_err() {
+        STDERR_FAILED.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Prints the line `message` to standard error with [`write_stderr`].
+///
+/// Like upstream, which prints the newline with a call of its own to unbuffered `stderr`,
+/// the message and the newline are written separately.
+pub(crate) fn print_message(message: &str) {
+    write_stderr(message.as_bytes());
+    write_stderr(b"\n");
+}
+
+/// Returns `true` if writing to standard error with [`write_stderr`] has failed, which like
+/// upstream `xz` makes the exit status an error.
+pub(crate) fn stderr_failed() -> bool {
+    STDERR_FAILED.load(Ordering::Relaxed)
+}
+
+/// Reads or writes a standard stream's file descriptor without buffering or retrying.
 #[cfg(unix)]
-struct RawStdout;
+pub(crate) struct RawStdio(libc::c_int);
 
 #[cfg(unix)]
-impl std::os::fd::AsRawFd for RawStdout {
+impl std::os::fd::AsRawFd for RawStdio {
     fn as_raw_fd(&self) -> std::os::fd::RawFd {
-        libc::STDOUT_FILENO
+        self.0
     }
 }
 
 #[cfg(unix)]
-impl io::Write for RawStdout {
+impl io::Read for RawStdio {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        // Like std, don't pass more than `c_int::MAX` bytes, which some platforms reject.
+        let len = buf.len().min(libc::c_int::MAX.unsigned_abs() as usize);
+        // SAFETY: `buf` is valid for writing `len` bytes.
+        let read = unsafe { libc::read(self.0, buf.as_mut_ptr().cast(), len) };
+        usize::try_from(read).map_err(|_| io::Error::last_os_error())
+    }
+}
+
+#[cfg(unix)]
+impl io::Write for RawStdio {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         // Like std, don't pass more than `c_int::MAX` bytes, which some platforms reject.
         let len = buf.len().min(libc::c_int::MAX.unsigned_abs() as usize);
         // SAFETY: `buf` is valid for reading `len` bytes.
-        let written = unsafe { libc::write(libc::STDOUT_FILENO, buf.as_ptr().cast(), len) };
+        let written = unsafe { libc::write(self.0, buf.as_ptr().cast(), len) };
         usize::try_from(written).map_err(|_| io::Error::last_os_error())
     }
 

@@ -1,3 +1,5 @@
+#[cfg(unix)]
+mod closed_fds;
 pub mod common;
 #[cfg(unix)]
 mod diagnostics;

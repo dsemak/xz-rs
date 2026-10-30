@@ -16,8 +16,8 @@ use crate::error::{
 use crate::format::list::{list_output, Lister};
 use crate::format::progress::{FileProgress, ProgressIndicator, ProgressUpdate};
 use crate::io::{
-    generate_output_filename, input_reader, open_output, open_source_file, FileIdentity,
-    NonblockingMode, OutputFile,
+    generate_output_filename, input_reader, open_output, open_source_file, stderr_failed,
+    FileIdentity, NonblockingMode, OutputFile,
 };
 use crate::operations::{
     check_list_format, finish_compression, list_file, list_file_with, start_compression,
@@ -846,7 +846,7 @@ fn run_cli_into(
     }
     // Like upstream, failing to print a message to stderr is an error, even with
     // `--no-warn`.
-    if report.printing_failed() {
+    if stderr_failed() {
         report.status = ExitStatus::Error;
     }
 

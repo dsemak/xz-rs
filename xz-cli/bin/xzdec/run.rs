@@ -5,8 +5,8 @@ use std::path::PathBuf;
 use std::process;
 
 use xz_cli::{
-    format_diagnostic_for_stderr, init_locale, progname, restore_default_sigpipe, run_cli,
-    CliConfig, Diagnostic, DiagnosticCause, Error, ExitStatus, IoErrorNoCode, Warning,
+    exit_success, format_diagnostic_for_stderr, init_locale, progname, restore_default_sigpipe,
+    run_cli, CliConfig, Diagnostic, DiagnosticCause, Error, ExitStatus, IoErrorNoCode, Warning,
 };
 use xz_core::BackendError;
 
@@ -133,4 +133,6 @@ pub fn run(tool: &Tool) {
     if !succeeded {
         process::exit(1);
     }
+    // Like upstream, closing stdout and stderr can still fail.
+    exit_success(&program, None, opts.quiet < 2);
 }

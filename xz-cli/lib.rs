@@ -3,6 +3,11 @@
 //! This module provides high-level abstractions for XZ compression and decompression
 //! operations, file I/O handling, and CLI configuration management. It serves as the
 //! primary interface between command-line tools and the core XZ functionality.
+//!
+//! Linking this library into an executable on Unix installs a constructor that runs before
+//! `main()`: like upstream `tuklib_open_stdxxx()`, it opens `/dev/null` as each of the
+//! standard streams that is closed, in the direction opposite to its use, and exits with
+//! status 1 if that fails. See [`exit_success`].
 
 mod args;
 mod config;
@@ -49,6 +54,7 @@ pub use utils::argfiles;
 pub use utils::nonprint::init_locale;
 pub use utils::progname::progname;
 pub use utils::script_command::ScriptCommand;
+pub use utils::std_streams::exit_success;
 pub use utils::xz_program::{xz_command, xz_program};
 pub use xz_args::Invocation;
 pub use xz_main::xz_main;

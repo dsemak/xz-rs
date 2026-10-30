@@ -1,11 +1,12 @@
 //! Error types for XZ CLI operations.
 
-use std::io::{self, Write};
+use std::io;
 use std::path::{Path, PathBuf};
 
 use thiserror::Error;
 use xz_core::config::StreamSummary;
 
+use crate::io::{print_message, write_stderr};
 use crate::utils::bytes::round_up_to_mib;
 use crate::utils::nonprint::mask_nonprint;
 
@@ -113,8 +114,6 @@ pub struct Report {
     /// Quiet level with which the diagnostics and the messages of the progress indicator
     /// are printed to stderr as soon as they are recorded, if they are.
     print_quiet: Option<u8>,
-    /// Whether printing a message to stderr has failed.
-    print_failed: bool,
 }
 
 impl Report {
@@ -161,7 +160,7 @@ impl Report {
                     self.push_progress(lines, message);
                 }
                 if self.print_quiet.is_some() {
-                    self.print(line);
+                    print_message(line);
                 }
             }
         }
@@ -178,7 +177,7 @@ impl Report {
     /// far and `lines` lines of the next one.
     fn push_progress(&mut self, lines: usize, text: String) {
         if self.print_quiet.is_some() {
-            self.print(&text);
+            print_message(&text);
         }
         self.progress.push(ProgressMessage {
             diagnostics: self.diagnostics.len(),
@@ -195,29 +194,7 @@ impl Report {
     /// the terminal.
     pub(crate) fn show_progress_update(&mut self, line: &str) {
         if self.print_quiet.is_some() {
-            let mut stderr = io::stderr().lock();
-            if stderr
-                .write_all(line.as_bytes())
-                .and_then(|()| stderr.flush())
-                .is_err()
-            {
-                self.print_failed = true;
-            }
-        }
-    }
-
-    /// Returns `true` if printing a message to stderr as soon as it was recorded has failed,
-    /// which like upstream `xz` makes the exit status an error once all files have been
-    /// processed.
-    pub(crate) fn printing_failed(&self) -> bool {
-        self.print_failed
-    }
-
-    /// Prints `message` to stderr, remembering a failure instead of stopping processing
-    /// like upstream `xz`.
-    fn print(&mut self, message: &str) {
-        if writeln!(io::stderr().lock(), "{message}").is_err() {
-            self.print_failed = true;
+            write_stderr(line.as_bytes());
         }
     }
 

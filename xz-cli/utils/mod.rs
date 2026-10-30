@@ -10,4 +10,5 @@ pub(crate) mod getopt;
 pub(crate) mod nonprint;
 pub(crate) mod progname;
 pub(crate) mod script_command;
+pub(crate) mod std_streams;
 pub(crate) mod xz_program;

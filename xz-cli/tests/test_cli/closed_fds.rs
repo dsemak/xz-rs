@@ -1,0 +1,388 @@
+//! Tests of the tools started with standard input, output or error closed.
+//!
+//! Like upstream `xz`, which opens `/dev/null` as each closed one in the direction opposite
+//! to its use, and `xzdec` and `lzmainfo`, which leave them closed, reading and writing
+//! them fails with `EBADF`, which is reported, instead of reading nothing and discarding
+//! the output. The cases share one directory with the files that they read. If the upstream
+//! binary of the same name is installed in the reference release, it is run the same way
+//! and its diagnostics and exit status must be the same.
+
+use std::fs;
+use std::io::Write;
+use std::os::unix::process::CommandExt;
+use std::path::Path;
+use std::process::Stdio;
+
+use crate::add_test;
+use crate::common::{find_upstream_binary, strip_program_names, BinaryType, SAMPLE_TEXT};
+
+/// A command run with some standard streams closed, and what upstream does then.
+struct Case {
+    /// Program to run
+    program: &'static str,
+    /// Arguments of the program
+    args: &'static [&'static str],
+    /// File descriptors of the standard streams that are closed
+    closed: &'static [libc::c_int],
+    /// Expected standard output, if it is checked and isn't closed
+    stdout: Option<&'static str>,
+    /// Expected standard error, which is empty if it is closed and is the same as upstream's
+    /// apart from the program name
+    stderr: &'static str,
+    /// Expected exit status
+    status: i32,
+}
+
+/// The output and exit status of running a case.
+struct Outcome {
+    stdout: String,
+    stderr: String,
+    status: Option<i32>,
+}
+
+/// Runs our `xz` with `args`, giving it `data` on stdin, and returns its output.
+fn xz(args: &[&str], data: &[u8]) -> Vec<u8> {
+    let mut child = BinaryType::cargo("xz")
+        .command()
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let data = data.to_vec();
+    let writer = std::thread::spawn(move || stdin.write_all(&data));
+    let output = child.wait_with_output().unwrap();
+    writer.join().unwrap().unwrap();
+    assert!(output.status.success());
+    output.stdout
+}
+
+/// Creates the files that the cases use in `dir`: `b.xz` and `b.lzma` with [`SAMPLE_TEXT`]
+/// compressed and `empty.xz` with nothing compressed.
+fn setup(dir: &Path) {
+    let text = SAMPLE_TEXT.as_bytes();
+    fs::write(dir.join("b.xz"), xz(&["-c"], text)).unwrap();
+    fs::write(dir.join("b.lzma"), xz(&["-c", "--format=lzma"], text)).unwrap();
+    fs::write(dir.join("empty.xz"), xz(&["-c"], b"")).unwrap();
+}
+
+/// Runs `case` with the binary `binary` in `dir`.
+async fn run(case: &Case, binary: &BinaryType, dir: &Path) -> Outcome {
+    let mut command = binary.command();
+    command
+        .args(case.args)
+        .current_dir(dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let closed = case.closed;
+    // SAFETY: close() is async-signal-safe.
+    unsafe {
+        command.pre_exec(move || {
+            for &fd in closed {
+                if libc::close(fd) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+            }
+            Ok(())
+        });
+    }
+    let output = tokio::process::Command::from(command)
+        .kill_on_drop(true)
+        .output()
+        .await
+        .unwrap();
+    Outcome {
+        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        status: output.status.code(),
+    }
+}
+
+const STDIN: libc::c_int = libc::STDIN_FILENO;
+const STDOUT: libc::c_int = libc::STDOUT_FILENO;
+const STDERR: libc::c_int = libc::STDERR_FILENO;
+
+const CASES: &[Case] = &[
+    // xz opens /dev/null for reading only as closed stdout, so writing to it fails.
+    Case {
+        program: "xz",
+        args: &["-dc", "b.xz"],
+        closed: &[STDOUT],
+        stdout: None,
+        stderr: "xz: (stdout): Write error: Bad file descriptor\n",
+        status: 1,
+    },
+    Case {
+        program: "xzcat",
+        args: &["b.xz"],
+        closed: &[STDOUT],
+        stdout: None,
+        stderr: "xzcat: (stdout): Write error: Bad file descriptor\n",
+        status: 1,
+    },
+    Case {
+        program: "xz",
+        args: &["-l", "b.xz"],
+        closed: &[STDOUT],
+        stdout: None,
+        stderr: "xz: Writing to standard output failed: Bad file descriptor\n",
+        status: 1,
+    },
+    Case {
+        program: "xz",
+        args: &["--robot", "-l", "b.xz"],
+        closed: &[STDOUT],
+        stdout: None,
+        stderr: "xz: Writing to standard output failed: Bad file descriptor\n",
+        status: 1,
+    },
+    Case {
+        program: "xz",
+        args: &["--version"],
+        closed: &[STDOUT],
+        stdout: None,
+        stderr: "xz: Writing to standard output failed: Bad file descriptor\n",
+        status: 1,
+    },
+    Case {
+        program: "xz",
+        args: &["--robot", "--info-memory"],
+        closed: &[STDOUT],
+        stdout: None,
+        stderr: "xz: Writing to standard output failed: Bad file descriptor\n",
+        status: 1,
+    },
+    Case {
+        program: "xz",
+        args: &["-lvv", "b.xz"],
+        closed: &[STDOUT],
+        stdout: None,
+        stderr: "xz: Writing to standard output failed: Bad file descriptor\n",
+        status: 1,
+    },
+    // The statistics of --verbose are printed before the error message and again when the
+    // file is done.
+    Case {
+        program: "xz",
+        args: &["-dcv", "-T1", "b.xz"],
+        closed: &[STDOUT],
+        stdout: None,
+        stderr: "b.xz: 99.9 %, 108 B / 43 B = 2.512\n\
+                 xz: (stdout): Write error: Bad file descriptor\n\
+                 b.xz: 99.9 %, 108 B / 43 B = 2.512\n",
+        status: 1,
+    },
+    // Nothing written to closed stdout is no error.
+    Case {
+        program: "xz",
+        args: &["-t", "b.xz"],
+        closed: &[STDOUT],
+        stdout: None,
+        stderr: "",
+        status: 0,
+    },
+    // xz opens /dev/null for writing only as closed stdin, so reading it fails instead of
+    // reading no data.
+    Case {
+        program: "xz",
+        args: &["-c"],
+        closed: &[STDIN],
+        stdout: Some(""),
+        stderr: "xz: (stdin): Read error: Bad file descriptor\n",
+        status: 1,
+    },
+    Case {
+        program: "xz",
+        args: &["-t"],
+        closed: &[STDIN],
+        stdout: Some(""),
+        stderr: "xz: (stdin): Read error: Bad file descriptor\n",
+        status: 1,
+    },
+    Case {
+        program: "xz",
+        args: &["-dc", "b.xz", "-"],
+        closed: &[STDIN],
+        stdout: Some(SAMPLE_TEXT),
+        stderr: "xz: (stdin): Read error: Bad file descriptor\n",
+        status: 1,
+    },
+    Case {
+        program: "xz",
+        args: &["-c", "-T1", "--flush-timeout=100"],
+        closed: &[STDIN],
+        stdout: Some(""),
+        stderr: "xz: (stdin): Read error: Bad file descriptor\n",
+        status: 1,
+    },
+    Case {
+        program: "xz",
+        args: &["-k", "--files"],
+        closed: &[STDIN],
+        stdout: Some(""),
+        stderr: "xz: (stdin): Error reading filenames: Bad file descriptor\n",
+        status: 1,
+    },
+    Case {
+        program: "xz",
+        args: &["-t", "--files0"],
+        closed: &[STDIN],
+        stdout: Some(""),
+        stderr: "xz: (stdin): Error reading filenames: Bad file descriptor\n",
+        status: 1,
+    },
+    // A message that xz fails to print to closed stderr makes the exit status an error.
+    Case {
+        program: "xz",
+        args: &["-tv", "b.xz"],
+        closed: &[STDERR],
+        stdout: Some(""),
+        stderr: "",
+        status: 1,
+    },
+    Case {
+        program: "xz",
+        args: &["-dc", "--block-list=1", "b.xz"],
+        closed: &[STDERR],
+        stdout: Some(SAMPLE_TEXT),
+        stderr: "",
+        status: 1,
+    },
+    Case {
+        program: "xz",
+        args: &["-tvv", "-T1", "b.xz"],
+        closed: &[STDERR],
+        stdout: Some(""),
+        stderr: "",
+        status: 1,
+    },
+    Case {
+        program: "xz",
+        args: &["-t", "b.xz"],
+        closed: &[STDERR],
+        stdout: Some(""),
+        stderr: "",
+        status: 0,
+    },
+    Case {
+        program: "xz",
+        args: &["-dc", "b.xz"],
+        closed: &[STDIN, STDOUT, STDERR],
+        stdout: None,
+        stderr: "",
+        status: 1,
+    },
+    // xzdec and lzmainfo leave them closed, and like upstream `tuklib_exit()`, closing stdout
+    // or stderr that is closed fails.
+    Case {
+        program: "xzdec",
+        args: &[],
+        closed: &[STDIN],
+        stdout: Some(""),
+        stderr: "xzdec: (stdin): Error reading input file: Bad file descriptor\n",
+        status: 1,
+    },
+    Case {
+        program: "xzdec",
+        args: &["empty.xz"],
+        closed: &[STDOUT],
+        stdout: None,
+        stderr: "xzdec: Writing to standard output failed: Bad file descriptor\n",
+        status: 1,
+    },
+    Case {
+        program: "xzdec",
+        args: &["-qq", "empty.xz"],
+        closed: &[STDOUT],
+        stdout: None,
+        stderr: "",
+        status: 1,
+    },
+    Case {
+        program: "xzdec",
+        args: &["--version"],
+        closed: &[STDOUT],
+        stdout: None,
+        stderr: "xzdec: Writing to standard output failed: Bad file descriptor\n",
+        status: 1,
+    },
+    Case {
+        program: "xzdec",
+        args: &["b.xz"],
+        closed: &[STDERR],
+        stdout: Some(SAMPLE_TEXT),
+        stderr: "",
+        status: 1,
+    },
+    Case {
+        program: "lzmadec",
+        args: &["b.lzma"],
+        closed: &[STDERR],
+        stdout: Some(SAMPLE_TEXT),
+        stderr: "",
+        status: 1,
+    },
+    Case {
+        program: "lzmainfo",
+        args: &[],
+        closed: &[STDIN],
+        stdout: Some(""),
+        stderr: "lzmainfo: (stdin): Bad file descriptor\n",
+        status: 1,
+    },
+    Case {
+        program: "lzmainfo",
+        args: &["b.lzma"],
+        closed: &[STDOUT],
+        stdout: None,
+        stderr: "lzmainfo: Writing to standard output failed: Bad file descriptor\n",
+        status: 1,
+    },
+    Case {
+        program: "lzmainfo",
+        args: &["--help"],
+        closed: &[STDERR],
+        stdout: None,
+        stderr: "",
+        status: 1,
+    },
+];
+
+// Test that the tools report reading and writing closed standard streams like upstream.
+add_test!(closed_standard_streams_match_upstream, async {
+    let dir = tempfile::tempdir().unwrap();
+    setup(dir.path());
+    for case in CASES {
+        let ours = run(case, &BinaryType::cargo(case.program), dir.path()).await;
+        assert_eq!(
+            (ours.stderr.as_str(), ours.status),
+            (case.stderr, Some(case.status)),
+            "{} {:?} with {:?} closed",
+            case.program,
+            case.args,
+            case.closed
+        );
+        if let Some(stdout) = case.stdout {
+            assert_eq!(ours.stdout, stdout, "{} {:?}", case.program, case.args);
+        }
+
+        let Some(upstream_path) = find_upstream_binary(case.program) else {
+            continue;
+        };
+        let upstream = run(case, &BinaryType::system(case.program), dir.path()).await;
+        let programs = [case.program, upstream_path.as_str()];
+        assert_eq!(
+            (strip_program_names(&ours.stderr, &programs), ours.status),
+            (
+                strip_program_names(&upstream.stderr, &programs),
+                upstream.status
+            ),
+            "{} {:?} with {:?} closed differs from upstream",
+            case.program,
+            case.args,
+            case.closed
+        );
+    }
+});

@@ -27,6 +27,7 @@ use crate::error::{
     memory_needed_message, DiagnosticCause, Error, IoErrorNoCode, Result, Warning, WarningSink,
 };
 use crate::format::list::{list_output, Lister};
+use crate::io::print_message;
 use crate::signals;
 use crate::utils::bytes::round_up_to_mib;
 
@@ -347,10 +348,12 @@ pub fn check_compression_settings(config: &CliConfig, program: &str) -> Result<(
         _ => return Ok(()),
     }
     if raw && config.filters.is_empty() && config.quiet == 0 {
-        eprintln!("{program}: Using a preset in raw mode is discouraged.");
-        eprintln!(
+        print_message(&format!(
+            "{program}: Using a preset in raw mode is discouraged."
+        ));
+        print_message(&format!(
             "{program}: The exact options of the presets may vary between software versions."
-        );
+        ));
     }
     if config.mode != crate::config::OperationMode::Compress {
         return check_raw_decompression_settings(config, program);
@@ -410,10 +413,10 @@ pub fn check_compression_settings(config: &CliConfig, program: &str) -> Result<(
             }
         };
         if shown {
-            eprintln!(
+            print_message(&format!(
                 "{program}: {}",
                 memlimit_adjustment_message(adjustment, limit)
-            );
+            ));
         }
     }
     result
@@ -426,7 +429,7 @@ pub fn check_compression_settings(config: &CliConfig, program: &str) -> Result<(
 /// afterwards.
 fn show_filter_chain(filters: &[FilterConfig], program: &str) {
     if let Ok(chain) = encoder_filters_string(filters) {
-        eprintln!("{program}: Filter chain: {chain}");
+        print_message(&format!("{program}: Filter chain: {chain}"));
     }
 }
 
@@ -441,15 +444,18 @@ fn show_memory_usage(options: &CompressionOptions, config: &CliConfig, program: 
         return;
     };
     if let Some(threads) = usage.threads {
-        eprintln!("{program}: Using up to {threads} threads.");
+        print_message(&format!("{program}: Using up to {threads} threads."));
     }
     let limit = compression_memory_limit(config).map_or(u64::MAX, std::num::NonZeroU64::get);
-    eprintln!("{program}: {}", memory_needed_message(usage.encoder, limit));
+    print_message(&format!(
+        "{program}: {}",
+        memory_needed_message(usage.encoder, limit)
+    ));
     if let Some(decoder) = usage.decoder {
-        eprintln!(
+        print_message(&format!(
             "{program}: Decompression will need {} MiB of memory.",
             round_up_to_mib(decoder)
-        );
+        ));
     }
 }
 
@@ -479,7 +485,9 @@ fn check_flush_timeout(config: &CliConfig, program: &str) -> Result<()> {
     }
 
     if uses_multiple_threads(config) && config.quiet == 0 {
-        eprintln!("{program}: Switching to single-threaded mode due to --flush-timeout");
+        print_message(&format!(
+            "{program}: Switching to single-threaded mode due to --flush-timeout"
+        ));
     }
     Ok(())
 }
@@ -521,7 +529,10 @@ fn check_raw_decompression_settings(config: &CliConfig, program: &str) -> Result
                     .memory_limit
                     .filter(|&limit| limit != 0)
                     .unwrap_or(u64::MAX);
-                eprintln!("{program}: {}", memory_needed_message(required, limit));
+                print_message(&format!(
+                    "{program}: {}",
+                    memory_needed_message(required, limit)
+                ));
             }
         }
     }

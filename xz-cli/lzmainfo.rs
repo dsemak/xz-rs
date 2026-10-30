@@ -8,11 +8,12 @@ use std::process;
 use xz_core::{BackendError, Lzma1Properties, LZMA_ALONE_HEADER_SIZE};
 
 use crate::error::IoErrorNoCode;
-use crate::io::write_stdout;
+use crate::io::{stdin, write_stdout};
 use crate::signals::restore_default_sigpipe;
 use crate::utils::getopt::{self, Arg, HasArg, LongOption, Parser};
 use crate::utils::nonprint::{init_locale, mask_nonprint};
 use crate::utils::progname::progname;
+use crate::utils::std_streams::exit_success;
 
 /// Name of the program if the arguments of the process lack it.
 const PROGRAM_NAME: &str = "lzmainfo";
@@ -151,7 +152,7 @@ fn version() -> String {
 
 /// Shows the information of standard input, like [`show`].
 fn show_stdin(program: &str, out: &mut Output) -> bool {
-    show(program, &mut io::stdin(), None, out)
+    show(program, &mut stdin(), None, out)
 }
 
 /// Shows the information stored in the header of the `.lzma` file `input` named `name`, or
@@ -331,7 +332,8 @@ impl Output {
     /// `succeeded` is `true` and the output has been written, or else with status 1.
     ///
     /// Like upstream `tuklib_exit()`, a failure to write is reported only if the program
-    /// has succeeded otherwise.
+    /// has succeeded otherwise, and so is a failure to close stdout or stderr (see
+    /// [`exit_success`]).
     fn finish(&mut self, program: &str, succeeded: bool) -> ! {
         if self.error.is_none() && !self.buffer.is_empty() {
             self.flush();
@@ -339,14 +341,7 @@ impl Output {
         if !succeeded {
             process::exit(1);
         }
-        if let Some(err) = self.error.take() {
-            eprintln!(
-                "{program}: Writing to standard output failed: {}",
-                IoErrorNoCode::new(err)
-            );
-            process::exit(1);
-        }
-        process::exit(0);
+        exit_success(program, self.error.take(), true)
     }
 }
 

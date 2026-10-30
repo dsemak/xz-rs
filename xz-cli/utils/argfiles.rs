@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 use std::os::unix::ffi::OsStringExt;
 
 use crate::error::{Error, IoErrorNoCode};
+use crate::io::stdin;
 
 /// Delimiter used to separate file names in an argument file list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -67,7 +68,7 @@ impl FileList {
     fn read(self, delimiter: Delimiter) -> io::Result<Names> {
         let mut buf = Vec::new();
         match self {
-            Self::Stdin => io::stdin().lock().read_to_end(&mut buf)?,
+            Self::Stdin => stdin().read_to_end(&mut buf)?,
             Self::File(mut file) => file.read_to_end(&mut buf)?,
         };
 
