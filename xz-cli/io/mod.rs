@@ -10,7 +10,7 @@ use xz_core::config::DecodeMode;
 
 use crate::config::{CliConfig, OperationMode, DEFAULT_BUFFER_SIZE};
 use crate::error::{DiagnosticCause, Error, IoErrorNoCode, Result, Warning};
-use crate::signals::AbortOnSignal;
+use crate::signals::{script_write_error_status, AbortOnSignal};
 use crate::utils::nonprint::mask_nonprint;
 
 mod buffered_stdout;
@@ -716,6 +716,18 @@ pub fn write_stdout(data: &[u8]) -> io::Result<()> {
     let mut stdout = stdout();
     io::Write::write_all(&mut stdout, data)?;
     io::Write::flush(&mut stdout)
+}
+
+/// Writes `data` to standard output with [`write_stdout`], like the upstream scripts print
+/// their own output with `printf ... || exit 2`.
+///
+/// Returns `0` on success and otherwise the exit status of that command (see
+/// [`script_write_error_status`]).
+pub fn script_write_stdout(data: &[u8]) -> i32 {
+    match write_stdout(data) {
+        Ok(()) => 0,
+        Err(err) => script_write_error_status(&err),
+    }
 }
 
 /// Returns an unbuffered writer for standard output.

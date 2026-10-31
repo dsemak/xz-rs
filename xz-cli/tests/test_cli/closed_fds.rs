@@ -5,10 +5,13 @@
 //! them fails with `EBADF`, which is reported, instead of reading nothing and discarding
 //! the output. The cases share one directory with the files that they read. If the upstream
 //! binary of the same name is installed in the reference release, it is run the same way
-//! and its diagnostics and exit status must be the same.
+//! and its diagnostics and exit status must be the same. The wrappers write their own output
+//! to standard output directly too, so that failing to write it to closed standard output
+//! changes their exit status like upstream.
 
 use std::fs;
 use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::Stdio;
@@ -31,6 +34,22 @@ struct Case {
     stderr: &'static str,
     /// Expected exit status
     status: i32,
+}
+
+/// A search of xzgrep run with standard output closed, whose own output then fails to be
+/// written.
+///
+/// Like `printf ... || exit 2` and `printf ... || r=2`, failing to print the name of a file
+/// makes the exit status 2, and like the `sed` of upstream, failing to write the prefixed
+/// output makes it at least 2. Before searching files, upstream xzgrep runs `exec 3>&1`,
+/// which fails with status 1 in some shells (e.g. bash) since standard output is open only
+/// for reading, and succeeds in others, so the exit status isn't compared with upstream's.
+struct GrepCase {
+    /// Arguments of xzgrep
+    args: &'static [&'static str],
+    /// Whether `GREP` is set to a `grep` that doesn't support `--label`, so that xzgrep
+    /// prefixes its output with the file names itself
+    grep_without_label: bool,
 }
 
 /// The output and exit status of running a case.
@@ -68,18 +87,37 @@ fn setup(dir: &Path) {
     fs::write(dir.join("full.xz"), xz(&["-c"], &[b'x'; 4096])).unwrap();
     fs::write(dir.join("b.lzma"), xz(&["-c", "--format=lzma"], text)).unwrap();
     fs::write(dir.join("empty.xz"), xz(&["-c"], b"")).unwrap();
+    let grep = dir.join(GREP_WITHOUT_LABEL);
+    fs::write(
+        &grep,
+        "#!/bin/sh\ncase \"$*\" in *--label*) exit 2;; esac\nexec grep \"$@\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(&grep, fs::Permissions::from_mode(0o755)).unwrap();
 }
+
+/// Name of the script in the directory of the cases that runs `grep` but fails if `--label`
+/// is given.
+const GREP_WITHOUT_LABEL: &str = "grep-without-label";
 
 /// Runs `case` with the binary `binary` in `dir`.
 async fn run(case: &Case, binary: &BinaryType, dir: &Path) -> Outcome {
     let mut command = binary.command();
+    command.args(case.args);
+    run_closed(command, case.closed, dir).await
+}
+
+/// Runs `command` in `dir` with the standard streams `closed` closed.
+async fn run_closed(
+    mut command: std::process::Command,
+    closed: &'static [libc::c_int],
+    dir: &Path,
+) -> Outcome {
     command
-        .args(case.args)
         .current_dir(dir)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let closed = case.closed;
     // SAFETY: close() is async-signal-safe.
     unsafe {
         command.pre_exec(move || {
@@ -422,6 +460,69 @@ add_test!(closed_standard_streams_match_upstream, async {
             case.program,
             case.args,
             case.closed
+        );
+    }
+});
+
+const GREP_CASES: &[GrepCase] = &[
+    GrepCase {
+        args: &["-l", "x", "full.xz"],
+        grep_without_label: false,
+    },
+    GrepCase {
+        args: &["-L", "zzz", "b.xz"],
+        grep_without_label: false,
+    },
+    GrepCase {
+        args: &["x", "full.xz", "empty.xz"],
+        grep_without_label: true,
+    },
+];
+
+// Test that the wrappers report failing to write their own output to closed stdout with the
+// exit status of upstream, which the shell running the upstream script reports in words of
+// its own, while ours prints nothing.
+add_test!(wrappers_fail_to_write_closed_stdout, async {
+    let dir = tempfile::tempdir().unwrap();
+    setup(dir.path());
+
+    // Like `printf ... || exit 2` in upstream, failing to print the help or the version makes
+    // the exit status 2.
+    for program in ["xzgrep", "xzdiff", "xzcmp", "xzless", "xzmore"] {
+        for option in ["--help", "--version"] {
+            let run = |binary: BinaryType| {
+                let mut command = binary.command();
+                command.arg(option);
+                run_closed(command, &[STDOUT], dir.path())
+            };
+            let what = format!("{program} {option}");
+            let ours = run(BinaryType::cargo(program)).await;
+            assert_eq!((ours.stderr.as_str(), ours.status), ("", Some(2)), "{what}");
+
+            if find_upstream_binary(program).is_some() {
+                let upstream = run(BinaryType::system(program)).await;
+                assert_eq!(
+                    upstream.status, ours.status,
+                    "{what} differs from upstream: {}",
+                    upstream.stderr
+                );
+            }
+        }
+    }
+
+    let grep = dir.path().join(GREP_WITHOUT_LABEL);
+    for case in GREP_CASES {
+        let mut command = BinaryType::cargo("xzgrep").command();
+        command.args(case.args);
+        if case.grep_without_label {
+            command.env("GREP", &grep);
+        }
+        let ours = run_closed(command, &[STDOUT], dir.path()).await;
+        assert_eq!(
+            (ours.stderr.as_str(), ours.status),
+            ("", Some(2)),
+            "xzgrep {:?}",
+            case.args
         );
     }
 });

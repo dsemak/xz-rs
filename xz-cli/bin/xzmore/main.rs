@@ -16,7 +16,8 @@ use std::process::{self, Command, Stdio};
 
 use xz_cli::{
     caught_signal, exit_if_signaled, exit_if_terminated_by_signal, inherit_ignored_sigpipe,
-    install_signal_handlers, shell_exit_status, xz_command, AbortOnSignal, IoErrorNoCode,
+    install_signal_handlers, restore_default_sigpipe, script_write_stdout, shell_exit_status,
+    xz_command, AbortOnSignal, IoErrorNoCode,
 };
 
 const PROGRAM_NAME: &str = "xzmore";
@@ -32,12 +33,36 @@ mod opts;
 /// Runs `xzmore`, which also runs as `lzmore`, the names that upstream
 /// installs as links to it.
 pub(crate) fn main() {
+    let args: Vec<OsString> = env::args_os().skip(1).collect();
+    let parsed = opts::parse_args(&args);
+
+    if parsed.show_help || parsed.show_version {
+        // Like the shell running the upstream script, which handles these options before
+        // it sets its traps, be terminated by `SIGPIPE` if standard output is a closed pipe.
+        restore_default_sigpipe();
+    }
+    if parsed.show_help {
+        process::exit(print_usage());
+    }
+    if parsed.show_version {
+        process::exit(print_version());
+    }
+    if parsed.files.is_empty() && io::stdin().is_terminal() {
+        // Like upstream, don't wait for input typed on a terminal, but show how to use it.
+        // Upstream exits with status 1 even if `printf` fails, since its trap of `SIGPIPE`
+        // turns that signal into an exit too. The usage is printed before the handlers are
+        // installed, while the Rust runtime ignores `SIGPIPE`, so that a closed pipe makes
+        // the write fail like other errors.
+        let _ = print_usage();
+        process::exit(1);
+    }
+
     if install_signal_handlers().is_err() {
         eprintln!("{PROGRAM_NAME}: Cannot establish signal handlers");
         process::exit(2);
     }
 
-    match run() {
+    match run(&parsed) {
         Ok(code) => {
             // Like upstream, which handles a signal only once the pager has exited, a SIGINT
             // is left to the pager (less ignores it): it ends this process only if it
@@ -62,30 +87,12 @@ pub(crate) fn main() {
 ///
 /// Returns the exit code to use. This process is terminated by the signal that terminated a
 /// pager.
-fn run() -> Result<i32, String> {
-    let args: Vec<OsString> = env::args_os().skip(1).collect();
-    let parsed = opts::parse_args(&args);
-
-    if parsed.show_help {
-        print_usage();
-        return Ok(0);
-    }
-
-    if parsed.show_version {
-        print_version();
-        return Ok(0);
-    }
-
+fn run(parsed: &opts::ParsedArgs) -> Result<i32, String> {
     if parsed.files.is_empty() {
-        // Like upstream, don't wait for input typed on a terminal, but show how to use it.
-        if io::stdin().is_terminal() {
-            print_usage();
-            return Ok(1);
-        }
-        return page(&parsed, None);
+        return page(parsed, None);
     }
 
-    page_files(&parsed, &parsed.files)
+    page_files(parsed, &parsed.files)
 }
 
 /// Shows each of `files` in a pager of its own like the upstream script.
@@ -328,14 +335,19 @@ impl Drop for KeypressMode {
 }
 
 /// Print usage text to stdout.
-fn print_usage() {
-    println!(
-        "Usage: xzmore [OPTION]... [FILE]...\n\
-Like 'more', but operate on the uncompressed contents of xz compressed FILEs.",
-    );
+///
+/// Returns the exit status of [`script_write_stdout`].
+fn print_usage() -> i32 {
+    script_write_stdout(
+        b"Usage: xzmore [OPTION]... [FILE]...\n\
+Like 'more', but operate on the uncompressed contents of xz compressed FILEs.\n",
+    )
 }
 
 /// Print version text to stdout.
-fn print_version() {
-    println!("{PROGRAM_NAME} (xz-rs) {}", env!("CARGO_PKG_VERSION"));
+///
+/// Returns the exit status of [`script_write_stdout`].
+fn print_version() -> i32 {
+    let version = format!("{PROGRAM_NAME} (xz-rs) {}\n", env!("CARGO_PKG_VERSION"));
+    script_write_stdout(version.as_bytes())
 }

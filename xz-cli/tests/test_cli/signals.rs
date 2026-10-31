@@ -2,7 +2,7 @@
 
 use std::fs::File;
 use std::io::{Read, Write};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
@@ -1213,6 +1213,65 @@ fn closed_stdout_of_xzgrep_file_names() {
         let (status, stderr) = fixture.run("xzgrep", &[option], libc::SIG_DFL);
         assert_eq!(status.signal(), Some(libc::SIGPIPE), "{option}: {status:?}");
         assert_eq!(stderr, "", "{option}");
+    }
+}
+
+/// Like the shell running the upstream scripts, the wrappers are terminated by `SIGPIPE` when
+/// writing the help or the version to a closed pipe, or, like `printf ... || exit 2`, exit
+/// with status 2 if the parent has left `SIGPIPE` ignored.
+#[test]
+fn closed_stdout_of_wrapper_help() {
+    let fixture = BrokenPipeFixture::new();
+
+    for name in ["xzgrep", "xzdiff", "xzcmp", "xzless", "xzmore"] {
+        for option in ["--help", "--version"] {
+            let what = format!("{name} {option}");
+            let (status, stderr) = fixture.run(name, &[option], libc::SIG_DFL);
+            assert_eq!(
+                status.signal(),
+                Some(libc::SIGPIPE),
+                "{what}: {status:?}: {stderr}"
+            );
+            assert_eq!(stderr, "", "{what}");
+
+            let (status, stderr) = fixture.run(name, &[option], libc::SIG_IGN);
+            assert_eq!(status.code(), Some(2), "{what}: {status:?}: {stderr}");
+            assert_eq!(stderr, "", "{what}");
+        }
+    }
+}
+
+/// Like upstream, whose trap of `SIGPIPE` turns that signal into an exit, xzmore started
+/// without files on a terminal exits with status 1 after printing its usage, also when
+/// standard output is a closed pipe and whatever the action of `SIGPIPE`.
+#[test]
+fn closed_stdout_of_xzmore_usage_on_terminal() {
+    let mut controller: libc::c_int = -1;
+    let mut terminal: libc::c_int = -1;
+    // SAFETY: The pointers to the descriptors are valid, and the name, termios and window size
+    // pointers may be null.
+    let ret = unsafe {
+        libc::openpty(
+            &mut controller,
+            &mut terminal,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    assert_eq!(ret, 0, "openpty: {}", std::io::Error::last_os_error());
+    // SAFETY: openpty() succeeded, so both descriptors are open and owned by nobody else.
+    let (_controller, terminal) =
+        unsafe { (File::from_raw_fd(controller), File::from_raw_fd(terminal)) };
+
+    for action in [libc::SIG_DFL, libc::SIG_IGN] {
+        let mut command = ChildGuard::command("xzmore", &[], &[], libc::SIGPIPE, action);
+        command
+            .stdin(terminal.try_clone().unwrap())
+            .stdout(closed_pipe());
+        let (status, stderr) = ChildGuard::spawn(&mut command).wait();
+        assert_eq!(status.code(), Some(1), "{action}: {status:?}: {stderr}");
+        assert_eq!(stderr, "", "{action}");
     }
 }
 

@@ -10,8 +10,9 @@ use std::path::{Path, PathBuf};
 use std::process::{self, Child, ChildStdout, Command, Stdio};
 
 use xz_cli::{
-    inherit_ignored_sigpipe, restore_default_sigpipe, shell_exit_status, sigpipe_exit_status,
-    xz_command, IoErrorNoCode, ScriptCommand,
+    inherit_ignored_sigpipe, restore_default_sigpipe, script_write_error_status,
+    script_write_stdout, shell_exit_status, xz_command, BufferedStdout, IoErrorNoCode,
+    ScriptCommand,
 };
 
 const PROGRAM_NAME: &str = "xzgrep";
@@ -116,7 +117,7 @@ fn run(parsed: &opts::ParsedArgs) -> i32 {
 
 /// Print usage text to stdout.
 ///
-/// Returns the exit status of [`write_stdout`].
+/// Returns the exit status of [`script_write_stdout`].
 fn print_usage(parsed: &opts::ParsedArgs) -> i32 {
     let name = parsed.program_name.to_string_lossy();
     let grep_text = parsed.grep.text();
@@ -127,45 +128,19 @@ Look for instances of PATTERN in the input FILEs, using their\n\
 uncompressed contents if they are compressed.\n\n\
 OPTIONs are the same as for '{grep_display}'.\n\n",
     );
-    write_stdout(usage.as_bytes())
+    script_write_stdout(usage.as_bytes())
 }
 
 /// Print version text to stdout.
 ///
-/// Returns the exit status of [`write_stdout`].
+/// Returns the exit status of [`script_write_stdout`].
 fn print_version(invoked_as: &OsStr) -> i32 {
     let version = format!(
         "{} (xz-rs) {}\n",
         invoked_as.to_string_lossy(),
         env!("CARGO_PKG_VERSION")
     );
-    write_stdout(version.as_bytes())
-}
-
-/// Writes `bytes` to stdout and flushes it, so that the output stays ordered with that of
-/// `grep`.
-///
-/// Returns `0` on success. Like `printf ... || exit 2` in upstream, returns `2` if writing
-/// fails, or 128 plus `SIGPIPE` if standard output is a closed pipe and `SIGPIPE` hasn't been
-/// left ignored, since upstream's `printf` is then terminated by it.
-fn write_stdout(bytes: &[u8]) -> i32 {
-    let mut stdout = io::stdout().lock();
-    match stdout.write_all(bytes).and_then(|()| stdout.flush()) {
-        Ok(()) => 0,
-        Err(err) => write_error_status(&err),
-    }
-}
-
-/// Returns the exit status of a command of the upstream script that failed to write to
-/// standard output with `err`: 128 plus `SIGPIPE` if standard output is a closed pipe and
-/// `SIGPIPE` hasn't been left ignored, since the command is then terminated by it, and `2`
-/// otherwise.
-fn write_error_status(err: &io::Error) -> i32 {
-    if err.kind() == io::ErrorKind::BrokenPipe {
-        sigpipe_exit_status().unwrap_or(2)
-    } else {
-        2
-    }
+    script_write_stdout(version.as_bytes())
 }
 
 /// How the matches in each file are reported.
@@ -321,13 +296,14 @@ fn prepare_child(command: &mut Command) {
     inherit_ignored_sigpipe(command);
 }
 
-/// Writes the name of `file` followed by a newline to stdout.
+/// Writes the name of `file` followed by a newline to stdout, unbuffered, so that the output
+/// stays ordered with that of `grep`.
 ///
-/// Returns the exit status of [`write_stdout`].
+/// Returns the exit status of [`script_write_stdout`].
 fn write_file_name(file: &Path) -> i32 {
     let mut line = file.as_os_str().as_encoded_bytes().to_vec();
     line.push(b'\n');
-    write_stdout(&line)
+    script_write_stdout(&line)
 }
 
 /// Runs `decompressor` with its output piped into `grep`.
@@ -394,11 +370,14 @@ fn run_pipeline(
 /// Copies the output of `grep` to stdout with `prefix` before each line, like the `sed
 /// "s|^|$i|"` of upstream, which prefixes an incomplete last line too.
 ///
+/// Like `sed`, the output is buffered like the `stdout` of the C library (see
+/// [`BufferedStdout`]), and what is still buffered is written once all of it has been read.
+///
 /// Returns `0` on success and otherwise the exit status of `sed` failing like this: that of
-/// [`write_error_status`] if writing fails, or `2` if reading fails.
+/// [`script_write_error_status`] if writing fails, or `2` if reading fails.
 fn copy_with_prefix(output: ChildStdout, prefix: &[u8]) -> i32 {
     let mut input = BufReader::new(output);
-    let mut stdout = io::stdout().lock();
+    let mut stdout = BufferedStdout::new();
     let mut line = Vec::new();
     loop {
         line.clear();
@@ -411,12 +390,12 @@ fn copy_with_prefix(output: ChildStdout, prefix: &[u8]) -> i32 {
             .write_all(prefix)
             .and_then(|()| stdout.write_all(&line))
         {
-            return write_error_status(&err);
+            return script_write_error_status(&err);
         }
     }
-    match stdout.flush() {
+    match stdout.finish() {
         Ok(()) => 0,
-        Err(err) => write_error_status(&err),
+        Err(err) => script_write_error_status(&err),
     }
 }
 

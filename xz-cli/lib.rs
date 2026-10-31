@@ -39,8 +39,8 @@ pub use error::{
 };
 pub use filters::{filters_help, FilterChains};
 pub use io::{
-    generate_output_filename, open_input_file, open_output, validate_suffix, write_stdout,
-    BufferedStdout,
+    generate_output_filename, open_input_file, open_output, script_write_stdout, validate_suffix,
+    write_stdout, BufferedStdout,
 };
 pub use lzmainfo::lzmainfo_main;
 pub use operations::{check_compression_settings, compress_file, decompress_file};
@@ -49,7 +49,7 @@ pub use process::{
 };
 pub use signals::{
     caught_signal, exit_if_signaled, exit_if_terminated_by_signal, inherit_ignored_sigpipe,
-    install_signal_handlers, restore_default_sigpipe, shell_exit_status, sigpipe_exit_status,
+    install_signal_handlers, restore_default_sigpipe, script_write_error_status, shell_exit_status,
     AbortOnSignal,
 };
 pub use terminal::check_compressed_output;

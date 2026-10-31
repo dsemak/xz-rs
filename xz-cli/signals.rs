@@ -699,20 +699,21 @@ pub fn shell_exit_status(status: std::process::ExitStatus) -> Option<i32> {
     status.code()
 }
 
-/// Returns the exit status that a shell reports for a command of a script that wrote to a
-/// closed pipe: 128 plus `SIGPIPE`, since the command is terminated by it.
+/// Returns the exit status of a command of an upstream script, such as `printf ... || exit
+/// 2`, that failed to write to standard output with `err`: 128 plus `SIGPIPE` if standard
+/// output is a closed pipe, since the command is terminated by it, and `2` otherwise.
 ///
-/// The wrappers use this when they write to standard output themselves, where the upstream
-/// scripts run `printf`, because the Rust runtime ignores `SIGPIPE`. Returns `None` if the
-/// parent process has left `SIGPIPE` ignored, in which case writing just fails, and on
-/// non-Unix platforms.
-pub fn sigpipe_exit_status() -> Option<i32> {
+/// The wrappers use this when they write to standard output themselves, because the Rust
+/// runtime ignores `SIGPIPE`. If the parent process has left `SIGPIPE` ignored, and on
+/// non-Unix platforms, writing to a closed pipe just fails, so the status is `2` then too.
+pub fn script_write_error_status(err: &io::Error) -> i32 {
     #[cfg(unix)]
-    {
-        (!is_ignored(libc::SIGPIPE)).then_some(128 + libc::SIGPIPE)
+    if err.kind() == io::ErrorKind::BrokenPipe && !is_ignored(libc::SIGPIPE) {
+        return 128 + libc::SIGPIPE;
     }
     #[cfg(not(unix))]
-    None
+    let _ = err;
+    2
 }
 
 /// Returns the signal that has been caught by a handler of [`install_signal_handlers`], if

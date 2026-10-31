@@ -10,7 +10,10 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{self, Command, Stdio};
 
-use xz_cli::{inherit_ignored_sigpipe, xz_program, IoErrorNoCode};
+use xz_cli::{
+    inherit_ignored_sigpipe, restore_default_sigpipe, script_write_stdout, xz_program,
+    IoErrorNoCode,
+};
 
 const PROGRAM_NAME: &str = "xzless";
 
@@ -30,14 +33,17 @@ pub(crate) fn main() {
     let args: Vec<OsString> = env::args_os().skip(1).collect();
     let parsed = opts::parse_args(&args);
 
+    if parsed.show_help || parsed.show_version {
+        // Like the shell running the upstream script, be terminated by `SIGPIPE` if standard
+        // output is a closed pipe.
+        restore_default_sigpipe();
+    }
     if parsed.show_help {
-        print_usage();
-        return;
+        process::exit(print_usage());
     }
 
     if parsed.show_version {
-        print_version();
-        return;
+        process::exit(print_version());
     }
 
     let version = less_version();
@@ -181,16 +187,22 @@ fn exec(mut less: Command) -> io::Error {
 }
 
 /// Print usage text to stdout.
-fn print_usage() {
-    println!(
+///
+/// Returns the exit status of [`script_write_stdout`].
+fn print_usage() -> i32 {
+    let usage = format!(
         "Usage: xzless [OPTION]... [FILE]...\n\
 Display FILEs in a pager, using their uncompressed contents if they are\n\
 compressed. If no FILE is specified, read from standard input.\n\n\
-OPTIONs are the same as for '{LESS}'.\n",
+OPTIONs are the same as for '{LESS}'.\n\n",
     );
+    script_write_stdout(usage.as_bytes())
 }
 
 /// Print version text to stdout.
-fn print_version() {
-    println!("{PROGRAM_NAME} (xz-rs) {}", env!("CARGO_PKG_VERSION"));
+///
+/// Returns the exit status of [`script_write_stdout`].
+fn print_version() -> i32 {
+    let version = format!("{PROGRAM_NAME} (xz-rs) {}\n", env!("CARGO_PKG_VERSION"));
+    script_write_stdout(version.as_bytes())
 }
