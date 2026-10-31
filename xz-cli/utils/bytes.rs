@@ -1,5 +1,7 @@
 //! Byte-size formatting helpers.
 
+use crate::utils::numeric::{format_fixed_grouped, format_int};
+
 /// Convert a byte count to mebibytes, rounding up like upstream `round_up_to_mib()`.
 pub(crate) fn round_up_to_mib(bytes: u64) -> u64 {
     const MIB: u64 = 1024 * 1024;
@@ -17,14 +19,17 @@ const MIB_UNIT: usize = 2;
 /// below 10000 B, and otherwise rounded to one decimal in the smallest unit in which it is
 /// at most 9999.9 (or in TiB). With `also_bytes`, a size not shown in bytes is followed by
 /// the exact number of bytes.
+///
+/// Like upstream, the numbers are formatted in the conventions of the locale (see
+/// [`crate::utils::numeric`]).
 pub(crate) fn format_size(bytes: u64, also_bytes: bool) -> String {
     if bytes < 10_000 {
-        return format!("{bytes} B");
+        return format!("{} B", format_int(bytes));
     }
 
     let scaled = format_scaled(bytes, 1);
     if also_bytes {
-        format!("{scaled} ({bytes} B)")
+        format!("{scaled} ({} B)", format_int(bytes))
     } else {
         scaled
     }
@@ -51,7 +56,7 @@ fn format_scaled(bytes: u64, min_unit: usize) -> String {
         }
     }
 
-    format!("{value:.1} {}", UNITS[unit])
+    format!("{} {}", format_fixed_grouped(value, 1), UNITS[unit])
 }
 
 #[cfg(test)]

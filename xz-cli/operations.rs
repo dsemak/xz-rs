@@ -30,6 +30,7 @@ use crate::format::list::{list_output, Lister};
 use crate::io::print_message;
 use crate::signals;
 use crate::utils::bytes::round_up_to_mib;
+use crate::utils::numeric::format_int;
 
 /// Resolve the output container format for compression.
 ///
@@ -454,7 +455,7 @@ fn show_memory_usage(options: &CompressionOptions, config: &CliConfig, program: 
     if let Some(decoder) = usage.decoder {
         print_message(&format!(
             "{program}: Decompression will need {} MiB of memory.",
-            round_up_to_mib(decoder)
+            format_int(round_up_to_mib(decoder))
         ));
     }
 }
@@ -559,25 +560,27 @@ fn check_raw_decompression_settings(config: &CliConfig, program: &str) -> Result
 fn memlimit_adjustment_message(adjustment: MemlimitAdjustment, limit: u64) -> String {
     match adjustment {
         MemlimitAdjustment::Threads { from, to, limit } => format!(
-            "Reduced the number of threads from {from} to {to} to not exceed the memory usage \
-             limit of {} MiB",
-            round_up_to_mib(limit)
+            "Reduced the number of threads from {} to {} to not exceed the memory usage limit \
+             of {} MiB",
+            format_int(from.into()),
+            format_int(to.into()),
+            format_int(round_up_to_mib(limit))
         ),
         MemlimitAdjustment::SoftLimitExceeded {
             from,
             required,
             limit,
         } => format!(
-            "Reduced the number of threads from {from} to one. The automatic memory usage \
-             limit of {} MiB is still being exceeded. {} MiB of memory is required. \
-             Continuing anyway.",
-            round_up_to_mib(limit),
-            round_up_to_mib(required)
+            "Reduced the number of threads from {} to one. The automatic memory usage limit of \
+             {} MiB is still being exceeded. {} MiB of memory is required. Continuing anyway.",
+            format_int(from.into()),
+            format_int(round_up_to_mib(limit)),
+            format_int(round_up_to_mib(required))
         ),
         MemlimitAdjustment::SingleThreaded => format!(
             "Switching to single-threaded mode to not exceed the memory usage limit of \
              {} MiB",
-            round_up_to_mib(limit)
+            format_int(round_up_to_mib(limit))
         ),
         MemlimitAdjustment::DictSize {
             chain,
@@ -595,9 +598,9 @@ fn memlimit_adjustment_message(adjustment: MemlimitAdjustment, limit: u64) -> St
             format!(
                 "Adjusted LZMA{lzma} dictionary size{chain} from {} MiB to {} MiB to not exceed \
                  the memory usage limit of {} MiB",
-                from >> 20,
-                to >> 20,
-                round_up_to_mib(limit)
+                format_int((from >> 20).into()),
+                format_int((to >> 20).into()),
+                format_int(round_up_to_mib(limit))
             )
         }
     }

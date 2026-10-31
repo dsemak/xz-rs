@@ -10,6 +10,8 @@ mod interop;
 mod invocation;
 mod list;
 mod memlimit;
+#[cfg(unix)]
+mod numbers;
 pub(crate) mod options;
 mod progress;
 #[cfg(unix)]

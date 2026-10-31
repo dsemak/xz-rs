@@ -1,6 +1,7 @@
 //! Output of `xz --list`, ported from upstream `list.c`.
 //!
-//! Like upstream `xz` in the C locale, numbers are written without thousands separators.
+//! Like upstream, numbers are formatted in the conventions of the locale (see
+//! [`crate::utils::numeric`]), except with `--robot`, where they are as in the C locale.
 
 use std::fmt;
 use std::io::{self, IsTerminal, Write};
@@ -14,6 +15,7 @@ use crate::error::{DiagnosticCause, Error, IoErrorNoCode, Result};
 use crate::io::stdout;
 use crate::utils::bytes::{format_size, round_up_to_mib};
 use crate::utils::nonprint::mask_nonprint;
+use crate::utils::numeric::{format_fixed, format_int};
 
 /// Check names indexed by Check ID, as upstream `xz` shows them.
 const CHECK_NAMES: [&str; 16] = [
@@ -87,7 +89,7 @@ fn format_ratio(compressed: u64, uncompressed: u64) -> String {
     if ratio > 9.999 {
         "---".to_string()
     } else {
-        format!("{ratio:.3}")
+        format_fixed(ratio, 3)
     }
 }
 
@@ -365,8 +367,8 @@ impl<W: Write> Lister<W> {
         let info = file.info;
         self.line(format_args!(
             "{:>5} {:>7}  {:>11}  {:>11}  {:>5}  {:<7} {}",
-            info.stream_count(),
-            info.block_count(),
+            format_int(info.stream_count()),
+            format_int(info.block_count()),
             format_size(info.file_size(), false),
             format_size(info.uncompressed_size(), false),
             format_ratio(info.file_size(), info.uncompressed_size()),
@@ -386,8 +388,8 @@ impl<W: Write> Lister<W> {
         checks: u32,
         stream_padding: u64,
     ) -> Result<()> {
-        self.line(format_args!("  Streams:           {streams}"))?;
-        self.line(format_args!("  Blocks:            {blocks}"))?;
+        self.line(format_args!("  Streams:           {}", format_int(streams)))?;
+        self.line(format_args!("  Blocks:            {}", format_int(blocks)))?;
         self.line(format_args!(
             "  Compressed size:   {}",
             format_size(compressed_size, true)
@@ -420,7 +422,7 @@ impl<W: Write> Lister<W> {
     ) -> Result<()> {
         self.line(format_args!(
             "  Memory needed:     {} MiB",
-            round_up_to_mib(memusage_max)
+            format_int(round_up_to_mib(memusage_max))
         ))?;
         self.line(format_args!(
             "  Sizes in headers:  {}",
@@ -465,15 +467,15 @@ impl<W: Write> Lister<W> {
         for stream in &file.streams {
             self.line(format_args!(
                 "    {:>6} {:>9} {:>15} {:>15} {:>15} {:>15}  {:>5}  {:<10} {:>7}",
-                stream.number,
-                stream.block_count,
-                stream.compressed_offset,
-                stream.uncompressed_offset,
-                stream.compressed_size,
-                stream.uncompressed_size,
+                format_int(stream.number),
+                format_int(stream.block_count),
+                format_int(stream.compressed_offset),
+                format_int(stream.uncompressed_offset),
+                format_int(stream.compressed_size),
+                format_int(stream.uncompressed_size),
                 format_ratio(stream.compressed_size, stream.uncompressed_size),
                 check_name(stream.check_id),
-                stream.padding
+                format_int(stream.padding)
             ))?;
         }
 
@@ -520,12 +522,12 @@ impl<W: Write> Lister<W> {
 
                 let mut row = format!(
                     "    {:>6} {:>9} {:>15} {:>15} {:>15} {:>15}  {:>5}  {:<check_width$}",
-                    block.stream_number,
-                    block.number_in_stream,
-                    block.compressed_file_offset,
-                    block.uncompressed_file_offset,
-                    block.total_size,
-                    block.uncompressed_size,
+                    format_int(block.stream_number),
+                    format_int(block.number_in_stream),
+                    format_int(block.compressed_file_offset),
+                    format_int(block.uncompressed_file_offset),
+                    format_int(block.total_size),
+                    format_int(block.uncompressed_size),
                     format_ratio(block.total_size, block.uncompressed_size),
                     check_name(block.check_id)
                 );
@@ -534,10 +536,10 @@ impl<W: Write> Lister<W> {
                     row.push_str(&format!(
                         " {:<check_value_width$}  {:>6}  {:<5} {:>15} {:>7} MiB  {}",
                         format_check_value(&details.check),
-                        header.header_size,
+                        format_int(header.header_size.into()),
                         block_flags(&details),
-                        header.compressed_size,
-                        round_up_to_mib(header.decoder_memusage),
+                        format_int(header.compressed_size),
+                        format_int(round_up_to_mib(header.decoder_memusage)),
                         header.filter_chain
                     ));
                 }
@@ -689,22 +691,31 @@ impl<W: Write> Lister<W> {
         }
 
         if self.detail == Detail::Basic {
+            // Unlike the other lines, upstream pads the numbers of the totals to a width in
+            // bytes, which is less than that in characters if a separator of the locale isn't
+            // ASCII.
             self.line(format_args!("{TOTALS_SEPARATOR}"))?;
             return self.line(format_args!(
-                "{:>5} {:>7}  {:>11}  {:>11}  {:>5}  {:<7} {} files",
-                totals.streams,
-                totals.blocks,
-                format_size(totals.compressed_size, false),
-                format_size(totals.uncompressed_size, false),
-                format_ratio(totals.compressed_size, totals.uncompressed_size),
+                "{} {}  {}  {}  {}  {:<7} {} files",
+                pad_bytes(&format_int(totals.streams), 5),
+                pad_bytes(&format_int(totals.blocks), 7),
+                pad_bytes(&format_size(totals.compressed_size, false), 11),
+                pad_bytes(&format_size(totals.uncompressed_size, false), 11),
+                pad_bytes(
+                    &format_ratio(totals.compressed_size, totals.uncompressed_size),
+                    5
+                ),
                 check_names(totals.checks, ","),
-                totals.files
+                format_int(totals.files)
             ));
         }
 
         self.line(format_args!(""))?;
         self.line(format_args!("Totals:"))?;
-        self.line(format_args!("  Number of files:   {}", totals.files))?;
+        self.line(format_args!(
+            "  Number of files:   {}",
+            format_int(totals.files)
+        ))?;
         self.write_verbose_summary(
             totals.streams,
             totals.blocks,
@@ -736,6 +747,12 @@ pub(crate) fn list_output() -> Box<dyn Write> {
     } else {
         Box::new(io::BufWriter::new(stdout()))
     }
+}
+
+/// Returns `text` padded with spaces on the left to `width` bytes like `printf("%*s")` pads
+/// it.
+fn pad_bytes(text: &str, width: usize) -> String {
+    format!("{}{text}", " ".repeat(width.saturating_sub(text.len())))
 }
 
 /// Returns the Block Flags of a block as upstream shows them: `c` if its Block Header stores

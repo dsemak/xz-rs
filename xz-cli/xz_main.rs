@@ -18,6 +18,7 @@ use crate::signals::{
 use crate::terminal::check_compressed_output;
 use crate::utils::argfiles::{NameList, Names};
 use crate::utils::nonprint::init_locale;
+use crate::utils::numeric::use_c_numeric_locale;
 use crate::utils::progname::progname;
 use crate::xz_args::{parse_args, Exit, Invocation, XzArgs};
 
@@ -58,6 +59,11 @@ pub fn xz_main(invocation: Invocation) {
         Ok(args) => args,
         Err(exit) => exit_early(program, exit),
     };
+
+    // Like upstream, numbers are formatted as in the C locale with `--robot`.
+    if config.robot {
+        use_c_numeric_locale();
+    }
 
     // Like upstream, the compression settings are checked against the memory usage limit
     // before anything else is done.

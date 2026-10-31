@@ -23,6 +23,7 @@ use crate::config::{CliConfig, OperationMode};
 use crate::signals;
 use crate::utils::bytes::{format_size, format_size_in_mib};
 use crate::utils::nonprint::mask_nonprint;
+use crate::utils::numeric::format_fixed;
 
 /// Name of standard input in the messages.
 const STDIN_NAME: &str = "(stdin)";
@@ -422,7 +423,7 @@ fn progress_percentage(in_pos: u64, expected_in_size: u64) -> Option<String> {
 
     // Like upstream, 100 % is never shown before processing has finished.
     let percentage = in_pos as f64 / expected_in_size as f64 * 99.9;
-    Some(format!("{percentage:.1} %"))
+    Some(format!("{} %", format_fixed(percentage, 1)))
 }
 
 /// Returns the compressed and uncompressed sizes and the compression ratio like upstream
@@ -446,9 +447,9 @@ fn progress_sizes(compressed: u64, uncompressed: u64, final_sizes: bool) -> Stri
         16.0
     };
     if ratio > 9.999 {
-        format!("{sizes} > 9.999")
+        format!("{sizes} > {}", format_fixed(9.999, 3))
     } else {
-        format!("{sizes} = {ratio:.3}")
+        format!("{sizes} = {}", format_fixed(ratio, 3))
     }
 }
 
@@ -474,7 +475,11 @@ fn progress_speed(uncompressed: u64, elapsed: u64) -> Option<String> {
     }
 
     let precision = if speed > 9.9 { 0 } else { 1 };
-    Some(format!("{speed:.precision$} {}iB/s", UNITS[unit]))
+    Some(format!(
+        "{} {}iB/s",
+        format_fixed(speed, precision),
+        UNITS[unit]
+    ))
 }
 
 /// Returns the elapsed time of `mseconds` milliseconds as `M:SS` or `H:MM:SS` like upstream

@@ -9,6 +9,7 @@ use xz_core::config::StreamSummary;
 use crate::io::{print_message, write_stderr};
 use crate::utils::bytes::round_up_to_mib;
 use crate::utils::nonprint::mask_nonprint;
+use crate::utils::numeric::format_int;
 
 /// Formats `std::io::Error` similar to `strerror(3)` output, without the trailing
 /// `"(os error N)"` suffix that Rust includes by default.
@@ -1037,14 +1038,14 @@ impl Error {
 /// Like upstream, both are rounded up to MiB, except that the limit is shown in bytes if it
 /// is less than one MiB, so that a forgotten suffix is easy to notice.
 pub(crate) fn memory_needed_message(required: u64, limit: u64) -> String {
-    let required = round_up_to_mib(required);
+    let required = format_int(round_up_to_mib(required));
     if limit == u64::MAX {
         return format!("{required} MiB of memory is required. The limiter is disabled.");
     }
     let limit = if limit < 1024 * 1024 {
-        format!("{limit} B")
+        format!("{} B", format_int(limit))
     } else {
-        format!("{} MiB", round_up_to_mib(limit))
+        format!("{} MiB", format_int(round_up_to_mib(limit)))
     };
     format!("{required} MiB of memory is required. The limit is {limit}.")
 }

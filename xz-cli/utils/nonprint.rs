@@ -24,6 +24,8 @@ use std::borrow::Cow;
 use std::ffi::OsStr;
 use std::sync::OnceLock;
 
+use crate::utils::numeric::init_numeric_locale;
+
 /// Character set of the locale, which decides which characters are printable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Charset {
@@ -40,18 +42,49 @@ static CHARSET: OnceLock<Charset> = OnceLock::new();
 /// returns: the last 256 code points of the Supplementary Private Use Area-B.
 const BYTE_CHARS: u32 = 0x10_FF00;
 
-/// Selects the locale for classifying characters from the environment (`LC_ALL`,
-/// `LC_CTYPE` and `LANG`), like upstream `setlocale(LC_ALL, "")` does for masking
-/// non-printable characters in messages. Without it, the C locale is used.
+/// Selects the locale for classifying characters and for formatting numbers from the
+/// environment (`LC_ALL`, `LC_CTYPE`, `LC_NUMERIC` and `LANG`), like upstream
+/// `setlocale(LC_ALL, "")` does for masking non-printable characters in messages and for
+/// formatting numbers (see [`crate::utils::numeric`]). Without it, the C locale is used.
 ///
-/// The other categories of the locale are kept, since the messages aren't translated.
+/// The other categories of the locale are kept, since the messages aren't translated. Like
+/// with upstream, whose `setlocale(LC_ALL, "")` fails as a whole, the C locale is kept for
+/// every category if the locale of any category in the environment doesn't exist, such as
+/// with `LC_CTYPE=UTF-8`, which an SSH client on macOS may pass to a server.
 ///
 /// Call it at the start of the program, before other threads are started, as upstream does:
 /// it calls `setlocale()`, which isn't thread-safe, so calling it while another thread uses
 /// the locale, such as with a locale-dependent function of the C library, is undefined
 /// behaviour in the C library. Only the first call selects the locale.
 pub fn init_locale() {
-    CHARSET.get_or_init(locale_charset);
+    CHARSET.get_or_init(|| {
+        if !environment_locale_exists() {
+            return Charset::Ascii;
+        }
+        init_numeric_locale();
+        locale_charset()
+    });
+}
+
+/// Returns whether the locale of every category in the environment exists, so that upstream
+/// `setlocale(LC_ALL, "")` would succeed.
+#[cfg(unix)]
+fn environment_locale_exists() -> bool {
+    // SAFETY: the locale name is a valid C string. Like setlocale(LC_ALL, ""), newlocale()
+    // reads the locale of each category from the environment, and fails if any is missing.
+    let locale = unsafe { libc::newlocale(libc::LC_ALL_MASK, c"".as_ptr(), std::ptr::null_mut()) };
+    if locale.is_null() {
+        return false;
+    }
+    // SAFETY: the locale exists and isn't used after it is freed.
+    unsafe { libc::freelocale(locale) };
+    true
+}
+
+/// Returns `true`: on Windows, the locale doesn't depend on the environment.
+#[cfg(not(unix))]
+fn environment_locale_exists() -> bool {
+    true
 }
 
 /// Selects the locale for classifying characters from the environment and returns its

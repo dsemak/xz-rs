@@ -75,18 +75,19 @@ impl BinaryType {
     ///
     /// Our binaries are invoked with their plain name, like upstream binaries found in
     /// `PATH`, since like upstream they prefix their messages with the name they are invoked
-    /// with and select their mode by it.
+    /// with and select their mode by it. The binary runs in the C locale, whatever the locale
+    /// of the user (see [`use_c_locale`]).
     ///
     /// # Panics
     ///
     /// Panics if the binary cannot be found.
     pub fn command(&self) -> std::process::Command {
-        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut command = std::process::Command::new(self.get_path());
         #[cfg(unix)]
         if let BinaryType::Cargo(name) = self {
             std::os::unix::process::CommandExt::arg0(&mut command, name);
         }
+        use_c_locale(&mut command);
         command
     }
 
@@ -281,6 +282,18 @@ fn find_system_binary(name: &str) -> Option<String> {
 /// Upstream XZ Utils release whose behaviour the comparisons with installed upstream binaries
 /// expect.
 pub const UPSTREAM_VERSION: &str = "5.8.4";
+
+/// Removes the locale variables of the environment (`LANG` and `LC_*`) from `command`, so
+/// that the binary runs in the C locale whatever the locale of the user, like the numbers and
+/// the masking of the messages the tests expect, while a test may still select a locale in
+/// the environment of the command.
+fn use_c_locale(command: &mut std::process::Command) {
+    for (name, _) in std::env::vars_os() {
+        if name == "LANG" || name.as_encoded_bytes().starts_with(b"LC_") {
+            command.env_remove(name);
+        }
+    }
+}
 
 /// Upstream binaries looked up by [`find_upstream_binary`], by name.
 static UPSTREAM_BINARIES: Mutex<BTreeMap<String, Option<String>>> = Mutex::new(BTreeMap::new());
@@ -712,6 +725,7 @@ impl Fixture {
             }
         }
         let mut command = std::process::Command::new(&path);
+        use_c_locale(&mut command);
         command
             .arg0(argv0)
             .args(args)

@@ -6,6 +6,7 @@ use xz_core::{cpu_threads, LiblzmaVersion};
 
 use crate::args::Limits;
 use crate::utils::bytes::round_up_to_mib;
+use crate::utils::numeric::format_int;
 
 /// Text of `--help` after the usage line, like that of upstream `xz`, without the addresses
 /// for reporting bugs and of the home page of XZ Utils.
@@ -221,7 +222,11 @@ pub(super) fn info_memory(limits: &Limits, robot: bool) -> String {
     let row = |label: &str, value: String| format!("  {label:<width$}  {value}\n");
     let size = |bytes: u64| match bytes {
         0 | u64::MAX => "Disabled".to_string(),
-        bytes => format!("{} MiB ({bytes} B)", round_up_to_mib(bytes)),
+        bytes => format!(
+            "{} MiB ({} B)",
+            format_int(round_up_to_mib(bytes)),
+            format_int(bytes)
+        ),
     };
 
     let mut text = String::from("Hardware information:\n");
