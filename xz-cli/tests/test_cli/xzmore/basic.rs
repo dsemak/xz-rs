@@ -112,8 +112,6 @@ add_test!(stdin_plain_passes_through_to_pager, async {
 add_test!(input_is_shown_as_it_is_decompressed, async {
     let mut child = tokio::process::Command::from(BinaryType::cargo("xzmore").command())
         .env("PAGER", "cat")
-        .env_remove("XZ_DEFAULTS")
-        .env_remove("XZ_OPT")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())

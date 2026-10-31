@@ -122,8 +122,6 @@ add_test!(input_is_shown_as_it_is_decompressed, async {
     }
     let mut child = tokio::process::Command::from(BinaryType::cargo("xzless").command())
         .env("PATH", path_with_first(&xz_dir()))
-        .env_remove("XZ_DEFAULTS")
-        .env_remove("XZ_OPT")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())

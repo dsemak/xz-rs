@@ -75,8 +75,9 @@ impl BinaryType {
     ///
     /// Our binaries are invoked with their plain name, like upstream binaries found in
     /// `PATH`, since like upstream they prefix their messages with the name they are invoked
-    /// with and select their mode by it. The binary runs in the C locale, whatever the locale
-    /// of the user (see [`use_c_locale`]).
+    /// with and select their mode by it. The binary runs in the C locale and without the
+    /// options of the user for xz and `POSIXLY_CORRECT`, whatever the environment of the user
+    /// (see [`isolate_environment`]).
     ///
     /// # Panics
     ///
@@ -87,7 +88,7 @@ impl BinaryType {
         if let BinaryType::Cargo(name) = self {
             std::os::unix::process::CommandExt::arg0(&mut command, name);
         }
-        use_c_locale(&mut command);
+        isolate_environment(&mut command);
         command
     }
 
@@ -283,16 +284,23 @@ fn find_system_binary(name: &str) -> Option<String> {
 /// expect.
 pub const UPSTREAM_VERSION: &str = "5.8.4";
 
-/// Removes the locale variables of the environment (`LANG` and `LC_*`) from `command`, so
-/// that the binary runs in the C locale whatever the locale of the user, like the numbers and
-/// the masking of the messages the tests expect, while a test may still select a locale in
-/// the environment of the command.
-fn use_c_locale(command: &mut std::process::Command) {
+/// Removes the variables of the environment that change the results of the tests from
+/// `command`, while a test may still set them in the environment of the command.
+///
+/// These are the locale variables (`LANG` and `LC_*`), so that the binary runs in the C
+/// locale whatever the locale of the user, like the numbers and the masking of the messages
+/// the tests expect, the options that the user sets for xz (`XZ_DEFAULTS` and `XZ_OPT`), and
+/// `POSIXLY_CORRECT`, which makes the options end at the first file name.
+fn isolate_environment(command: &mut std::process::Command) {
     for (name, _) in std::env::vars_os() {
         if name == "LANG" || name.as_encoded_bytes().starts_with(b"LC_") {
             command.env_remove(name);
         }
     }
+    command
+        .env_remove("XZ_DEFAULTS")
+        .env_remove("XZ_OPT")
+        .env_remove("POSIXLY_CORRECT");
 }
 
 /// Upstream binaries looked up by [`find_upstream_binary`], by name.
@@ -540,14 +548,8 @@ impl Fixture {
         kill_receiver: oneshot::Receiver<()>,
     ) -> Output {
         let mut command = tokio::process::Command::from(binary_type.command());
-        // The options that the user sets for xz in the environment, and `POSIXLY_CORRECT`,
-        // which makes the options end at the first file name, must not change the results,
-        // while a test may set them in `env_vars`.
         command
             .args(args)
-            .env_remove("XZ_DEFAULTS")
-            .env_remove("XZ_OPT")
-            .env_remove("POSIXLY_CORRECT")
             .envs(env_vars.iter().copied())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -725,14 +727,11 @@ impl Fixture {
             }
         }
         let mut command = std::process::Command::new(&path);
-        use_c_locale(&mut command);
+        isolate_environment(&mut command);
         command
             .arg0(argv0)
             .args(args)
             .current_dir(self.root_dir_path())
-            .env_remove("XZ_DEFAULTS")
-            .env_remove("XZ_OPT")
-            .env_remove("POSIXLY_CORRECT")
             .stdin(if stdin.is_empty() {
                 Stdio::null()
             } else {
@@ -853,4 +852,26 @@ impl Fixture {
         drop(kill_sender);
         output
     }
+}
+
+// Test that the commands of the binaries run without the options of the user for xz and
+// `POSIXLY_CORRECT`, whether or not they are set in the environment of the tests, while a test
+// may still set them.
+#[test]
+fn command_removes_options_of_user() {
+    const NAMES: [&str; 3] = ["XZ_DEFAULTS", "XZ_OPT", "POSIXLY_CORRECT"];
+
+    let command = BinaryType::cargo("xz").command();
+    let envs: BTreeMap<_, _> = command.get_envs().collect();
+    for name in NAMES {
+        assert_eq!(envs.get(std::ffi::OsStr::new(name)), Some(&None), "{name}");
+    }
+
+    let mut command = BinaryType::cargo("xz").command();
+    command.env("XZ_OPT", "-v");
+    let envs: BTreeMap<_, _> = command.get_envs().collect();
+    assert_eq!(
+        envs.get(std::ffi::OsStr::new("XZ_OPT")),
+        Some(&Some(std::ffi::OsStr::new("-v")))
+    );
 }

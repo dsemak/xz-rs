@@ -11,7 +11,7 @@ use std::io::{Seek, SeekFrom, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
-use std::process::{Command, Output, Stdio};
+use std::process::{Output, Stdio};
 
 use tempfile::TempDir;
 
@@ -29,13 +29,9 @@ struct Run<'a> {
 }
 
 impl Run<'_> {
-    /// Runs our binary or, if `upstream` is the path of the upstream one, that binary in
-    /// `dir`, writing its standard output to `stdout`.
-    fn output(&self, upstream: Option<&str>, dir: &Path, stdout: &File) -> Output {
-        let mut command = match upstream {
-            None => BinaryType::cargo(self.name).command(),
-            Some(path) => Command::new(path),
-        };
+    /// Runs `binary` in `dir`, writing its standard output to `stdout`.
+    fn output(&self, binary: &BinaryType, dir: &Path, stdout: &File) -> Output {
+        let mut command = binary.command();
         let stdin = match self.stdin {
             Some(name) => Stdio::from(File::open(dir.join(name)).unwrap()),
             None => Stdio::null(),
@@ -120,14 +116,18 @@ fn run_compared(
 ) -> Written {
     let holes = supports_holes(dir);
     let path = dir.join("out");
-    let upstream = find_upstream_binary(run.name);
+    // The system binary is the one in `PATH` that `find_upstream_binary` has found to be the
+    // reference release.
+    let upstream = find_upstream_binary(run.name)
+        .is_some()
+        .then(|| BinaryType::system(run.name));
     let mut ours = None;
-    for binary in [Some(None), upstream.as_deref().map(Some)]
+    for binary in [Some(BinaryType::cargo(run.name)), upstream]
         .into_iter()
         .flatten()
     {
         let stdout = open(&path);
-        let output = run.output(binary, dir, &stdout);
+        let output = run.output(&binary, dir, &stdout);
         check(&output, &stdout);
         drop(stdout);
         let written = Written {
