@@ -16,8 +16,8 @@ use crate::error::{
 use crate::format::list::{list_output, Lister};
 use crate::format::progress::{FileProgress, ProgressIndicator, ProgressUpdate};
 use crate::io::{
-    generate_output_filename, input_reader, open_output, open_source_file, stderr_failed,
-    FileIdentity, NonblockingMode, OutputFile,
+    generate_output_filename, input_reader, open_output, open_source_file, open_sparse_stdout,
+    stderr_failed, FileIdentity, NonblockingMode, OutputFile,
 };
 use crate::operations::{
     check_list_format, finish_compression, list_file, list_file_with, start_compression,
@@ -359,8 +359,8 @@ fn process_file_with_warnings(
                 config.suffix.as_deref(),
                 config.format,
             )?;
-            // When decompressing to a file, attempt to create sparse output by seeking over
-            // long zero runs.
+            // When decompressing to a file, create sparse output like upstream by turning
+            // blocks of zeros into holes.
             let sparse = config.mode == OperationMode::Decompress && config.sparse;
             // Like upstream, the output is synchronized only if the input is going to be
             // removed.
@@ -372,7 +372,8 @@ fn process_file_with_warnings(
     };
     let mut file_output;
     let mut stdout_output;
-    let _stdout_mode;
+    let mut stdout_mode;
+    let mut sparse_stdout = None;
     let output: &mut dyn io::Write = match output_file.as_mut() {
         Some((file, _)) => {
             file_output = AbortOnSignal::new(file);
@@ -381,14 +382,35 @@ fn process_file_with_warnings(
         None => {
             // Like upstream, standard output is written in non-blocking mode until the file
             // has been processed, unless it isn't written at all, like with `--test`.
-            _stdout_mode = (config.mode != OperationMode::Test).then(NonblockingMode::stdout);
-            stdout_output = open_output(None, config)?;
-            &mut stdout_output
+            stdout_mode = (config.mode != OperationMode::Test).then(NonblockingMode::stdout);
+            // Like upstream, decompressed data is written sparsely to standard output too if
+            // it is a regular file.
+            if config.mode == OperationMode::Decompress && config.sparse {
+                sparse_stdout = stdout_mode.as_mut().and_then(open_sparse_stdout);
+            }
+            match sparse_stdout.as_mut() {
+                Some(writer) => writer,
+                None => {
+                    stdout_output = open_output(None, config)?;
+                    &mut stdout_output
+                }
+            }
         }
     };
 
     report.progress().start(in_size);
     let result = run_operation(operation, output, input_path, is_stdin, config, report);
+    if result.is_err() {
+        if let Some(writer) = &mut sparse_stdout {
+            // The operation has failed, which is reported instead of a failure to write the
+            // rest of the data it has produced. Upstream writes out its last incomplete block
+            // only when decoding fails, but this differs from it only in where the zeros at
+            // the end of the output are placed, since the writer doesn't hold back other data.
+            // After a failure to write, no zeros are pending, and after a signal, writing is
+            // refused, so this does nothing then.
+            let _ = writer.write_incomplete_block();
+        }
+    }
 
     // Like upstream, completing the output and removing the input is not interrupted by
     // signals. A signal caught meanwhile is handled after this file.

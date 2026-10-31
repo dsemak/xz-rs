@@ -230,9 +230,12 @@ pub(crate) fn stdin() -> io::Stdin {
 /// Like upstream, if the mode can't be changed, the file descriptor is used as it is, and
 /// nothing is done on non-Unix platforms.
 pub(crate) struct NonblockingMode {
-    /// The file descriptor and the status flags to restore, if they have been changed
+    /// The file descriptor and the status flags it had, if they could be read
     #[cfg(unix)]
-    restore: Option<(libc::c_int, libc::c_int)>,
+    flags: Option<(libc::c_int, libc::c_int)>,
+    /// Whether the status flags have been changed, which restores them when this is dropped
+    #[cfg(unix)]
+    changed: bool,
 }
 
 impl NonblockingMode {
@@ -262,15 +265,57 @@ impl NonblockingMode {
     /// happens only if `fd` isn't open. Here, it is then read or written as it is.
     #[cfg(unix)]
     fn enable(fd: libc::c_int) -> Self {
-        // SAFETY: fcntl() with F_GETFL and F_SETFL has no memory safety requirements.
-        let restore = unsafe {
-            let flags = libc::fcntl(fd, libc::F_GETFL);
-            (flags != -1
-                && flags & libc::O_NONBLOCK == 0
-                && libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) != -1)
-                .then_some((fd, flags))
+        // SAFETY: fcntl() with F_GETFL has no memory safety requirements.
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        if flags == -1 {
+            return Self {
+                flags: None,
+                changed: false,
+            };
+        }
+        // SAFETY: fcntl() with F_SETFL has no memory safety requirements.
+        let changed = flags & libc::O_NONBLOCK == 0
+            && unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } != -1;
+        Self {
+            flags: Some((fd, flags)),
+            changed,
+        }
+    }
+
+    /// Prepares the file descriptor for writing sparse output at its current position, like
+    /// upstream `xz` does for standard output that is a regular file of size `size`.
+    ///
+    /// Seeking over a hole is impossible with `O_APPEND`, so like upstream, the flag is
+    /// turned off until this is dropped, and the position is moved to the end of the file,
+    /// where writing would have appended the output. Without `O_APPEND`, sparse output is
+    /// written only if the position is at the end of the file, since seeking over data that
+    /// follows it would leave that data in the output instead of zeros.
+    ///
+    /// Returns `false` if sparse output can't be written.
+    #[cfg(unix)]
+    fn prepare_sparse(&mut self, size: u64) -> bool {
+        let Some((fd, flags)) = self.flags else {
+            return false;
         };
-        Self { restore }
+        let mut file = RawStdio(fd);
+
+        if flags & libc::O_APPEND == 0 {
+            return io::Seek::stream_position(&mut file).is_ok_and(|position| position == size);
+        }
+
+        if io::Seek::seek(&mut file, io::SeekFrom::End(0)).is_err() {
+            return false;
+        }
+        let mut new_flags = flags & !libc::O_APPEND;
+        if self.changed {
+            new_flags |= libc::O_NONBLOCK;
+        }
+        // SAFETY: fcntl() with F_SETFL has no memory safety requirements.
+        if unsafe { libc::fcntl(fd, libc::F_SETFL, new_flags) } == -1 {
+            return false;
+        }
+        self.changed = true;
+        true
     }
 }
 
@@ -279,11 +324,49 @@ impl Drop for NonblockingMode {
         // Upstream reports a failure to restore the status flags, but restoring the flags that
         // have been read from a file descriptor that is still open can't fail.
         #[cfg(unix)]
-        if let Some((fd, flags)) = self.restore {
+        if let (Some((fd, flags)), true) = (self.flags, self.changed) {
             // SAFETY: fcntl() with F_SETFL has no memory safety requirements.
             unsafe { libc::fcntl(fd, libc::F_SETFL, flags) };
         }
     }
+}
+
+/// A writer of sparse output to standard output (see [`open_sparse_stdout`]).
+#[cfg(unix)]
+pub(crate) type SparseStdout = SparseFileWriter<AbortOnSignal<RawStdio>>;
+
+/// A writer of sparse output to standard output, which is never created on non-Unix
+/// platforms (see [`open_sparse_stdout`]).
+#[cfg(not(unix))]
+pub(crate) type SparseStdout = SparseFileWriter<File>;
+
+/// Returns a writer of sparse output to standard output, which `mode` has put into
+/// non-blocking mode, if standard output is a regular file that it can be written to (see
+/// [`NonblockingMode::prepare_sparse`]), like upstream `xz` writes decompressed data.
+///
+/// Like with [`open_output`], writing fails once a signal that aborts the operation has been
+/// caught.
+#[cfg(unix)]
+pub(crate) fn open_sparse_stdout(mode: &mut NonblockingMode) -> Option<SparseStdout> {
+    let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: `stat` is valid for writes of a `struct stat`, which `fstat()` initializes if
+    // it succeeds.
+    if unsafe { libc::fstat(libc::STDOUT_FILENO, stat.as_mut_ptr()) } != 0 {
+        return None;
+    }
+    // SAFETY: `fstat()` has succeeded.
+    let stat = unsafe { stat.assume_init() };
+    let size = u64::try_from(stat.st_size).ok()?;
+    let regular = stat.st_mode & libc::S_IFMT == libc::S_IFREG;
+    (regular && mode.prepare_sparse(size))
+        .then(|| SparseFileWriter::new(AbortOnSignal::nonblocking(stdout())))
+}
+
+/// Returns `None`, since like upstream, sparse output isn't written to standard output on
+/// non-Unix platforms.
+#[cfg(not(unix))]
+pub(crate) fn open_sparse_stdout(_mode: &mut NonblockingMode) -> Option<SparseStdout> {
+    None
 }
 
 /// Returns a buffered reader of the input `file` opened with [`open_source_file`], or of
@@ -711,6 +794,29 @@ impl io::Write for RawStdio {
 
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
+    }
+}
+
+#[cfg(unix)]
+impl io::Seek for RawStdio {
+    fn seek(&mut self, pos: io::SeekFrom) -> io::Result<u64> {
+        let (offset, whence) = match pos {
+            io::SeekFrom::Start(offset) => (
+                libc::off_t::try_from(offset).map_err(io::Error::other)?,
+                libc::SEEK_SET,
+            ),
+            io::SeekFrom::Current(offset) => (
+                libc::off_t::try_from(offset).map_err(io::Error::other)?,
+                libc::SEEK_CUR,
+            ),
+            io::SeekFrom::End(offset) => (
+                libc::off_t::try_from(offset).map_err(io::Error::other)?,
+                libc::SEEK_END,
+            ),
+        };
+        // SAFETY: lseek() has no memory safety requirements.
+        let position = unsafe { libc::lseek(self.0, offset, whence) };
+        u64::try_from(position).map_err(|_| io::Error::last_os_error())
     }
 }
 

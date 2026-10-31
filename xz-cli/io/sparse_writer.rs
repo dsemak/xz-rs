@@ -4,157 +4,189 @@ use std::fs::File;
 use std::io;
 use std::io::{Seek, SeekFrom, Write};
 
-use crate::config::DEFAULT_BUFFER_SIZE;
+/// The size of the blocks of the output that are turned into holes if they contain only
+/// zeros, which is the size of the I/O buffer of upstream `xz` (`IO_BUFFER_SIZE`).
+const BLOCK_SIZE: usize = 8192;
 
-/// A writer that attempts to create sparse files by turning long runs of zeros into holes.
+/// The largest hole that is left pending. Like upstream, a block of zeros that would make
+/// the pending hole larger is written as it is, so that seeking over the hole cannot
+/// overflow `off_t`.
+#[cfg(unix)]
+const MAX_PENDING_HOLE: u64 = 1 << (std::mem::size_of::<libc::off_t>() * 8 - 2);
+
+/// The largest hole that is left pending. Like upstream, a block of zeros that would make
+/// the pending hole larger is written as it is, so that seeking over the hole cannot
+/// overflow the 64-bit file offset.
+#[cfg(not(unix))]
+const MAX_PENDING_HOLE: u64 = 1 << (u64::BITS - 2);
+
+/// Zeros that are written as they are.
+const ZEROS: [u8; BLOCK_SIZE] = [0; BLOCK_SIZE];
+
+/// A writer that creates sparse files by turning blocks of zeros into holes.
 ///
-/// This is used to mimic upstream `xz` behavior when decompressing to a regular file.
+/// This mimics upstream `xz`, which does this when decompressing to a regular file: the
+/// output is divided into blocks of [`BLOCK_SIZE`] bytes from its start, and each block that
+/// contains only zeros is skipped over by seeking, except the last block if it is incomplete.
+/// The other blocks are written as they are. Since the output is written at the position of
+/// `inner` and seeking is relative to it, the output can be appended to existing data.
 ///
-/// Like upstream, the data of each write reaches the file before the write returns, except
-/// for the zeros at its end that may still become a hole. The buffer only joins the parts of
-/// a write between short runs of zeros.
-pub(crate) struct SparseFileWriter {
-    inner: io::BufWriter<File>,
-    pending_zeros: usize,
-    logical_pos: u64,
-    threshold: usize,
+/// The data of each write reaches the output before the write returns, except for the zeros
+/// at its end that may still become a hole. Once all data has been
+/// written, [`Write::flush`] must be called to write out the zeros that are still pending,
+/// which makes the output as long as the data written to it (see also
+/// [`Self::write_incomplete_block`]).
+pub(crate) struct SparseFileWriter<W = File> {
+    inner: W,
+    /// The number of bytes written to this writer
+    position: u64,
+    /// The number of zeros at the end of the data written that haven't been written out
+    pending_zeros: u64,
 }
 
-impl SparseFileWriter {
-    /// Creates a sparse writer using a conservative default threshold.
-    pub(crate) fn new(file: File) -> Self {
-        Self::with_threshold(file, Self::default_threshold())
-    }
-
-    /// Creates a sparse writer that will turn zero runs >= `threshold` into holes.
-    pub(crate) fn with_threshold(file: File, threshold: usize) -> Self {
+impl<W: Write + Seek> SparseFileWriter<W> {
+    /// Creates a sparse writer that writes to `inner` at its current position.
+    pub(crate) fn new(inner: W) -> Self {
         Self {
-            inner: io::BufWriter::with_capacity(DEFAULT_BUFFER_SIZE, file),
+            inner,
+            position: 0,
             pending_zeros: 0,
-            logical_pos: 0,
-            threshold: threshold.max(1),
         }
     }
 
-    /// Finishes the output and returns the underlying file.
+    /// Finishes the output and returns the underlying writer.
     ///
-    /// Pending zeros are turned into a hole, the file length is set to the logical length and
-    /// buffered data is written out.
+    /// The zeros that are still pending are written out (see [`Write::flush`]).
     ///
     /// # Errors
     ///
-    /// Returns an error if seeking, setting the file length or writing fails.
-    pub(crate) fn into_inner(mut self) -> io::Result<File> {
+    /// Returns an error if seeking or writing fails.
+    pub(crate) fn into_inner(mut self) -> io::Result<W> {
         self.flush()?;
-        self.inner
-            .into_inner()
-            .map_err(io::IntoInnerError::into_error)
+        Ok(self.inner)
     }
 
-    /// Closes the file without writing out buffered data or pending zeros.
-    pub(crate) fn discard(self) {
-        drop(self.inner.into_parts());
-    }
-
-    const fn default_threshold() -> usize {
-        // Upstream `xz` uses sparse output by default when possible. We keep the threshold
-        // conservative to avoid excessive seeks for short zero runs.
-        4096
-    }
-
-    fn write_literal_zeros(&mut self, mut len: usize) -> io::Result<()> {
-        const ZERO_BUF: [u8; 8192] = [0; 8192];
-
-        while len > 0 {
-            let chunk = len.min(ZERO_BUF.len());
-            self.inner.write_all(&ZERO_BUF[..chunk])?;
-            self.logical_pos = self
-                .logical_pos
-                .checked_add(chunk as u64)
-                .ok_or_else(|| io::Error::other("Sparse write overflow"))?;
-            len -= chunk;
+    /// Writes out the pending zeros of the incomplete block at the end of the data written so
+    /// far, if any, like upstream `xz` writes the data it has decoded before decoding fails.
+    ///
+    /// Unlike [`Write::flush`], a hole at the end is left out of the output, as upstream
+    /// does.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if seeking or writing fails.
+    pub(crate) fn write_incomplete_block(&mut self) -> io::Result<()> {
+        let in_block = self.pending_zeros_in_block();
+        if in_block > 0 {
+            self.write_pending_zeros(in_block)?;
         }
         Ok(())
     }
 
-    fn flush_pending_zeros(&mut self) -> io::Result<()> {
-        if self.pending_zeros == 0 {
+    /// Closes the output without writing out the zeros that are still pending.
+    pub(crate) fn discard(self) {
+        drop(self.inner);
+    }
+
+    /// Returns the underlying writer.
+    #[cfg(test)]
+    pub(crate) fn get_mut(&mut self) -> &mut W {
+        &mut self.inner
+    }
+
+    /// Returns the number of bytes of the block at the end of the data written so far.
+    fn block_len(&self) -> usize {
+        // The remainder is smaller than `BLOCK_SIZE`.
+        (self.position % BLOCK_SIZE as u64) as usize
+    }
+
+    /// Returns the number of pending zeros in the block at the end of the data written so
+    /// far.
+    fn pending_zeros_in_block(&self) -> usize {
+        // The result is at most the length of the block.
+        self.pending_zeros.min(self.block_len() as u64) as usize
+    }
+
+    /// Writes out the pending zeros, the last `in_block` of which belong to the current
+    /// block (at most [`BLOCK_SIZE`]), after seeking over those before them, which are a
+    /// hole of complete blocks.
+    fn write_pending_zeros(&mut self, in_block: usize) -> io::Result<()> {
+        let hole = self.pending_zeros - in_block as u64;
+        self.pending_zeros = 0;
+        self.skip(hole)?;
+        self.inner.write_all(&ZEROS[..in_block])
+    }
+
+    /// Seeks forward over a hole of `len` bytes.
+    fn skip(&mut self, len: u64) -> io::Result<()> {
+        if len > 0 {
+            // The hole is at most a block larger than `MAX_PENDING_HOLE`, so it fits in `i64`.
+            let offset = i64::try_from(len).map_err(io::Error::other)?;
+            self.inner.seek(SeekFrom::Current(offset))?;
+        }
+        Ok(())
+    }
+
+    /// Writes `data`, which doesn't extend past the end of the current block.
+    fn write_in_block(&mut self, data: &[u8]) -> io::Result<()> {
+        let len = data.len() as u64;
+        if data.iter().all(|&byte| byte == 0) {
+            self.pending_zeros += len;
+            self.position += len;
+            // A complete block is turned into a hole only if all of it is pending zeros and
+            // the hole before it isn't too large already.
+            if self.block_len() == 0
+                && (self.pending_zeros < BLOCK_SIZE as u64
+                    || self.pending_zeros - BLOCK_SIZE as u64 >= MAX_PENDING_HOLE)
+            {
+                // The result is at most `BLOCK_SIZE`.
+                let in_block = self.pending_zeros.min(BLOCK_SIZE as u64) as usize;
+                self.write_pending_zeros(in_block)?;
+            }
             return Ok(());
         }
 
-        let pending = self.pending_zeros;
-        self.pending_zeros = 0;
-
-        if pending >= self.threshold {
-            // Flush buffered data before seeking.
-            self.inner.flush()?;
-
-            let new_pos = self
-                .logical_pos
-                .checked_add(pending as u64)
-                .ok_or_else(|| io::Error::other("Sparse seek overflow"))?;
-
-            self.inner.get_mut().seek(SeekFrom::Start(new_pos))?;
-            self.logical_pos = new_pos;
-            Ok(())
-        } else {
-            self.write_literal_zeros(pending)
-        }
-    }
-
-    fn finalize_len(&mut self) -> io::Result<()> {
-        // If we have an unmaterialized hole at EOF, we must still ensure the file length matches
-        // the logical length.
-        self.inner.flush()?;
-        self.inner.get_mut().set_len(self.logical_pos)?;
+        self.write_pending_zeros(self.pending_zeros_in_block())?;
+        self.inner.write_all(data)?;
+        self.position += len;
         Ok(())
     }
 }
 
-impl io::Write for SparseFileWriter {
+impl<W: Write + Seek> Write for SparseFileWriter<W> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         // We always consume the whole buffer or return an error.
         self.write_all(buf)?;
         Ok(buf.len())
     }
 
-    fn write_all(&mut self, buf: &[u8]) -> io::Result<()> {
-        let mut i = 0usize;
-        while i < buf.len() {
-            // Collect zero run.
-            if buf[i] == 0 {
-                let start = i;
-                while i < buf.len() && buf[i] == 0 {
-                    i += 1;
-                }
-                self.pending_zeros = self.pending_zeros.saturating_add(i - start);
-                if self.pending_zeros >= self.threshold {
-                    self.flush_pending_zeros()?;
-                }
-                continue;
-            }
-
-            // Before writing non-zero bytes, materialize pending zeros.
-            self.flush_pending_zeros()?;
-
-            let start = i;
-            while i < buf.len() && buf[i] != 0 {
-                i += 1;
-            }
-            self.inner.write_all(&buf[start..i])?;
-            self.logical_pos = self
-                .logical_pos
-                .checked_add((i - start) as u64)
-                .ok_or_else(|| io::Error::other("Sparse write overflow"))?;
+    fn write_all(&mut self, mut buf: &[u8]) -> io::Result<()> {
+        while !buf.is_empty() {
+            let block_left = BLOCK_SIZE - self.block_len();
+            let (data, rest) = buf.split_at(buf.len().min(block_left));
+            self.write_in_block(data)?;
+            buf = rest;
         }
-
-        // Write the data out now, so that an error is reported for the write that lost it.
-        self.inner.flush()
+        Ok(())
     }
 
+    /// Writes out the zeros that are still pending, like upstream `xz` does when it closes
+    /// the output: the zeros of an incomplete last block are written as they are, and a
+    /// hole at the end is created by seeking over all but its last byte, which is written.
+    ///
+    /// Like upstream, the length of the output isn't set with `ftruncate()`, which doesn't
+    /// work on all file systems and would cut data that follows the output.
     fn flush(&mut self) -> io::Result<()> {
-        self.flush_pending_zeros()?;
-        self.finalize_len()?;
+        if self.pending_zeros > 0 {
+            let in_block = self.pending_zeros_in_block();
+            if in_block == 0 {
+                self.skip(self.pending_zeros - 1)?;
+                self.pending_zeros = 0;
+                self.inner.write_all(&ZEROS[..1])?;
+            } else {
+                self.write_pending_zeros(in_block)?;
+            }
+        }
         self.inner.flush()
     }
 }

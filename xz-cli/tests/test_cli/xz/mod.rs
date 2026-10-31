@@ -12,4 +12,6 @@ mod list;
 mod memlimit;
 pub(crate) mod options;
 mod progress;
+#[cfg(unix)]
+mod sparse_stdout;
 mod vectors;

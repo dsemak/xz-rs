@@ -213,7 +213,7 @@ fn finish_file(
     input_metadata: &Metadata,
     warnings: &mut dyn WarningSink,
 ) -> Result<()> {
-    // Seeking or setting the length of a sparse file can fail here too. Unlike upstream,
+    // Seeking over a hole at the end of a sparse file can fail here too. Unlike upstream,
     // which reports a failed seek as "Seeking failed when trying to create a sparse file",
     // every failure is reported as a write error, since the sparse writer doesn't tell
     // which step failed.

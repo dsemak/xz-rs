@@ -977,6 +977,14 @@ impl<T: io::Write> io::Write for AbortOnSignal<T> {
     }
 }
 
+/// Seeking isn't interrupted by signals, so like in upstream xz, it is neither checked nor
+/// retried.
+impl<T: io::Seek> io::Seek for AbortOnSignal<T> {
+    fn seek(&mut self, pos: io::SeekFrom) -> io::Result<u64> {
+        self.inner.seek(pos)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::io::{self, Read, Write};

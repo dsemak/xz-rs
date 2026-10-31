@@ -22,9 +22,9 @@ fn temp_file(name: &str) -> io::Result<(TempDir, PathBuf)> {
     Ok((dir, path))
 }
 
-/// Sparse writer preserves correct length for all-zero output.
+/// Sparse writer extends all-zero output over its trailing hole to the full length.
 #[test]
-fn sparse_writer_sets_len_for_trailing_hole() {
+fn sparse_writer_extends_output_over_trailing_hole() {
     let (_dir, path) = temp_file("all-zero.tmp").unwrap();
 
     let file = File::create(&path).unwrap();
@@ -83,53 +83,180 @@ fn sparse_writer_keeps_data_around_hole() {
     assert_eq!(&tail, b"XYZ");
 }
 
-/// Small zero runs below the threshold are written literally.
-#[test]
-fn sparse_writer_writes_small_zero_runs_literally() {
-    let (_dir, path) = temp_file("small-zero.tmp").unwrap();
-
-    let file = File::create(&path).unwrap();
-    let mut w = SparseFileWriter::with_threshold(file, 1 << 20);
-
-    let mut data = Vec::new();
-    data.extend_from_slice(b"ABC");
-    data.extend(std::iter::repeat_n(0u8, 1024));
-    data.extend_from_slice(b"XYZ");
-
-    w.write_all(&data).unwrap();
-    w.flush().unwrap();
-
-    let mut read_back = Vec::new();
-    File::open(&path)
-        .unwrap()
-        .read_to_end(&mut read_back)
-        .unwrap();
-    assert_eq!(read_back, data);
+/// What [`Recorder`] has received.
+#[derive(Debug, PartialEq)]
+enum Op {
+    /// Writing data, which has this length and contains only zeros or not
+    Write { len: usize, zeros: bool },
+    /// Seeking forward by this offset from the current position
+    Skip(i64),
 }
 
-/// Zero runs spanning multiple writes still produce correct output.
+/// A writer that records the writes and seeks it receives.
+#[derive(Default)]
+struct Recorder {
+    ops: Vec<Op>,
+}
+
+impl Write for Recorder {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.ops.push(Op::Write {
+            len: buf.len(),
+            zeros: buf.iter().all(|&byte| byte == 0),
+        });
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Seek for Recorder {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        match pos {
+            SeekFrom::Current(offset) => self.ops.push(Op::Skip(offset)),
+            other => panic!("unexpected seek: {other:?}"),
+        }
+        Ok(0)
+    }
+}
+
+/// Returns the operations that `SparseFileWriter` performs on its output for the `writes`,
+/// followed by flushing it unless `incomplete`, in which case
+/// [`SparseFileWriter::write_incomplete_block`] is called instead.
+fn sparse_ops(writes: &[&[u8]], incomplete: bool) -> Vec<Op> {
+    let mut w = SparseFileWriter::new(Recorder::default());
+    for data in writes {
+        w.write_all(data).unwrap();
+    }
+    if incomplete {
+        w.write_incomplete_block().unwrap();
+        std::mem::take(&mut w.get_mut().ops)
+    } else {
+        w.into_inner().unwrap().ops
+    }
+}
+
+/// Returns `len` zeros.
+fn zeros(len: usize) -> Vec<u8> {
+    vec![0; len]
+}
+
+const fn data(len: usize) -> Op {
+    Op::Write { len, zeros: false }
+}
+
+const fn literal_zeros(len: usize) -> Op {
+    Op::Write { len, zeros: true }
+}
+
+/// Like in upstream, the output is divided into blocks of 8 KiB from its start, and only the
+/// blocks that contain only zeros become holes. The zeros in a block with other data are
+/// written as they are.
 #[test]
-fn sparse_writer_handles_zero_runs_split_across_writes() {
-    let (_dir, path) = temp_file("split.tmp").unwrap();
+fn sparse_writer_turns_blocks_of_zeros_into_holes() {
+    let mut buf = b"ABC".to_vec();
+    buf.resize(3 * 8192, 0);
+    buf.extend_from_slice(b"XYZ");
+    assert_eq!(
+        sparse_ops(&[&buf], false),
+        [data(8192), Op::Skip(2 * 8192), data(3)]
+    );
 
-    let file = File::create(&path).unwrap();
-    let mut w = SparseFileWriter::with_threshold(file, 64);
+    // A run of zeros that doesn't cover a whole block is written, even if it is long.
+    let mut buf = zeros(4096);
+    buf.extend_from_slice(b"A");
+    buf.resize(8192 + 4096, 0);
+    buf.extend_from_slice(b"B");
+    assert_eq!(sparse_ops(&[&buf], false), [data(8192), data(4097)]);
+}
 
-    w.write_all(b"ABC").unwrap();
-    w.write_all(&[0u8; 32]).unwrap();
-    w.write_all(&[0u8; 32]).unwrap();
-    w.write_all(b"XYZ").unwrap();
-    w.flush().unwrap();
+/// Blocks are found independently of how the data is split into writes.
+#[test]
+fn sparse_writer_finds_blocks_across_writes() {
+    let run = zeros(5000);
+    assert_eq!(
+        sparse_ops(&[&run, &run, &run, &run, &run, b"A"], false),
+        [Op::Skip(3 * 8192), literal_zeros(25000 - 3 * 8192), data(1)]
+    );
 
-    let expected_len: u64 = 3 + 64 + 3;
-    let meta = std::fs::metadata(&path).unwrap();
-    assert_eq!(meta.len(), expected_len);
+    // Zeros that end a write are kept pending until it is known whether their block is a
+    // hole, but data is written right away.
+    assert_eq!(
+        sparse_ops(&[b"A", &zeros(8191), &zeros(8191), &[1], &zeros(10)], false),
+        [
+            data(1),
+            literal_zeros(8191),
+            literal_zeros(8191),
+            data(1),
+            literal_zeros(10)
+        ]
+    );
+}
 
-    let mut f = File::open(&path).unwrap();
-    f.seek(SeekFrom::Start(3)).unwrap();
-    let mut zeros = vec![1u8; 64];
-    f.read_exact(&mut zeros).unwrap();
-    assert!(zeros.iter().all(|&b| b == 0));
+/// Like in upstream, the zeros of an incomplete last block are written, and a hole at the
+/// end is created by seeking over all of it but its last byte, which is written.
+#[test]
+fn sparse_writer_completes_output_like_upstream() {
+    assert_eq!(
+        sparse_ops(&[b"A", &zeros(8191 + 8192 + 100)], false),
+        [
+            data(1),
+            literal_zeros(8191),
+            Op::Skip(8192),
+            literal_zeros(100)
+        ]
+    );
+    assert_eq!(
+        sparse_ops(&[b"A", &zeros(8191 + 2 * 8192)], false),
+        [
+            data(1),
+            literal_zeros(8191),
+            Op::Skip(2 * 8192 - 1),
+            literal_zeros(1)
+        ]
+    );
+    assert_eq!(sparse_ops(&[], false), []);
+}
+
+/// When the output is left incomplete, like upstream when decoding fails, the zeros of the
+/// incomplete last block are written, but a hole at the end is left out.
+#[test]
+fn sparse_writer_writes_incomplete_block() {
+    assert_eq!(
+        sparse_ops(&[b"A", &zeros(8191 + 8192 + 100)], true),
+        [
+            data(1),
+            literal_zeros(8191),
+            Op::Skip(8192),
+            literal_zeros(100)
+        ]
+    );
+    assert_eq!(
+        sparse_ops(&[b"A", &zeros(8191 + 2 * 8192)], true),
+        [data(1), literal_zeros(8191)]
+    );
+}
+
+/// The output is written at the position of the file, like upstream writes sparse output to
+/// standard output, so that it can be appended to existing data.
+#[test]
+fn sparse_writer_writes_at_file_position() {
+    let (_dir, path) = temp_file("appended.tmp").unwrap();
+    std::fs::write(&path, b"prefix").unwrap();
+
+    let mut file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+    file.seek(SeekFrom::End(0)).unwrap();
+    let mut w = SparseFileWriter::new(file);
+    let mut data = zeros(3 * 8192);
+    data.extend_from_slice(b"XYZ");
+    data.resize(data.len() + 2 * 8192, 0);
+    w.write_all(&data).unwrap();
+    w.into_inner().unwrap();
+
+    let expected = [&b"prefix"[..], &data].concat();
+    assert_eq!(std::fs::read(&path).unwrap(), expected);
 }
 
 /// Like upstream, an empty input file name is refused in every mode, and with `--force`, before
