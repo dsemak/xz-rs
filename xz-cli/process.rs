@@ -360,8 +360,9 @@ fn process_file_with_warnings(
                 config.format,
             )?;
             // When decompressing to a file, create sparse output like upstream by turning
-            // blocks of zeros into holes.
-            let sparse = config.mode == OperationMode::Decompress && config.sparse;
+            // blocks of zeros into holes, except on Windows, where upstream doesn't.
+            let sparse =
+                cfg!(not(windows)) && config.mode == OperationMode::Decompress && config.sparse;
             // Like upstream, the output is synchronized only if the input is going to be
             // removed.
             let synchronous = config.synchronous && !config.keep;

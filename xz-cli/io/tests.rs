@@ -370,6 +370,90 @@ fn open_output_file_creates_owner_only_file() {
     assert_eq!(mode & 0o7777, 0o600);
 }
 
+/// Like upstream on Windows, where creating a file exclusively still opens a device, an
+/// output file that is a device is refused.
+#[cfg(windows)]
+#[test]
+fn open_output_file_refuses_device() {
+    for name in ["NUL", "nul"] {
+        let Err(err) = open_output_file(Path::new(name), &CliConfig::default()) else {
+            panic!("{name}: device was accepted as the output file");
+        };
+        assert!(
+            matches!(
+                &err,
+                DiagnosticCause::Error(Error::DestinationNotRegularFile { path })
+                    if path == Path::new(name)
+            ),
+            "{name}: {err:?}"
+        );
+    }
+}
+
+/// Like upstream, a symlink as the final component of an input file name is skipped unless it
+/// is followed, but `O_NOFOLLOW` failing because of a symlink loop in the directory part is
+/// reported as an error.
+///
+/// This covers the `ELOOP` errno that most Unix systems report, which is confirmed with
+/// `lstat()`; the errnos that FreeBSD, DragonFly and NetBSD report are trusted directly.
+#[cfg(unix)]
+#[test]
+fn open_input_file_skips_only_final_symlink() {
+    use crate::error::{IoErrorNoCode, Warning};
+
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("target"), b"data").unwrap();
+    std::os::unix::fs::symlink("target", dir.path().join("link")).unwrap();
+    std::os::unix::fs::symlink("loop", dir.path().join("loop")).unwrap();
+    let config = CliConfig::default();
+
+    let err = open_input_file(&dir.path().join("link"), &config).unwrap_err();
+    assert!(
+        matches!(err, DiagnosticCause::Warning(Warning::SymbolicLink)),
+        "{err:?}"
+    );
+
+    let err = open_input_file(&dir.path().join("loop/file"), &config).unwrap_err();
+    assert!(
+        matches!(&err, DiagnosticCause::Error(Error::OpenInput { source })
+            if source.to_string()
+                == IoErrorNoCode::new(io::Error::from_raw_os_error(libc::ELOOP)).to_string()),
+        "{err:?}"
+    );
+
+    let config = CliConfig {
+        keep: true,
+        ..CliConfig::default()
+    };
+    let mut data = Vec::new();
+    open_input_file(&dir.path().join("link"), &config)
+        .unwrap()
+        .read_to_end(&mut data)
+        .unwrap();
+    assert_eq!(data, b"data");
+}
+
+/// Like upstream on Windows, which has no `O_NOFOLLOW`, a symlinked input file is always
+/// followed.
+#[cfg(windows)]
+#[test]
+fn open_input_file_follows_symlink() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("target"), b"data").unwrap();
+    // Creating a symlink needs a privilege that Windows doesn't grant to every user.
+    if let Err(err) = std::os::windows::fs::symlink_file("target", dir.path().join("link")) {
+        eprintln!("skipping open_input_file_follows_symlink: cannot create a symlink: {err}");
+        return;
+    }
+
+    let mut data = Vec::new();
+    open_input_file(&dir.path().join("link"), &CliConfig::default())
+        .unwrap()
+        .read_to_end(&mut data)
+        .unwrap();
+    assert_eq!(data, b"data");
+}
+
 /// Test that permissions and timestamps are copied with sub-second precision.
 #[test]
 fn copy_attributes_copies_permissions_and_timestamps() {

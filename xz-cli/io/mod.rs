@@ -422,7 +422,8 @@ pub(crate) fn input_reader(file: Option<File>, config: &CliConfig) -> Result<Box
 /// Mirrors `io_open_src()` and `io_open_src_real()` from upstream xz:
 ///
 /// - An empty name is refused before anything else.
-/// - Symlinks are followed only when writing to stdout or with `--force`/`--keep`.
+/// - Symlinks are followed only when writing to stdout or with `--force`/`--keep`, except on
+///   platforms other than Unix, where like upstream on Windows, they are always followed.
 /// - Directories are always skipped.
 /// - When the output goes to a file (not stdout, `--test` or `cat`) and in `--list` mode, only
 ///   regular files are accepted. Without `--force`/`--keep` files with the setuid, setgid or
@@ -580,16 +581,13 @@ fn open_input_nofollow(path: &Path, follow_symlinks: bool, nonblocking: bool) ->
     match open_read_only(path, flags) {
         Ok(file) => Ok(file),
         Err(source) => {
-            // O_NOFOLLOW reports a symlink as ELOOP (EMLINK on FreeBSD/DragonFly), but the same
-            // errno may also come from a loop in the directory part, so confirm it with lstat().
-            let nofollow_errno = if cfg!(any(target_os = "freebsd", target_os = "dragonfly")) {
-                libc::EMLINK
-            } else {
-                libc::ELOOP
-            };
+            // Like upstream, an errno that only O_NOFOLLOW causes is trusted, but ELOOP may also
+            // come from a loop in the directory part, so then it is confirmed with lstat().
+            let (nofollow_errno, ambiguous) = NOFOLLOW_SYMLINK_ERRNO;
             let is_symlink = !follow_symlinks
                 && source.raw_os_error() == Some(nofollow_errno)
-                && std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink());
+                && (!ambiguous
+                    || std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()));
             if is_symlink {
                 Err(DiagnosticCause::from(Warning::SymbolicLink))
             } else {
@@ -600,6 +598,20 @@ fn open_input_nofollow(path: &Path, follow_symlinks: bool, nonblocking: bool) ->
         }
     }
 }
+
+/// The errno with which `open()` fails because of `O_NOFOLLOW` when the final component of the
+/// path is a symlink, and whether it may also have other causes, as upstream xz expects it:
+/// EMLINK on FreeBSD and DragonFly, EFTYPE on NetBSD and ELOOP, which a loop in the directory
+/// part also causes, elsewhere.
+#[cfg(any(target_os = "freebsd", target_os = "dragonfly"))]
+const NOFOLLOW_SYMLINK_ERRNO: (libc::c_int, bool) = (libc::EMLINK, false);
+#[cfg(target_os = "netbsd")]
+const NOFOLLOW_SYMLINK_ERRNO: (libc::c_int, bool) = (libc::EFTYPE, false);
+#[cfg(all(
+    unix,
+    not(any(target_os = "freebsd", target_os = "dragonfly", target_os = "netbsd"))
+))]
+const NOFOLLOW_SYMLINK_ERRNO: (libc::c_int, bool) = (libc::ELOOP, true);
 
 /// Opens `path` read-only with the additional `open()` flags `flags`.
 ///
@@ -637,14 +649,11 @@ fn open_read_only(path: &Path, flags: libc::c_int) -> io::Result<File> {
     }
 }
 
-/// Opens `path` for reading, refusing to follow a final symlink unless `follow_symlinks` is set.
+/// Opens `path` for reading.
+///
+/// Like upstream xz on Windows, which has no `O_NOFOLLOW`, a symlink is always followed.
 #[cfg(not(unix))]
-fn open_input_nofollow(path: &Path, follow_symlinks: bool, _nonblocking: bool) -> Result<File> {
-    if !follow_symlinks && std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
-    {
-        return Err(DiagnosticCause::from(Warning::SymbolicLink));
-    }
-
+fn open_input_nofollow(path: &Path, _follow_symlinks: bool, _nonblocking: bool) -> Result<File> {
     File::open(path).map_err(|source| {
         DiagnosticCause::from(Error::OpenInput {
             source: IoErrorNoCode::new(source),
@@ -833,10 +842,13 @@ impl io::Seek for RawStdio {
 /// On Unix the file is created with mode `0600` so that other users cannot access the output
 /// before the permissions of the input have been copied with [`copy_attributes`].
 ///
+/// On Windows, creating a file exclusively still opens a device such as `nul` or `con`, so
+/// like upstream, such an output file is closed again and refused.
+///
 /// # Errors
 ///
 /// Returns an error if the file exists and overwrite isn't forced, if an existing file cannot
-/// be removed, or if creation fails.
+/// be removed, if creation fails, or on Windows, if the output file is a device.
 pub fn open_output_file(path: &Path, config: &CliConfig) -> Result<File> {
     if config.force {
         match std::fs::remove_file(path) {
@@ -861,6 +873,12 @@ pub fn open_output_file(path: &Path, config: &CliConfig) -> Result<File> {
     }
 
     match options.open(path) {
+        #[cfg(windows)]
+        Ok(file) if is_device(&file) => {
+            Err(DiagnosticCause::from(Error::DestinationNotRegularFile {
+                path: path.to_path_buf(),
+            }))
+        }
         Ok(file) => Ok(file),
         Err(source) if source.kind() == io::ErrorKind::AlreadyExists => {
             Err(DiagnosticCause::from(Error::OutputExists {
@@ -872,6 +890,31 @@ pub fn open_output_file(path: &Path, config: &CliConfig) -> Result<File> {
             source: IoErrorNoCode::new(source),
         })),
     }
+}
+
+/// Returns whether `file` is a character device (such as `nul` or `con`) or a pipe.
+///
+/// Like `fstat()` of the Windows C runtime, which upstream xz uses to check that its output
+/// file is a regular file, this asks `GetFileType()`. An unknown type, which that also returns
+/// when it fails, is not refused, as upstream doesn't refuse the file when `fstat()` fails;
+/// a file opened by name always has a known type in practice.
+#[cfg(windows)]
+fn is_device(file: &File) -> bool {
+    use std::os::windows::io::AsRawHandle;
+    use std::os::windows::raw::HANDLE;
+
+    const FILE_TYPE_CHAR: u32 = 0x0002;
+    const FILE_TYPE_PIPE: u32 = 0x0003;
+    const FILE_TYPE_REMOTE: u32 = 0x8000;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetFileType(file: HANDLE) -> u32;
+    }
+
+    // SAFETY: The handle is owned by `file`, which stays open during the call.
+    let file_type = unsafe { GetFileType(file.as_raw_handle()) } & !FILE_TYPE_REMOTE;
+    matches!(file_type, FILE_TYPE_CHAR | FILE_TYPE_PIPE)
 }
 
 /// Copies the owner, group, permissions and timestamps of the input to the output file.

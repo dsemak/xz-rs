@@ -599,6 +599,15 @@ pub enum Error {
         path: PathBuf,
     },
 
+    /// The output file that was created is a device instead of a regular file, which upstream
+    /// `xz` refuses on Windows, where creating a file exclusively still opens devices such as
+    /// `nul` or `con`
+    #[error("Destination is not a regular file")]
+    DestinationNotRegularFile {
+        /// Path to the output file
+        path: PathBuf,
+    },
+
     /// Cannot determine output filename
     #[error("Cannot determine output filename")]
     InvalidOutputFilename {
@@ -938,6 +947,7 @@ impl Error {
             Error::CreateOutput { path, .. }
             | Error::RemoveOutput { path, .. }
             | Error::OutputExists { path }
+            | Error::DestinationNotRegularFile { path }
             | Error::OpenOutputDirectory { path, .. }
             | Error::WriteOutputFile { path, .. }
             | Error::SyncOutput { path, .. }
@@ -1251,5 +1261,23 @@ mod tests {
             report.stderr_messages(0),
             ["a: 1 B", "xz: a?b: File is empty"]
         );
+    }
+
+    /// Test that, like upstream on Windows, refusing to write to a device that the output
+    /// file turned out to be is reported about the output file as an error.
+    #[test]
+    fn destination_not_regular_file_is_reported_about_output_file() {
+        let mut report = Report::default();
+        report.record(
+            DiagnosticCause::from(Error::DestinationNotRegularFile { path: "nul".into() }),
+            "xz",
+            Some(Path::new("nul.xz")),
+        );
+
+        assert_eq!(
+            report.stderr_messages(0),
+            ["xz: nul: Destination is not a regular file"]
+        );
+        assert_eq!(report.status.code(), 1);
     }
 }
