@@ -994,7 +994,9 @@ impl BrokenPipeFixture {
 
 /// Like upstream, writing to a closed pipe terminates the tools by `SIGPIPE` without an error
 /// message and before further files are processed: xz and the tools based on it catch it and
-/// then raise it again, while xzdec, lzmainfo and `xz --list` don't handle it.
+/// then raise it again, while xzdec, lzmainfo and `xz --list` don't handle it. Like upstream
+/// with stdio, xzdec writes output that fits into the buffer of stdout only when exiting,
+/// after the files have been processed.
 #[test]
 fn closed_stdout_terminates_with_sigpipe() {
     let fixture = BrokenPipeFixture::new();
@@ -1009,7 +1011,7 @@ fn closed_stdout_terminates_with_sigpipe() {
         ("lzma", &["-c", "plain", "missing"]),
         ("unlzma", &["-c", "a.lzma", "missing"]),
         ("lzcat", &["a.lzma", "missing"]),
-        ("xzdec", &["a.xz", "missing"]),
+        ("xzdec", &["a.xz", "b.xz"]),
         ("lzmainfo", &["a.lzma", "a.lzma"]),
     ] {
         let (status, stderr) = fixture.run(name, args, libc::SIG_DFL);
@@ -1019,10 +1021,28 @@ fn closed_stdout_terminates_with_sigpipe() {
     }
 }
 
+/// Like upstream, where `exit()` writes the output of xzdec still buffered after the error
+/// has been reported, xzdec is terminated by `SIGPIPE` after reporting a missing file.
+#[test]
+fn closed_stdout_terminates_xzdec_after_error() {
+    let fixture = BrokenPipeFixture::new();
+
+    for name in ["xzdec", "lzmadec"] {
+        let input = if name == "xzdec" { "a.xz" } else { "a.lzma" };
+        let (status, stderr) = fixture.run(name, &[input, "missing"], libc::SIG_DFL);
+        assert_eq!(status.signal(), Some(libc::SIGPIPE), "{name}: {status:?}");
+        assert_eq!(
+            stderr,
+            format!("{name}: missing: No such file or directory\n"),
+            "{name}"
+        );
+    }
+}
+
 /// Like upstream, if the parent has left `SIGPIPE` ignored, xz and the tools based on it
 /// don't report writing to a closed pipe and process the further files, without the broken
-/// pipe affecting the exit status. xzdec reports it and exits with status 1 at once. `xz
-/// --list` and lzmainfo process the further files and, like `tuklib_exit()`, report it once
+/// pipe affecting the exit status. `xz --list`, lzmainfo and xzdec, whose output fits into
+/// the buffer of stdout, process the further files and, like `tuklib_exit()`, report it once
 /// at the end and only if no other error has been reported.
 #[test]
 fn closed_stdout_with_sigpipe_ignored() {
@@ -1059,7 +1079,13 @@ fn closed_stdout_with_sigpipe_ignored() {
             "xzdec",
             &["a.xz", "b.xz"],
             1,
-            "xzdec: Cannot write to standard output: Broken pipe\n",
+            "xzdec: Writing to standard output failed: Broken pipe\n",
+        ),
+        (
+            "xzdec",
+            &["a.xz", "missing"],
+            1,
+            "xzdec: missing: No such file or directory\n",
         ),
         (
             "lzmainfo",

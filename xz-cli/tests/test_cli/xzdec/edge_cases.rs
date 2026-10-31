@@ -1,5 +1,8 @@
 use crate::add_test;
-use crate::common::{generate_random_data, BinaryType, Fixture, LinkKind, Vector};
+use crate::common::{
+    find_upstream_binary, generate_random_data, strip_program_names, BinaryType, Fixture, LinkKind,
+    Vector,
+};
 use crate::MB;
 
 // Test xzdec with corrupted file
@@ -483,4 +486,73 @@ add_test!(lzma_format_is_not_recognized, async {
         output.stderr,
         format!("xzdec: {lzma}: File format not recognized\n")
     );
+});
+
+/// Runs `binary` with `args` with stdout and stderr writing to the same file `out` of
+/// `fixture`, and returns the exit status and what was written there.
+async fn run_to_one_file(
+    fixture: &Fixture,
+    binary: &BinaryType,
+    args: &[&str],
+) -> (Option<i32>, String) {
+    let path = fixture.path("out");
+    let file = std::fs::File::create(&path).unwrap();
+    let mut command = binary.command();
+    command
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(file.try_clone().unwrap())
+        .stderr(file);
+    let status = tokio::process::Command::from(command)
+        .kill_on_drop(true)
+        .status()
+        .await
+        .unwrap();
+    let written = std::fs::read(&path).unwrap();
+    (
+        status.code(),
+        String::from_utf8_lossy(&written).into_owned(),
+    )
+}
+
+// Test that, like upstream, whose stdio buffers the output in a file until `exit()` writes
+// it, the error of xzdec and lzmadec comes before the output of the files before it when
+// stdout and stderr are the same file.
+add_test!(error_comes_before_buffered_output, async {
+    let mut fixture = fixture_with_xz_files(b"hello\n").await;
+    let a = fixture.path("a");
+    let output = fixture.run_cargo("xz", &["-k", "--format=lzma", &a]).await;
+    assert!(output.status.success(), "{}", output.stderr);
+    let compressed = std::fs::read(fixture.path("a.xz")).unwrap();
+    std::fs::write(fixture.path("t.xz"), &compressed[..30]).unwrap();
+    let [xz, lzma, t, nope] = ["a.xz", "a.lzma", "t.xz", "nope"].map(|f| fixture.path(f));
+
+    let cases = [
+        ("xzdec", [&xz, &nope], "No such file or directory"),
+        ("xzdec", [&xz, &t], "Unexpected end of input"),
+        ("lzmadec", [&lzma, &xz], "File format not recognized"),
+    ];
+    for (program, args, message) in cases {
+        let args = args.map(String::as_str);
+        let ours = run_to_one_file(&fixture, &BinaryType::cargo(program), &args).await;
+        assert_eq!(
+            ours,
+            (
+                Some(1),
+                format!("{program}: {}: {message}\nhello\n", args[1])
+            ),
+            "{program} {args:?}"
+        );
+
+        let Some(upstream_path) = find_upstream_binary(program) else {
+            continue;
+        };
+        let upstream = run_to_one_file(&fixture, &BinaryType::system(program), &args).await;
+        let programs = [program, upstream_path.as_str()];
+        assert_eq!(
+            (ours.0, strip_program_names(&ours.1, &programs)),
+            (upstream.0, strip_program_names(&upstream.1, &programs)),
+            "{program} {args:?} differs from upstream"
+        );
+    }
 });

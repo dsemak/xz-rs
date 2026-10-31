@@ -13,11 +13,13 @@ use crate::error::{DiagnosticCause, Error, IoErrorNoCode, Result, Warning};
 use crate::signals::AbortOnSignal;
 use crate::utils::nonprint::mask_nonprint;
 
+mod buffered_stdout;
 #[cfg(unix)]
 mod flush_timeout;
 mod output_file;
 mod sparse_writer;
 
+pub use buffered_stdout::BufferedStdout;
 pub(crate) use output_file::{FileIdentity, OutputFile};
 pub(crate) use sparse_writer::SparseFileWriter;
 

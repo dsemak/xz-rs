@@ -153,7 +153,7 @@ pub fn process_file(input_path: &Path, config: &CliConfig) -> Result<Vec<Warning
         warnings: Vec::new(),
         progress: FileProgress::disabled(),
     };
-    match process_file_with_warnings(input, config, &mut warnings) {
+    match process_file_with_warnings(input, config, None, &mut warnings) {
         Ok(()) => Ok(warnings.warnings),
         Err(failure) => Err(failure.error),
     }
@@ -288,6 +288,8 @@ impl<R: FileReport> ProgressSink for TrackedFile<'_, R> {
 /// [`check_stdin_processing`], passing the warnings and the final statistics of the progress
 /// indicator to `report` as they are produced. The progress indicator of `report` keeps
 /// where processing that has failed has stopped (see [`FileProgress::failure_statistics`]).
+/// What is written to standard output goes to `stdout` instead if it is given (see
+/// [`run_cli_with_stdout`]).
 ///
 /// # Errors
 ///
@@ -296,6 +298,7 @@ impl<R: FileReport> ProgressSink for TrackedFile<'_, R> {
 fn process_file_with_warnings(
     input: Input<'_>,
     config: &CliConfig,
+    stdout: Option<&mut (dyn io::Write + '_)>,
     report: &mut impl FileReport,
 ) -> std::result::Result<(), FileFailure> {
     let Input {
@@ -375,12 +378,14 @@ fn process_file_with_warnings(
     let mut stdout_output;
     let mut stdout_mode;
     let mut sparse_stdout = None;
-    let output: &mut dyn io::Write = match output_file.as_mut() {
-        Some((file, _)) => {
+    let output: &mut dyn io::Write = match (output_file.as_mut(), stdout) {
+        (Some((file, _)), _) => {
             file_output = AbortOnSignal::new(file);
             &mut file_output
         }
-        None => {
+        // The caller decides how standard output is written, which then isn't sparse.
+        (None, Some(writer)) => writer,
+        (None, None) => {
             // Like upstream, standard output is written in non-blocking mode until the file
             // has been processed, unless it isn't written at all, like with `--test`.
             stdout_mode = (config.mode != OperationMode::Test).then(NonblockingMode::stdout);
@@ -642,11 +647,14 @@ fn process_list_files(
 ///   processed unless processing ends early
 /// * `config` - CLI configuration
 /// * `program` - Program name for error messages
+/// * `stdout` - Writer of what is written to standard output, or `None` to write it there
 /// * `report` - Empty report receiving the diagnostics
 ///
 /// # Returns
 ///
 /// Returns the [`Report`] of processing the files.
+// The parameters are those of `process_list_files()` and the writer of standard output.
+#[allow(clippy::too_many_arguments)]
 fn process_files(
     inputs: &[Input<'_>],
     files_total: Option<usize>,
@@ -654,6 +662,7 @@ fn process_files(
     list_error: Option<(Error, Option<&Path>)>,
     config: &CliConfig,
     program: &str,
+    mut stdout: Option<&mut (dyn io::Write + '_)>,
     mut report: Report,
 ) -> Report {
     let mut indicator = ProgressIndicator::new(config, files_total);
@@ -666,7 +675,9 @@ fn process_files(
             report.record(cause, program, None);
             continue;
         }
-        if process_and_record(input, config, program, &mut indicator, &mut report).is_break() {
+        let stdout = stdout.as_deref_mut();
+        let flow = process_and_record(input, config, program, stdout, &mut indicator, &mut report);
+        if flow.is_break() {
             return report;
         }
     }
@@ -694,6 +705,7 @@ fn refuse_stdin(config: &CliConfig, error: Error) -> DiagnosticCause {
 /// * `input` - Input to process
 /// * `config` - CLI configuration
 /// * `program` - Program name for error messages
+/// * `stdout` - Writer of what is written to standard output, or `None` to write it there
 /// * `indicator` - Progress indicator of `--verbose`
 /// * `report` - Report receiving the diagnostics
 ///
@@ -708,6 +720,7 @@ fn process_and_record(
     input: Input<'_>,
     config: &CliConfig,
     program: &str,
+    stdout: Option<&mut (dyn io::Write + '_)>,
     indicator: &mut ProgressIndicator,
     report: &mut Report,
 ) -> ControlFlow<()> {
@@ -731,7 +744,7 @@ fn process_and_record(
         file,
         progress,
     };
-    let result = process_file_with_warnings(input, config, &mut recorder);
+    let result = process_file_with_warnings(input, config, stdout, &mut recorder);
     let mut progress = recorder.progress;
     indicator.end_file(&progress);
 
@@ -801,7 +814,30 @@ pub fn run_cli_with_listed_files(
     config: &CliConfig,
     program: &str,
 ) -> Report {
-    run_cli_into(files, listed, config, program, Report::default())
+    run_cli_into(files, listed, config, program, None, Report::default())
+}
+
+/// Runs a CLI command like [`run_cli`], but writes what would be written to standard output
+/// to `stdout` instead, like `xzdec` writes its output through a buffer (see
+/// [`crate::BufferedStdout`]).
+///
+/// Standard output is then neither put into non-blocking mode nor written sparsely, which is
+/// left to `stdout`. A failure to write to `stdout` is reported like a failure to write to
+/// standard output. The output of `--list` is still written to standard output.
+pub fn run_cli_with_stdout(
+    files: &[PathBuf],
+    config: &CliConfig,
+    program: &str,
+    stdout: &mut dyn io::Write,
+) -> Report {
+    run_cli_into(
+        files,
+        None,
+        config,
+        program,
+        Some(stdout),
+        Report::default(),
+    )
 }
 
 /// Runs a CLI command like [`run_cli_with_listed_files`], printing each diagnostic and each
@@ -814,15 +850,18 @@ pub(crate) fn run_cli_printing(
     program: &str,
 ) -> Report {
     let report = Report::printing_to_stderr(config.quiet);
-    run_cli_into(files, listed, config, program, report)
+    run_cli_into(files, listed, config, program, None, report)
 }
 
-/// Performs [`run_cli_with_listed_files`], recording the diagnostics in `report`.
+/// Performs [`run_cli_with_listed_files`], recording the diagnostics in `report` and writing
+/// what is written to standard output to `stdout` if it is given (see
+/// [`run_cli_with_stdout`]).
 fn run_cli_into(
     files: &[PathBuf],
     listed: Option<ListedFiles>,
     config: &CliConfig,
     program: &str,
+    stdout: Option<&mut (dyn io::Write + '_)>,
     report: Report,
 ) -> Report {
     let has_list = listed.is_some();
@@ -858,6 +897,7 @@ fn run_cli_into(
             list_error,
             config,
             program,
+            stdout,
             report,
         )
     };

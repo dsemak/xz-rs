@@ -2,13 +2,13 @@
 
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
-use std::io::{self, IsTerminal, Read};
+use std::io::{self, Read, Write};
 use std::process;
 
 use xz_core::{BackendError, Lzma1Properties, LZMA_ALONE_HEADER_SIZE};
 
 use crate::error::IoErrorNoCode;
-use crate::io::{stdin, write_stdout};
+use crate::io::{stdin, BufferedStdout};
 use crate::signals::restore_default_sigpipe;
 use crate::utils::getopt::{self, Arg, HasArg, LongOption, Parser};
 use crate::utils::nonprint::{init_locale, mask_nonprint};
@@ -273,20 +273,13 @@ fn report_error(program: &str, name: &OsStr, error: impl std::fmt::Display) {
     eprintln!("{program}: {}: {error}", mask_nonprint(name));
 }
 
-/// Standard output, buffered like that of the C library that upstream writes to: by lines on
-/// a terminal, and otherwise in blocks of the size that the C library chooses for the file,
-/// which are written once they are full, so that the output is interleaved with the error
-/// messages like that of upstream.
+/// Standard output, buffered like that of the C library that upstream writes to (see
+/// [`BufferedStdout`]).
 ///
-/// Like with the C library, nothing more is written once writing has failed, which is
-/// reported when the program exits (see [`Output::finish`]).
+/// The failure to write is reported when the program exits (see [`Output::finish`]).
 struct Output {
-    /// Output not written yet
-    buffer: Vec<u8>,
-    /// Whether the output is written as soon as it is printed
-    line_buffered: bool,
-    /// Size of the blocks in which the output is written if it isn't line buffered
-    block_size: usize,
+    /// The buffered standard output
+    stdout: BufferedStdout,
     /// The error that writing failed with, if it has
     error: Option<io::Error>,
 }
@@ -295,37 +288,16 @@ impl Output {
     /// Creates the buffered standard output.
     fn new() -> Self {
         Self {
-            buffer: Vec::new(),
-            line_buffered: io::stdout().is_terminal(),
-            block_size: stdout_buffer_size(),
+            stdout: BufferedStdout::new(),
             error: None,
         }
     }
 
-    /// Prints `text`, which ends with a newline.
+    /// Prints `text`.
     fn print(&mut self, text: &str) {
-        if self.error.is_some() {
-            return;
-        }
-        self.buffer.extend_from_slice(text.as_bytes());
-        if self.line_buffered {
-            self.flush();
-            return;
-        }
-        // Like the C library, only full blocks are written until the program exits.
-        while self.error.is_none() && self.buffer.len() >= self.block_size {
-            let rest = self.buffer.split_off(self.block_size);
-            self.flush();
-            self.buffer = rest;
-        }
-    }
-
-    /// Writes the buffered output.
-    fn flush(&mut self) {
-        if let Err(err) = write_stdout(&self.buffer) {
+        if let Err(err) = self.stdout.write_all(text.as_bytes()) {
             self.error = Some(err);
         }
-        self.buffer.clear();
     }
 
     /// Writes the buffered output and exits the program `program` with status 0 if
@@ -335,46 +307,12 @@ impl Output {
     /// has succeeded otherwise, and so is a failure to close stdout or stderr (see
     /// [`exit_success`]).
     fn finish(&mut self, program: &str, succeeded: bool) -> ! {
-        if self.error.is_none() && !self.buffer.is_empty() {
-            self.flush();
-        }
+        let result = self.stdout.finish();
         if !succeeded {
             process::exit(1);
         }
-        exit_success(program, self.error.take(), true)
+        exit_success(program, self.error.take().or(result.err()), true)
     }
-}
-
-/// Returns the size of the buffer that the C library would use for standard output if it
-/// isn't a terminal.
-///
-/// Like glibc, the preferred block size of the file is used if it is smaller than `BUFSIZ`;
-/// musl always uses `BUFSIZ`, and the other C libraries use the preferred block size if
-/// there is one.
-#[cfg(unix)]
-fn stdout_buffer_size() -> usize {
-    let default = libc::BUFSIZ as usize;
-    if cfg!(target_env = "musl") {
-        return default;
-    }
-    let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
-    // SAFETY: `stat` is valid for writes of a `struct stat`, which `fstat()` initializes if
-    // it succeeds.
-    if unsafe { libc::fstat(libc::STDOUT_FILENO, stat.as_mut_ptr()) } != 0 {
-        return default;
-    }
-    // SAFETY: `fstat()` has succeeded.
-    let block_size = unsafe { stat.assume_init() }.st_blksize;
-    match usize::try_from(block_size) {
-        Ok(size) if size > 0 && !(cfg!(target_env = "gnu") && size >= default) => size,
-        _ => default,
-    }
-}
-
-/// Returns the size of the buffer of standard output of the C library of Windows.
-#[cfg(not(unix))]
-fn stdout_buffer_size() -> usize {
-    4096
 }
 
 #[cfg(test)]

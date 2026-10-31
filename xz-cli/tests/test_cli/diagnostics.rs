@@ -297,6 +297,16 @@ const CASES: &[Case] = &[
         stderr: "xzdec: Cannot write to standard output: Bad file descriptor\n",
         status: 1,
     },
+    // Like upstream, output that fits into the buffer of stdout is written only when exiting.
+    Case {
+        program: "xzdec",
+        args: &["b.xz"],
+        setup: compressed_file,
+        stdin: Input::Empty,
+        stdout: Output::ReadOnly,
+        stderr: "xzdec: Writing to standard output failed: Bad file descriptor\n",
+        status: 1,
+    },
     Case {
         program: "lzmadec",
         args: &[],

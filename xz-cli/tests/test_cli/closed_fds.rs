@@ -59,10 +59,13 @@ fn xz(args: &[&str], data: &[u8]) -> Vec<u8> {
 }
 
 /// Creates the files that the cases use in `dir`: `b.xz` and `b.lzma` with [`SAMPLE_TEXT`]
-/// compressed and `empty.xz` with nothing compressed.
+/// compressed, `full.xz` with 4096 bytes compressed, which is more than `BUFSIZ` on macOS
+/// and as much as the usual preferred block size of a file, and `empty.xz` with nothing
+/// compressed.
 fn setup(dir: &Path) {
     let text = SAMPLE_TEXT.as_bytes();
     fs::write(dir.join("b.xz"), xz(&["-c"], text)).unwrap();
+    fs::write(dir.join("full.xz"), xz(&["-c"], &[b'x'; 4096])).unwrap();
     fs::write(dir.join("b.lzma"), xz(&["-c", "--format=lzma"], text)).unwrap();
     fs::write(dir.join("empty.xz"), xz(&["-c"], b"")).unwrap();
 }
@@ -298,6 +301,42 @@ const CASES: &[Case] = &[
         closed: &[STDOUT],
         stdout: None,
         stderr: "",
+        status: 1,
+    },
+    // Like upstream, output that fits into the buffer of stdout is written only when exiting.
+    Case {
+        program: "xzdec",
+        args: &["b.xz"],
+        closed: &[STDOUT],
+        stdout: None,
+        stderr: "xzdec: Writing to standard output failed: Bad file descriptor\n",
+        status: 1,
+    },
+    Case {
+        program: "xzdec",
+        args: &["-qq", "b.xz"],
+        closed: &[STDOUT],
+        stdout: None,
+        stderr: "",
+        status: 1,
+    },
+    Case {
+        program: "lzmadec",
+        args: &["b.lzma"],
+        closed: &[STDOUT],
+        stdout: None,
+        stderr: "lzmadec: Writing to standard output failed: Bad file descriptor\n",
+        status: 1,
+    },
+    // Like upstream, where the input file gets the closed file descriptor of stdout, the
+    // buffer of stdout has the size chosen for the input file, and a full buffer is written
+    // only when exiting if no more output follows.
+    Case {
+        program: "xzdec",
+        args: &["full.xz"],
+        closed: &[STDOUT],
+        stdout: None,
+        stderr: "xzdec: Writing to standard output failed: Bad file descriptor\n",
         status: 1,
     },
     Case {

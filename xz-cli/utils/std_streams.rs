@@ -104,7 +104,7 @@ mod open_at_start {
 /// Returns `true` if the file descriptor `fd` of a standard stream was closed when the process
 /// was started.
 #[cfg(unix)]
-fn closed_at_start(fd: libc::c_int) -> bool {
+pub(crate) fn closed_at_start(fd: libc::c_int) -> bool {
     CLOSED_AT_START.load(Ordering::Relaxed) & (1 << fd) != 0
 }
 

@@ -1,12 +1,13 @@
 //! The program of the small decompressors `xzdec` and `lzmadec`.
 
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process;
 
 use xz_cli::{
     exit_success, format_diagnostic_for_stderr, init_locale, progname, restore_default_sigpipe,
-    run_cli, CliConfig, Diagnostic, DiagnosticCause, Error, ExitStatus, IoErrorNoCode, Warning,
+    run_cli_with_stdout, BufferedStdout, CliConfig, Diagnostic, DiagnosticCause, Error, ExitStatus,
+    IoErrorNoCode, Warning,
 };
 use xz_core::BackendError;
 
@@ -83,12 +84,17 @@ fn no_such_file() -> io::Error {
     }
 }
 
-/// Decompresses the input files `files` to stdout, or stdin if `files` is empty, reporting
+/// Decompresses the input files `files`, or stdin if `files` is empty, to `stdout`, reporting
 /// the diagnostics the way upstream `xzdec` named `program` does.
 ///
 /// Returns `true` if the input files were decompressed without an error.
-fn decompress(files: &[PathBuf], config: &CliConfig, program: &str) -> bool {
-    let report = run_cli(files, config, program);
+fn decompress(
+    files: &[PathBuf],
+    config: &CliConfig,
+    program: &str,
+    stdout: &mut BufferedStdout,
+) -> bool {
+    let report = run_cli_with_stdout(files, config, program, stdout);
     // An error can be indicated without a diagnostic, e.g. for a broken pipe on Windows.
     let mut status = if report.status == ExitStatus::Error {
         ExitStatus::Error
@@ -123,16 +129,32 @@ pub fn run(tool: &Tool) {
     // Like upstream, which exits as soon as it has reported an error, the files after the one
     // that failed are not decompressed.
     let files = opts.files();
+    // Like upstream, the output is written through a buffer like that of `stdout`.
+    let mut stdout = BufferedStdout::for_xzdec();
     let succeeded = if files.is_empty() {
-        decompress(&[], &config, &program)
+        decompress(&[], &config, &program, &mut stdout)
     } else {
-        files
-            .iter()
-            .all(|file| decompress(std::slice::from_ref(file), &config, &program))
+        files.iter().all(|file| {
+            // Like upstream, "-" is standard input.
+            stdout.set_input(Some(file.as_path()).filter(|&file| file != Path::new("-")));
+            decompress(std::slice::from_ref(file), &config, &program, &mut stdout)
+        })
     };
+    // Like upstream, where `exit()` writes the output still buffered, it is written after the
+    // error messages, and a failure to write it is reported only if decompressing succeeded.
+    let written = stdout.finish();
     if !succeeded {
         process::exit(1);
     }
+    // Like a broken pipe while decompressing, one when writing the rest of the output fails
+    // without a message where there is no `SIGPIPE`.
+    #[cfg(not(unix))]
+    if written
+        .as_ref()
+        .is_err_and(|err| err.kind() == io::ErrorKind::BrokenPipe)
+    {
+        process::exit(1);
+    }
     // Like upstream, closing stdout and stderr can still fail.
-    exit_success(&program, None, opts.quiet < 2);
+    exit_success(&program, written.err(), opts.quiet < 2);
 }
