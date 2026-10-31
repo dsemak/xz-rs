@@ -677,7 +677,13 @@ pub fn inherit_ignored_sigpipe(command: &mut std::process::Command) {
 /// ignored.
 #[cfg(unix)]
 pub(crate) fn reports_broken_pipe() -> bool {
-    !INSTALLED.load(Ordering::Relaxed)
+    !handlers_installed()
+}
+
+/// Returns `true` if [`install_signal_handlers`] has been called.
+#[cfg(unix)]
+pub(crate) fn handlers_installed() -> bool {
+    INSTALLED.load(Ordering::Relaxed)
 }
 
 /// Returns the exit status of a child process like a POSIX shell's `$?`: its exit code, or

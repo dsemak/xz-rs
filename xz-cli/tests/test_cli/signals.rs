@@ -702,6 +702,59 @@ fn stdin_and_stdout_are_nonblocking_while_processed() {
     }
 }
 
+/// Like upstream, xzdec and lzmadec, which don't handle signals, read standard input and
+/// write standard output in blocking mode, so that a signal that terminates them doesn't
+/// leave the open file descriptions they share with the parent in non-blocking mode.
+#[test]
+fn xzdec_leaves_stdin_and_stdout_blocking_when_terminated_by_signal() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = vec![0; 4 * MB];
+    let xz = dir.path().join("a.xz");
+    let lzma = dir.path().join("a.lzma");
+    write_xz(&xz, &data);
+    write_compressed("lzma", &[], &lzma, &data);
+
+    for (name, input) in [("xzdec", &xz), ("lzmadec", &lzma)] {
+        let (stdin_reader, mut stdin_writer) = std::io::pipe().unwrap();
+        let (stdout_reader, stdout_writer) = std::io::pipe().unwrap();
+        // The file status flags belong to the pipe ends that are shared with the tool.
+        let (stdin, stdout) = (
+            stdin_reader.try_clone().unwrap(),
+            stdout_writer.try_clone().unwrap(),
+        );
+        let mut command = ChildGuard::command(name, &[], &[], libc::SIGINT, libc::SIG_DFL);
+        command.stdin(stdin_reader).stdout(stdout_writer);
+        let mut child = ChildGuard::spawn(&mut command);
+        drop(command);
+        // Like upstream with stdio, the tool reads until its buffer is full or at the end of
+        // the input, which is shorter.
+        stdin_writer
+            .write_all(&std::fs::read(input).unwrap())
+            .unwrap();
+        drop(stdin_writer);
+
+        // Standard output is never read, so the tool blocks writing it once the pipe is full,
+        // and while it is decompressing, both are in the mode they will have when it's killed.
+        wait_until(name, || {
+            let mut pending: libc::c_int = 0;
+            // SAFETY: FIONREAD stores the number of bytes in the pipe into `pending`.
+            let result =
+                unsafe { libc::ioctl(stdout_reader.as_raw_fd(), libc::FIONREAD, &mut pending) };
+            assert_ne!(result, -1);
+            pending > 0
+        });
+        assert!(!is_nonblocking(&stdin), "{name}");
+        assert!(!is_nonblocking(&stdout), "{name}");
+
+        child.kill(libc::SIGINT, false);
+        let (status, stderr) = child.wait();
+        assert_eq!(status.signal(), Some(libc::SIGINT), "{name}: {status:?}");
+        assert_eq!(stderr, "", "{name}");
+        assert!(!is_nonblocking(&stdin), "{name}");
+        assert!(!is_nonblocking(&stdout), "{name}");
+    }
+}
+
 /// Files used to test the helper tools.
 ///
 /// The tools are run with `sh` as diff, cmp or pager, so that the first decompressed file, a

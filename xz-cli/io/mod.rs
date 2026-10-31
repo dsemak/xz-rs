@@ -231,6 +231,10 @@ pub(crate) fn stdin() -> io::Stdin {
 ///
 /// Like upstream, if the mode can't be changed, the file descriptor is used as it is, and
 /// nothing is done on non-Unix platforms.
+///
+/// Nothing is done either if the signal handlers haven't been installed. Like upstream
+/// `xzdec`, which uses blocking I/O, this keeps a signal that terminates the process before
+/// this is dropped from leaving the shared open file description in non-blocking mode.
 pub(crate) struct NonblockingMode {
     /// The file descriptor and the status flags it had, if they could be read
     #[cfg(unix)]
@@ -261,20 +265,23 @@ impl NonblockingMode {
         Self {}
     }
 
-    /// Puts `fd` into non-blocking mode unless it is in it already.
+    /// Puts `fd` into non-blocking mode unless it is in it already or the signal handlers
+    /// haven't been installed.
     ///
     /// Upstream reports an error and skips the file if the status flags can't be read, which
     /// happens only if `fd` isn't open. Here, it is then read or written as it is.
     #[cfg(unix)]
     fn enable(fd: libc::c_int) -> Self {
-        // SAFETY: fcntl() with F_GETFL has no memory safety requirements.
-        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
-        if flags == -1 {
+        let flags = crate::signals::handlers_installed()
+            // SAFETY: fcntl() with F_GETFL has no memory safety requirements.
+            .then(|| unsafe { libc::fcntl(fd, libc::F_GETFL) })
+            .filter(|&flags| flags != -1);
+        let Some(flags) = flags else {
             return Self {
                 flags: None,
                 changed: false,
             };
-        }
+        };
         // SAFETY: fcntl() with F_SETFL has no memory safety requirements.
         let changed = flags & libc::O_NONBLOCK == 0
             && unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } != -1;
