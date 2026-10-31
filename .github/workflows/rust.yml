@@ -60,6 +60,12 @@ jobs:
           # Install llvm-profdata (part of llvm-tools)
           rustup component add llvm-tools-preview
 
+      - name: Install the locales used by the tests
+        run: |
+          sudo locale-gen de_DE.UTF-8 fr_FR.UTF-8
+          locale -a | grep -qix de_DE.utf8
+          locale -a | grep -qix fr_FR.utf8
+
       - name: Generate code coverage
         run: |
           set -euo pipefail
@@ -193,6 +199,12 @@ jobs:
         with:
           cache-on-failure: true
       
+      - name: Install the locales used by the tests
+        run: |
+          sudo locale-gen de_DE.UTF-8 fr_FR.UTF-8
+          locale -a | grep -qix de_DE.utf8
+          locale -a | grep -qix fr_FR.utf8
+
       - name: Cargo test
         run: cargo test
 
@@ -253,6 +265,12 @@ jobs:
       - name: Build
         run: cargo build --target ${{ matrix.target }}
       
+      - name: Install the locales used by the tests
+        run: |
+          sudo locale-gen de_DE.UTF-8 fr_FR.UTF-8
+          locale -a | grep -qix de_DE.utf8
+          locale -a | grep -qix fr_FR.utf8
+
       - name: Run tests
         run: cargo test --target ${{ matrix.target }}
 

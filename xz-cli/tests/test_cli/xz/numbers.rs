@@ -250,43 +250,51 @@ add_test!(robot_numbers_are_formatted_in_c_locale, async {
 
 // Like upstream, whose setlocale(LC_ALL, "") fails as a whole, numbers are formatted as in the
 // C locale if the locale of another category in the environment doesn't exist, as it may on
-// a server reached with SSH from macOS, which passes LC_CTYPE=UTF-8.
+// a server reached with SSH from macOS, which passes LC_CTYPE=UTF-8. Of the locales, en_US is
+// the one most likely to exist, such as on CI runners.
 add_test!(invalid_locale_category_keeps_c_locale, async {
     let mut fixture = fixture().await;
-    if !locale_exists(c"de_DE.UTF-8") {
-        return;
-    }
-    let cases: [&[(&str, &str)]; 4] = [
-        &[("LANG", "de_DE.UTF-8"), ("LC_CTYPE", "xx_XX.bogus")],
-        &[("LANG", "de_DE.UTF-8"), ("LC_TIME", "xx_XX")],
-        &[("LANG", "de_DE.UTF-8"), ("LC_MESSAGES", "xx_XX.UTF-8")],
-        &[("LANG", "xx_XX"), ("LC_NUMERIC", "de_DE.UTF-8")],
-    ];
-    for env_vars in cases {
-        let (code, stdout, stderr) =
-            run_xz_with_env(&mut fixture, env_vars, &["-l", "@s.xz"], true).await;
-        assert_eq!(
-            (code, stdout.as_str(), stderr.as_str()),
-            (
-                Some(0),
-                concat!(
-                    "Strms  Blocks   Compressed Uncompressed  Ratio  Check   Filename\n",
-                    "    1       1         96 B       2200 B  0.044  CRC64   s.xz\n",
-                ),
-                ""
-            ),
-            "{env_vars:?}"
-        );
-    }
+    for (locale, localized) in [
+        (c"de_DE.UTF-8", "2.200 B  0,044"),
+        (c"en_US.UTF-8", "2,200 B  0.044"),
+    ] {
+        if !locale_exists(locale) {
+            continue;
+        }
+        let locale = locale.to_str().unwrap();
 
-    // With every category valid, the locale is used.
-    let (code, stdout, _) = run_xz_with_env(
-        &mut fixture,
-        &[("LANG", "de_DE.UTF-8"), ("LC_CTYPE", "C")],
-        &["-l", "@s.xz"],
-        true,
-    )
-    .await;
-    assert_eq!(code, Some(0));
-    assert!(stdout.contains("2.200 B  0,044"), "{stdout}");
+        let cases: [&[(&str, &str)]; 4] = [
+            &[("LANG", locale), ("LC_CTYPE", "xx_XX.bogus")],
+            &[("LANG", locale), ("LC_TIME", "xx_XX")],
+            &[("LANG", locale), ("LC_MESSAGES", "xx_XX.UTF-8")],
+            &[("LANG", "xx_XX"), ("LC_NUMERIC", locale)],
+        ];
+        for env_vars in cases {
+            let (code, stdout, stderr) =
+                run_xz_with_env(&mut fixture, env_vars, &["-l", "@s.xz"], true).await;
+            assert_eq!(
+                (code, stdout.as_str(), stderr.as_str()),
+                (
+                    Some(0),
+                    concat!(
+                        "Strms  Blocks   Compressed Uncompressed  Ratio  Check   Filename\n",
+                        "    1       1         96 B       2200 B  0.044  CRC64   s.xz\n",
+                    ),
+                    ""
+                ),
+                "{env_vars:?}"
+            );
+        }
+
+        // With every category valid, the locale is used.
+        let (code, stdout, _) = run_xz_with_env(
+            &mut fixture,
+            &[("LANG", locale), ("LC_CTYPE", "C")],
+            &["-l", "@s.xz"],
+            true,
+        )
+        .await;
+        assert_eq!(code, Some(0), "{locale}");
+        assert!(stdout.contains(localized), "{locale}: {stdout}");
+    }
 });
