@@ -387,8 +387,13 @@ fn process_file_with_warnings(
         (None, Some(writer)) => writer,
         (None, None) => {
             // Like upstream, standard output is written in non-blocking mode until the file
-            // has been processed, unless it isn't written at all, like with `--test`.
-            stdout_mode = (config.mode != OperationMode::Test).then(NonblockingMode::stdout);
+            // has been processed when (de)compressed data is written to it. With `--test`, it
+            // isn't written at all, and like upstream, `--list` writes it in blocking mode.
+            stdout_mode = matches!(
+                config.mode,
+                OperationMode::Compress | OperationMode::Decompress | OperationMode::Cat
+            )
+            .then(NonblockingMode::stdout);
             // Like upstream, decompressed data is written sparsely to standard output too if
             // it is a regular file.
             if config.mode == OperationMode::Decompress && config.sparse {
@@ -1130,5 +1135,112 @@ mod tests {
         assert!(warnings.is_empty(), "{warnings:?}");
         assert!(!input.exists());
         assert_eq!(std::fs::read(&output).unwrap(), b"compressed");
+    }
+
+    /// Like upstream, `--list` writes standard output in blocking mode, so that the listing
+    /// waits for a full pipe to be read instead of failing.
+    ///
+    /// Standard output is replaced with a full pipe, which the test does in a child process
+    /// that runs only this test, since the other tests share standard output.
+    #[cfg(unix)]
+    #[test]
+    fn list_mode_waits_for_full_stdout() {
+        use std::io::Read;
+        use std::os::fd::AsRawFd;
+
+        /// Set in the child process, which lists the file instead of starting the child.
+        const CHILD_VAR: &str = "XZ_RS_TEST_LIST_MODE_CHILD";
+
+        /// Sets or clears `O_NONBLOCK` on the open file description of `fd`.
+        fn set_nonblocking(fd: &impl AsRawFd, nonblocking: bool) {
+            let fd = fd.as_raw_fd();
+            // SAFETY: fcntl() with F_GETFL and F_SETFL has no memory safety requirements.
+            unsafe {
+                let flags = libc::fcntl(fd, libc::F_GETFL);
+                assert_ne!(flags, -1);
+                let flags = if nonblocking {
+                    flags | libc::O_NONBLOCK
+                } else {
+                    flags & !libc::O_NONBLOCK
+                };
+                assert_ne!(libc::fcntl(fd, libc::F_SETFL, flags), -1);
+            }
+        }
+
+        if std::env::var_os(CHILD_VAR).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "process::tests::list_mode_waits_for_full_stdout",
+                    "--test-threads=1",
+                ])
+                .env(CHILD_VAR, "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "child failed: {}\n{stdout}\n{}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        // Standard output is put into non-blocking mode only with the signal handlers.
+        crate::signals::install_signal_handlers().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("data.xz");
+        let mut compressed = Vec::new();
+        crate::operations::compress_file(&b"data"[..], &mut compressed, &CliConfig::default())
+            .unwrap();
+        std::fs::write(&input, compressed).unwrap();
+
+        // Fill the pipe, then make it standard output.
+        let (mut reader, mut writer) = std::io::pipe().unwrap();
+        set_nonblocking(&writer, true);
+        let mut filled = 0;
+        loop {
+            match writer.write(&[0; 4096]) {
+                Ok(written) => filled += written,
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(err) => panic!("filling the pipe failed: {err}"),
+            }
+        }
+        set_nonblocking(&writer, false);
+        // SAFETY: dup() and dup2() have no memory safety requirements.
+        let saved_stdout = unsafe { libc::dup(libc::STDOUT_FILENO) };
+        assert_ne!(saved_stdout, -1);
+        // SAFETY: as above.
+        assert_ne!(
+            unsafe { libc::dup2(writer.as_raw_fd(), libc::STDOUT_FILENO) },
+            -1
+        );
+
+        // The pipe is read once the listing has returned, which happens right away if it fails
+        // on the full pipe, or otherwise after it has had ample time to block on the pipe.
+        let (returned, wait_returned) = std::sync::mpsc::channel();
+        let drainer = std::thread::spawn(move || {
+            let _ = wait_returned.recv_timeout(std::time::Duration::from_secs(1));
+            let mut data = Vec::new();
+            reader.read_to_end(&mut data).map(|_| data)
+        });
+        let config = CliConfig {
+            mode: OperationMode::List,
+            ..CliConfig::default()
+        };
+        let result = crate::process::process_file(&input, &config);
+        let _ = returned.send(());
+
+        // SAFETY: dup2() and close() have no memory safety requirements.
+        unsafe {
+            assert_ne!(libc::dup2(saved_stdout, libc::STDOUT_FILENO), -1);
+            libc::close(saved_stdout);
+        }
+        drop(writer);
+        let data = drainer.join().unwrap().unwrap();
+        assert_eq!(result.unwrap(), []);
+        let listing = String::from_utf8_lossy(&data[filled..]);
+        assert!(listing.contains("data.xz"), "unexpected listing: {listing}");
     }
 }
