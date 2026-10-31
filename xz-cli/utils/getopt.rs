@@ -149,10 +149,18 @@ const ESCAPED_CONTROLS: bool = cfg!(any(target_os = "macos", target_os = "ios"))
 impl Error {
     /// Returns the message, which `getopt_long()` of the platform prints after the name of
     /// the program, as bytes, since the names are printed as given even if they aren't valid
-    /// UTF-8.
+    /// UTF-8. Like the BSD C library, it depends on whether `POSIXLY_CORRECT` is set (see
+    /// [`Error::message_with`]).
     pub(crate) fn message(&self) -> Vec<u8> {
+        self.message_with(std::env::var_os("POSIXLY_CORRECT").is_some())
+    }
+
+    /// Returns the message like [`Error::message`] with `POSIXLY_CORRECT` set if
+    /// `posixly_correct` is `true` (see [`Error::message_bsd`]), whatever the environment of
+    /// the process.
+    pub(crate) fn message_with(&self, posixly_correct: bool) -> Vec<u8> {
         let message = if BSD_MESSAGES {
-            self.message_bsd()
+            self.message_bsd(posixly_correct)
         } else {
             self.message_gnu()
         };
@@ -182,7 +190,11 @@ impl Error {
 
     /// Returns the message of the BSD C library, which quotes names in `` `...' `` and names
     /// a long option as it is given.
-    fn message_bsd(&self) -> Vec<u8> {
+    ///
+    /// If `posixly_correct` is `true`, like the C library when `POSIXLY_CORRECT` is set, even
+    /// to an empty value, an unknown short option is called illegal, the word of POSIX,
+    /// rather than invalid, that of GNU.
+    fn message_bsd(&self, posixly_correct: bool) -> Vec<u8> {
         let (start, name, end): (&str, &[u8], &str) = match self {
             Error::Unrecognized(given) => ("unrecognized option `--", given, "'"),
             Error::Ambiguous {
@@ -194,7 +206,14 @@ impl Error {
             Error::ArgumentRequired { given, .. } => {
                 ("option `--", given, "' requires an argument")
             }
-            Error::InvalidShort(name) => ("invalid option -- ", std::slice::from_ref(name), ""),
+            Error::InvalidShort(name) => {
+                let start = if posixly_correct {
+                    "illegal option -- "
+                } else {
+                    "invalid option -- "
+                };
+                (start, std::slice::from_ref(name), "")
+            }
             Error::ShortArgumentRequired(name) => (
                 "option requires an argument -- ",
                 std::slice::from_ref(name),
@@ -718,7 +737,38 @@ mod tests {
         ];
         for (error, bsd, gnu) in cases {
             let expected = if BSD_MESSAGES { bsd } else { gnu };
-            assert_eq!(error.to_string(), expected);
+            assert_eq!(error.message_with(false), expected.as_bytes(), "{error:?}");
+        }
+    }
+
+    /// Like with `POSIXLY_CORRECT` set, the BSD C library calls an unknown short option
+    /// illegal rather than invalid, and words the other messages the same.
+    #[test]
+    fn error_messages_posixly_correct() {
+        let cases = [
+            (
+                Error::InvalidShort(b'Z'),
+                "invalid option -- Z",
+                "illegal option -- Z",
+            ),
+            (
+                Error::Unrecognized(b"bogus".to_vec()),
+                "unrecognized option `--bogus'",
+                "unrecognized option `--bogus'",
+            ),
+            (
+                Error::ShortArgumentRequired(b'T'),
+                "option requires an argument -- T",
+                "option requires an argument -- T",
+            ),
+        ];
+        for (error, default, posixly_correct) in cases {
+            assert_eq!(error.message_bsd(false), default.as_bytes(), "{error:?}");
+            assert_eq!(
+                error.message_bsd(true),
+                posixly_correct.as_bytes(),
+                "{error:?}"
+            );
         }
     }
 
@@ -736,7 +786,7 @@ mod tests {
             } else {
                 gnu
             };
-            assert_eq!(error.message(), expected, "{error:?}");
+            assert_eq!(error.message_with(false), expected, "{error:?}");
         }
 
         check(

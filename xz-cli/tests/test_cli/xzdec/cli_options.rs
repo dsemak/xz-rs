@@ -230,6 +230,31 @@ add_test!(invalid_options_like_upstream, async {
     }
 });
 
+// Test that, like upstream, the BSD C library calls an unknown short option illegal rather
+// than invalid if `POSIXLY_CORRECT` is set, and words the other messages the same.
+add_test!(invalid_options_posixly_correct_like_upstream, async {
+    let mut fixture = fixture_with_xz_file().await;
+
+    for (args, bsd, gnu) in [
+        (&["-x"][..], "illegal option -- x", "invalid option -- 'x'"),
+        (&["-M1MiB"], "illegal option -- M", "invalid option -- 'M'"),
+        (&["-T2"], "illegal option -- T", "invalid option -- 'T'"),
+        (&["-cdx"], "illegal option -- x", "invalid option -- 'x'"),
+        (
+            &["--memory", "1MiB"],
+            "unrecognized option `--memory'",
+            "unrecognized option '--memory'",
+        ),
+    ] {
+        let output = fixture
+            .run_cargo_like_upstream_with_env("xzdec", args, b"", &[("POSIXLY_CORRECT", "1")])
+            .await;
+        assert_eq!(output.status.code(), Some(1), "{args:?}");
+        assert!(output.stdout_raw.is_empty(), "{args:?}");
+        assert_eq!(output.stderr, getopt("xzdec", bsd, gnu), "{args:?}");
+    }
+});
+
 // Test that, like upstream, the options of xz that xzdec ignores are accepted abbreviated.
 add_test!(ignored_options_may_be_abbreviated, async {
     let mut fixture = fixture_with_xz_file().await;

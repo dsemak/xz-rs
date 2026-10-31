@@ -490,6 +490,26 @@ add_test!(environment_options_are_parsed_first, async {
             &[("POSIXLY_CORRECT", "1")],
             (1, DATA, "xz: -k: No such file or directory\n"),
         ),
+        // The BSD C library then calls an unknown short option illegal, also in `XZ_OPT`,
+        // even if `POSIXLY_CORRECT` is empty.
+        (
+            &["-dc", "-x", "{}/plain.txt.xz"],
+            &[("POSIXLY_CORRECT", "")],
+            (
+                1,
+                NOTHING,
+                &(getopt("xz", "illegal option -- x", "invalid option -- 'x'") + &try_help("xz")),
+            ),
+        ),
+        (
+            &["-dc", "{}/plain.txt.xz"],
+            &[("POSIXLY_CORRECT", "1"), ("XZ_OPT", "-x")],
+            (
+                1,
+                NOTHING,
+                &(getopt("xz", "illegal option -- x", "invalid option -- 'x'") + &try_help("xz")),
+            ),
+        ),
     ] {
         check(&mut fixture, "xz", args, env, expected).await;
     }

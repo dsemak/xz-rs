@@ -1,5 +1,6 @@
 use crate::add_test;
 use crate::common::Fixture;
+use crate::xz::options::getopt;
 
 /// Text of `lzmainfo --help` when it is invoked as `lzmainfo`.
 const HELP: &str = "Usage: lzmainfo [--help] [--version] [FILE]...\n\
@@ -52,6 +53,31 @@ add_test!(invalid_options_like_upstream, async {
         assert_eq!(output.stdout, "", "{args:?}");
         assert!(output.stderr.starts_with("lzmainfo: "), "{args:?}");
         assert_eq!(output.stderr.lines().count(), 1, "{args:?}");
+    }
+});
+
+// Test that, like upstream, the BSD C library calls an unknown short option illegal rather
+// than invalid if `POSIXLY_CORRECT` is set, even to an empty value.
+add_test!(invalid_options_posixly_correct_like_upstream, async {
+    let mut fixture = Fixture::with_files(&[], &[]);
+
+    for value in ["1", ""] {
+        for (args, bsd, gnu) in [
+            (&["-x"][..], "illegal option -- x", "invalid option -- 'x'"),
+            (&["-M"], "illegal option -- M", "invalid option -- 'M'"),
+        ] {
+            let output = fixture
+                .run_cargo_like_upstream_with_env(
+                    "lzmainfo",
+                    args,
+                    b"",
+                    &[("POSIXLY_CORRECT", value)],
+                )
+                .await;
+            assert_eq!(output.status.code(), Some(1), "{args:?}");
+            assert_eq!(output.stdout, "", "{args:?}");
+            assert_eq!(output.stderr, getopt("lzmainfo", bsd, gnu), "{args:?}");
+        }
     }
 });
 

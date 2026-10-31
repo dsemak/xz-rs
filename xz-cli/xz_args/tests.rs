@@ -35,13 +35,20 @@ fn config(args: &[&str]) -> CliConfig {
 /// Returns what `xz` prints to stderr for the command line arguments `args` of
 /// `invocation` with the environment variables `env`, which must make it exit early with an
 /// error, and the quiet level that applies to the message.
+///
+/// The message of `getopt_long()` depends on whether `env` sets `POSIXLY_CORRECT`, rather
+/// than on the environment of the tests.
 fn failure_env(invocation: Invocation, args: &[&str], env: &[(&str, &str)]) -> (String, u8) {
     let program = invocation.program_name();
+    let posixly_correct = env.iter().any(|&(name, _)| name == "POSIXLY_CORRECT");
     match parse_env(invocation, args, env) {
         Ok(parsed) => panic!("{args:?} was accepted: {:?}", parsed.config),
         Err(Exit::Print { text, .. }) => panic!("{args:?} printed {text:?}"),
         Err(Exit::Usage { error, quiet }) => {
-            let error = error.map_or_else(String::new, |error| format!("{program}: {error}"));
+            let error = error.map_or_else(String::new, |error| {
+                let message = error.message_with(posixly_correct);
+                format!("{program}: {}", String::from_utf8_lossy(&message))
+            });
             (error, quiet)
         }
         Err(Exit::Invalid { error, quiet }) => (format_option_error(program, &*error), quiet),
@@ -868,7 +875,8 @@ fn environment_options_come_first() {
 }
 
 /// Test that errors in the environment variables are reported like those on the command
-/// line, before them.
+/// line, before them, and that `POSIXLY_CORRECT` changes the wording like it does for
+/// `getopt_long()`.
 #[test]
 fn environment_errors_are_reported() {
     for (env, expected) in [
@@ -882,6 +890,10 @@ fn environment_errors_are_reported() {
         (
             &[("XZ_DEFAULTS", "-Z"), ("XZ_OPT", "-T x")],
             getopt_message("invalid option -- Z", "invalid option -- 'Z'"),
+        ),
+        (
+            &[("POSIXLY_CORRECT", ""), ("XZ_OPT", "-Z")],
+            getopt_message("illegal option -- Z", "invalid option -- 'Z'"),
         ),
         (
             &[("XZ_DEFAULTS", "-M foo"), ("XZ_OPT", "--bogus")],
