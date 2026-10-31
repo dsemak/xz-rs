@@ -26,9 +26,7 @@ mod opts;
 /// Runs `xzgrep`, which also runs as `xzegrep`, `xzfgrep`, `lzgrep`, `lzegrep` and `lzfgrep`,
 /// the names that upstream installs as links to it.
 pub(crate) fn main() {
-    let argv0 = env::args_os()
-        .next()
-        .unwrap_or_else(|| OsString::from(PROGRAM_NAME));
+    let argv0 = env::args_os().next().unwrap_or_default();
     let args: Vec<OsString> = env::args_os().skip(1).collect();
 
     let parsed = match opts::parse_args(&argv0, &args, &opts::Environment::from_process()) {

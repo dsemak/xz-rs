@@ -43,3 +43,30 @@ add_test!(lzmore_is_xzmore, async {
     assert!(out.status.success(), "{}", out.stderr);
     assert!(out.stdout_raw == format!("------> {file} <------\nline one\nline two\n").as_bytes());
 });
+
+// Like upstream, whose links run the script with `$0` set to their name, `lzmore` prints its
+// usage and messages with the name it was invoked as.
+add_test!(lzmore_prints_its_own_name, async {
+    let mut fixture = Fixture::with_files(&[], &[]);
+
+    let out = fixture.run_cargo("lzmore", &["--help"]).await;
+    assert!(out.status.success(), "{}", out.stderr);
+    assert!(
+        out.stdout
+            .starts_with("Usage: lzmore [OPTION]... [FILE]...\n"),
+        "{}",
+        out.stdout
+    );
+
+    let missing = fixture.path("missing");
+    let out = fixture
+        .run_cargo_with_env("lzmore", &[&missing], &[("PAGER", "cat")])
+        .await;
+    assert_eq!(out.status.code(), Some(0), "{}", out.stderr);
+    assert!(
+        out.stderr.starts_with(&format!("lzmore: {missing}: ")),
+        "{}",
+        out.stderr
+    );
+    assert_eq!(out.stdout, "");
+});

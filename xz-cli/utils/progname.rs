@@ -1,6 +1,7 @@
 //! Name of a program in its messages, like upstream's `tuklib_progname`.
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
+use std::path::Path;
 
 /// Returns the name of this program, which prefixes its messages, like upstream
 /// `tuklib_progname_init()` sets it from `argv[0]`, or `default` if the arguments of the
@@ -14,6 +15,15 @@ pub fn progname(default: &str) -> String {
     std::env::args_os()
         .next()
         .map_or_else(|| default.to_owned(), |argv0| from_argv0(&argv0))
+}
+
+/// Returns the name of a wrapper invoked as `argv0`, like `${0##*/}` in the upstream scripts:
+/// the last component of its path, or `default` if it has none, as when `argv[0]` is missing
+/// or empty, since upstream's `$0` is always the path of the script.
+pub fn script_name(argv0: &OsStr, default: &str) -> OsString {
+    Path::new(argv0)
+        .file_name()
+        .map_or_else(|| OsString::from(default), OsStr::to_os_string)
 }
 
 /// Returns the name of the program invoked as `argv0` (see [`progname`]).
@@ -53,6 +63,24 @@ mod tests {
                 argv0.to_owned()
             };
             assert_eq!(from_argv0(OsStr::new(argv0)), expected, "{argv0:?}");
+        }
+    }
+
+    /// Test that the name of a wrapper is the last component of `argv[0]`, or the default if
+    /// it has none.
+    #[test]
+    fn script_name_is_basename_of_argv0() {
+        for (argv0, expected) in [
+            ("lzmore", "lzmore"),
+            ("/usr/local/bin/lzless", "lzless"),
+            ("bin/xzegrep", "xzegrep"),
+            ("", "xzgrep"),
+        ] {
+            assert_eq!(
+                script_name(OsStr::new(argv0), "xzgrep"),
+                expected,
+                "{argv0:?}"
+            );
         }
     }
 

@@ -8,9 +8,9 @@ use std::collections::VecDeque;
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::ops::Range;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
-use xz_cli::ScriptCommand;
+use xz_cli::{script_name, ScriptCommand};
 
 /// Short options that don't take an argument and can be followed by other options in the
 /// same command-line argument (e.g. `-in`). Digits are an alias for `-C` in GNU `grep`.
@@ -93,7 +93,7 @@ pub fn parse_args(
     args: &[OsString],
     environment: &Environment,
 ) -> Result<ParsedArgs, String> {
-    let program_name = basename(argv0);
+    let program_name = script_name(argv0, super::PROGRAM_NAME);
     let (default_grep, invoked_as) = wrapper_mode_from_argv0(&program_name);
 
     let mut parsed = ParsedArgs {
@@ -201,12 +201,6 @@ pub fn parse_args(
     parsed.files = operands.map(PathBuf::from).collect();
 
     Ok(parsed)
-}
-
-/// Return the last path component of `path`.
-fn basename(path: &OsStr) -> OsString {
-    let p = Path::new(path);
-    p.file_name().unwrap_or(path).to_os_string()
 }
 
 /// Determine wrapper mode based on the executable name.

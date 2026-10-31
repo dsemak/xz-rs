@@ -20,6 +20,8 @@ use xz_cli::{
     xz_command, AbortOnSignal, IoErrorNoCode,
 };
 
+/// The name in the version line, which like upstream doesn't depend on the name the program
+/// was invoked as, and the name of the program in messages if `argv[0]` is missing or empty.
 const PROGRAM_NAME: &str = "xzmore";
 
 /// The shell that runs the pager command.
@@ -33,8 +35,10 @@ mod opts;
 /// Runs `xzmore`, which also runs as `lzmore`, the names that upstream
 /// installs as links to it.
 pub(crate) fn main() {
+    let argv0 = env::args_os().next().unwrap_or_default();
     let args: Vec<OsString> = env::args_os().skip(1).collect();
-    let parsed = opts::parse_args(&args);
+    let parsed = opts::parse_args(&argv0, &args);
+    let name = parsed.program_name.to_string_lossy();
 
     if parsed.show_help || parsed.show_version {
         // Like the shell running the upstream script, which handles these options before
@@ -42,7 +46,7 @@ pub(crate) fn main() {
         restore_default_sigpipe();
     }
     if parsed.show_help {
-        process::exit(print_usage());
+        process::exit(print_usage(&name));
     }
     if parsed.show_version {
         process::exit(print_version());
@@ -53,12 +57,12 @@ pub(crate) fn main() {
         // turns that signal into an exit too. The usage is printed before the handlers are
         // installed, while the Rust runtime ignores `SIGPIPE`, so that a closed pipe makes
         // the write fail like other errors.
-        let _ = print_usage();
+        let _ = print_usage(&name);
         process::exit(1);
     }
 
     if install_signal_handlers().is_err() {
-        eprintln!("{PROGRAM_NAME}: Cannot establish signal handlers");
+        eprintln!("{name}: Cannot establish signal handlers");
         process::exit(2);
     }
 
@@ -75,7 +79,7 @@ pub(crate) fn main() {
         }
         Err(err) => {
             exit_if_signaled();
-            eprintln!("{PROGRAM_NAME}: {err}");
+            eprintln!("{name}: {err}");
             process::exit(2);
         }
     }
@@ -108,17 +112,14 @@ fn run(parsed: &opts::ParsedArgs) -> Result<i32, String> {
 /// Returns the exit code `0` like upstream, whose exit status depends neither on the files nor
 /// on the pagers.
 fn page_files(parsed: &opts::ParsedArgs, files: &[PathBuf]) -> Result<i32, String> {
+    let name = parsed.program_name.to_string_lossy();
     let ask = io::stdout().is_terminal();
     let mut first = true;
 
     for file in files {
         // Upstream skips the file if the shell cannot open it for reading.
         if let Err(err) = File::open(file) {
-            eprintln!(
-                "{PROGRAM_NAME}: {}: {}",
-                file.display(),
-                IoErrorNoCode::new(err)
-            );
+            eprintln!("{name}: {}: {}", file.display(), IoErrorNoCode::new(err));
             continue;
         }
 
@@ -132,7 +133,7 @@ fn page_files(parsed: &opts::ParsedArgs, files: &[PathBuf]) -> Result<i32, Strin
             _ => {
                 write_stdout(&framed(b"------> ", file, b" <------\n"))?;
                 if let Err(err) = page(parsed, Some(file)) {
-                    eprintln!("{PROGRAM_NAME}: {err}");
+                    eprintln!("{name}: {err}");
                 }
                 // Like upstream, which handles a signal once the pager has exited, don't
                 // show further files.
@@ -165,6 +166,7 @@ fn page_files(parsed: &opts::ParsedArgs, files: &[PathBuf]) -> Result<i32, Strin
 /// Returns the exit code of the pager like the shell reports it. This process is terminated
 /// by the signal that terminated the pager.
 fn page(parsed: &opts::ParsedArgs, file: Option<&Path>) -> Result<i32, String> {
+    let name = parsed.program_name.to_string_lossy();
     let mut xz = xz_command();
     xz.args(["--format=auto", "-cdfqQ"]);
     if let Some(file) = file {
@@ -176,7 +178,7 @@ fn page(parsed: &opts::ParsedArgs, file: Option<&Path>) -> Result<i32, String> {
         Ok(child) => Some(child),
         Err(err) => {
             eprintln!(
-                "{PROGRAM_NAME}: {}: {}",
+                "{name}: {}: {}",
                 xz.get_program().to_string_lossy(),
                 IoErrorNoCode::new(err)
             );
@@ -334,14 +336,15 @@ impl Drop for KeypressMode {
     }
 }
 
-/// Print usage text to stdout.
+/// Print usage text to stdout, with `name` as the name of the program.
 ///
 /// Returns the exit status of [`script_write_stdout`].
-fn print_usage() -> i32 {
-    script_write_stdout(
-        b"Usage: xzmore [OPTION]... [FILE]...\n\
+fn print_usage(name: &str) -> i32 {
+    let usage = format!(
+        "Usage: {name} [OPTION]... [FILE]...\n\
 Like 'more', but operate on the uncompressed contents of xz compressed FILEs.\n",
-    )
+    );
+    script_write_stdout(usage.as_bytes())
 }
 
 /// Print version text to stdout.

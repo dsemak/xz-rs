@@ -55,7 +55,7 @@ pub use signals::{
 pub use terminal::check_compressed_output;
 pub use utils::argfiles;
 pub use utils::nonprint::init_locale;
-pub use utils::progname::progname;
+pub use utils::progname::{progname, script_name};
 pub use utils::script_command::ScriptCommand;
 pub use utils::std_streams::exit_success;
 pub use utils::xz_program::{xz_command, xz_program};

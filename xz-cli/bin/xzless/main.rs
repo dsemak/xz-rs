@@ -15,6 +15,8 @@ use xz_cli::{
     IoErrorNoCode,
 };
 
+/// The name in the version line, which like upstream doesn't depend on the name the program
+/// was invoked as, and the name of the program in messages if `argv[0]` is missing or empty.
 const PROGRAM_NAME: &str = "xzless";
 
 /// The pager that is run.
@@ -30,8 +32,10 @@ mod opts;
 /// Runs `xzless`, which also runs as `lzless`, the names that upstream
 /// installs as links to it.
 pub(crate) fn main() {
+    let argv0 = env::args_os().next().unwrap_or_default();
     let args: Vec<OsString> = env::args_os().skip(1).collect();
-    let parsed = opts::parse_args(&args);
+    let parsed = opts::parse_args(&argv0, &args);
+    let name = parsed.program_name.to_string_lossy();
 
     if parsed.show_help || parsed.show_version {
         // Like the shell running the upstream script, be terminated by `SIGPIPE` if standard
@@ -39,7 +43,7 @@ pub(crate) fn main() {
         restore_default_sigpipe();
     }
     if parsed.show_help {
-        process::exit(print_usage());
+        process::exit(print_usage(&name));
     }
 
     if parsed.show_version {
@@ -66,7 +70,7 @@ pub(crate) fn main() {
     } else {
         126
     };
-    eprintln!("{PROGRAM_NAME}: {LESS}: {}", IoErrorNoCode::new(err));
+    eprintln!("{name}: {LESS}: {}", IoErrorNoCode::new(err));
     process::exit(status);
 }
 
@@ -186,12 +190,12 @@ fn exec(mut less: Command) -> io::Error {
     }
 }
 
-/// Print usage text to stdout.
+/// Print usage text to stdout, with `name` as the name of the program.
 ///
 /// Returns the exit status of [`script_write_stdout`].
-fn print_usage() -> i32 {
+fn print_usage(name: &str) -> i32 {
     let usage = format!(
-        "Usage: xzless [OPTION]... [FILE]...\n\
+        "Usage: {name} [OPTION]... [FILE]...\n\
 Display FILEs in a pager, using their uncompressed contents if they are\n\
 compressed. If no FILE is specified, read from standard input.\n\n\
 OPTIONs are the same as for '{LESS}'.\n\n",

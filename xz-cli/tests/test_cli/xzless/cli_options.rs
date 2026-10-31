@@ -209,23 +209,25 @@ mod fake_less {
         );
     }
 
-    // Like the shell that runs upstream, a `less` that cannot be found is reported, and the
-    // exit status is 127.
+    // Like the shell that runs upstream, a `less` that cannot be found is reported with the
+    // name the program was invoked as, and the exit status is 127.
     #[test]
     fn missing_less_is_reported() {
         let dir = tempfile::tempdir().unwrap();
-        let output = BinaryType::cargo("xzless")
-            .command()
-            .arg("a.xz")
-            .env("PATH", dir.path())
-            .output()
-            .unwrap();
+        for program in ["xzless", "lzless"] {
+            let output = BinaryType::cargo(program)
+                .command()
+                .arg("a.xz")
+                .env("PATH", dir.path())
+                .output()
+                .unwrap();
 
-        assert_eq!(output.status.code(), Some(127));
-        assert_eq!(
-            String::from_utf8_lossy(&output.stderr),
-            "xzless: less: No such file or directory\n"
-        );
+            assert_eq!(output.status.code(), Some(127), "{program}");
+            assert_eq!(
+                String::from_utf8_lossy(&output.stderr),
+                format!("{program}: less: No such file or directory\n")
+            );
+        }
     }
 }
 
@@ -249,4 +251,19 @@ add_test!(lzless_is_xzless, async {
     };
     assert_eq!(out.status.code(), Some(0), "{}", out.stderr);
     assert!(out.stdout_raw == b"line one\nline two\n");
+});
+
+// Like upstream, whose link runs the script with `$0` set to its name, `lzless` prints its
+// usage with the name it was invoked as.
+add_test!(lzless_prints_its_own_name, async {
+    let mut fixture = Fixture::with_files(&[], &[]);
+
+    let out = fixture.run_cargo("lzless", &["--help"]).await;
+    assert!(out.status.success(), "{}", out.stderr);
+    assert!(
+        out.stdout
+            .starts_with("Usage: lzless [OPTION]... [FILE]...\n"),
+        "{}",
+        out.stdout
+    );
 });
