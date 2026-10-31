@@ -63,9 +63,5 @@ pub fn xz_dir() -> PathBuf {
 /// Panics if the file cannot be created.
 #[cfg(unix)]
 pub fn write_fake_less(dir: &Path, script: &str) {
-    use std::os::unix::fs::PermissionsExt;
-
-    let less = dir.join("less");
-    std::fs::write(&less, format!("#!/bin/sh\n{script}")).unwrap();
-    std::fs::set_permissions(&less, std::fs::Permissions::from_mode(0o755)).unwrap();
+    super::write_script(&dir.join("less"), script);
 }

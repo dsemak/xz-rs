@@ -172,14 +172,15 @@ add_test!(grep_killed_by_signal_stops_processing, async {
 // files.
 #[cfg(unix)]
 add_test!(decompressor_killed_by_signal_stops_processing, async {
-    use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
+
+    use crate::common::write_script;
 
     let (mut fixture, _, xz) = sample_fixture().await;
     let bin = fixture.path("bin");
     std::fs::create_dir(&bin).unwrap();
     let gzip = format!("{bin}/gzip");
-    std::fs::write(&gzip, "#!/bin/sh\nkill -TERM $$\n").unwrap();
-    std::fs::set_permissions(&gzip, std::fs::Permissions::from_mode(0o755)).unwrap();
+    write_script(Path::new(&gzip), "kill -TERM $$\n");
     let path = match std::env::var("PATH") {
         Ok(path) => format!("{bin}:{path}"),
         Err(_) => bin,

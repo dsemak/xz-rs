@@ -11,7 +11,9 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use crate::common::{generate_random_data, path_with_first, write_fake_less, BinaryType};
+use crate::common::{
+    generate_random_data, path_with_first, write_fake_less, write_script, BinaryType,
+};
 use crate::MB;
 
 /// How long to wait for a process or a file before failing the test.
@@ -1217,16 +1219,12 @@ fn closed_stdout_of_wrapper_children() {
 /// status 2 if the parent has left `SIGPIPE` ignored.
 #[test]
 fn closed_stdout_of_xzgrep_prefixed_output() {
-    use std::os::unix::fs::PermissionsExt;
-
     let fixture = BrokenPipeFixture::new();
     let grep = fixture.dir.path().join("grep-without-label");
-    std::fs::write(
+    write_script(
         &grep,
-        "#!/bin/sh\ncase \"$*\" in *--label*) exit 2;; esac\nexec grep \"$@\"\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(&grep, std::fs::Permissions::from_mode(0o755)).unwrap();
+        "case \"$*\" in *--label*) exit 2;; esac\nexec grep \"$@\"\n",
+    );
 
     for (action, code) in [(libc::SIG_DFL, 128 + libc::SIGPIPE), (libc::SIG_IGN, 2)] {
         let args = [Path::new("a"), Path::new("a.xz"), Path::new("b.xz")];

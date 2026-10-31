@@ -386,6 +386,34 @@ pub fn strip_program_names(stderr: &str, programs: &[&str]) -> String {
         .join("\n")
 }
 
+/// Creates the executable file `path` that runs `script` with `sh`.
+///
+/// The file is written by a `sh` child process, so that this process never has it open for
+/// writing. A child that another test forks while this process has the file open keeps the
+/// descriptor until it calls `exec`, and running the file meanwhile fails with `ETXTBSY` on
+/// Linux. Only the write end of the pipe to `sh` can leak into such a child, and it is
+/// close-on-exec: that can delay the end of input of `cat`, but never keeps the file open.
+///
+/// # Panics
+///
+/// Panics if the file cannot be created.
+#[cfg(unix)]
+pub fn write_script(path: &Path, script: &str) {
+    let mut child = std::process::Command::new("sh")
+        .args(["-c", r#"cat > "$1" && chmod 755 "$1""#, "sh"])
+        .arg(path)
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    stdin
+        .write_all(format!("#!/bin/sh\n{script}").as_bytes())
+        .unwrap();
+    drop(stdin);
+    let status = child.wait().unwrap();
+    assert!(status.success(), "{}: {status}", path.display());
+}
+
 /// Output from running a binary command
 #[derive(Eq, PartialEq)]
 pub struct Output {
@@ -874,4 +902,25 @@ fn command_removes_options_of_user() {
         envs.get(std::ffi::OsStr::new("XZ_OPT")),
         Some(&Some(std::ffi::OsStr::new("-v")))
     );
+}
+
+// Test that the script written by `write_script` can be run at once by its path, with the
+// arguments given to it.
+#[cfg(unix)]
+#[test]
+fn written_script_runs() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("script");
+    write_script(&script, "echo \"$#:$*\"\n");
+    let mode = fs::metadata(&script).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o755);
+
+    let output = std::process::Command::new(&script)
+        .args(["a", "b c"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", output.status);
+    assert_eq!(output.stdout, b"2:a b c\n");
 }

@@ -11,13 +11,14 @@
 
 use std::fs;
 use std::io::Write;
-use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::Stdio;
 
 use crate::add_test;
-use crate::common::{find_upstream_binary, strip_program_names, BinaryType, SAMPLE_TEXT};
+use crate::common::{
+    find_upstream_binary, strip_program_names, write_script, BinaryType, SAMPLE_TEXT,
+};
 
 /// A command run with some standard streams closed, and what upstream does then.
 struct Case {
@@ -88,12 +89,10 @@ fn setup(dir: &Path) {
     fs::write(dir.join("b.lzma"), xz(&["-c", "--format=lzma"], text)).unwrap();
     fs::write(dir.join("empty.xz"), xz(&["-c"], b"")).unwrap();
     let grep = dir.join(GREP_WITHOUT_LABEL);
-    fs::write(
+    write_script(
         &grep,
-        "#!/bin/sh\ncase \"$*\" in *--label*) exit 2;; esac\nexec grep \"$@\"\n",
-    )
-    .unwrap();
-    fs::set_permissions(&grep, fs::Permissions::from_mode(0o755)).unwrap();
+        "case \"$*\" in *--label*) exit 2;; esac\nexec grep \"$@\"\n",
+    );
 }
 
 /// Name of the script in the directory of the cases that runs `grep` but fails if `--label`

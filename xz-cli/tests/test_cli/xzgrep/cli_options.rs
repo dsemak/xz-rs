@@ -210,16 +210,16 @@ add_test!(grep_env_is_run_by_the_shell_like_upstream, async {
 // fails. The diagnostics of `xz` are translated, hence the C locale.
 #[cfg(unix)]
 add_test!(grep_without_label_support_gets_prefixed_output, async {
-    use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
+
+    use crate::common::write_script;
 
     let (mut fixture, plain, xz) = sample_fixture().await;
     let grep = fixture.path("grep-without-label");
-    std::fs::write(
-        &grep,
-        "#!/bin/sh\ncase \"$*\" in *--label*) exit 2;; esac\nexec grep \"$@\"\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(&grep, std::fs::Permissions::from_mode(0o755)).unwrap();
+    write_script(
+        Path::new(&grep),
+        "case \"$*\" in *--label*) exit 2;; esac\nexec grep \"$@\"\n",
+    );
     let special = fixture.path("a&b|c\\d\ne.xz");
     std::fs::copy(&xz, &special).unwrap();
     let missing = fixture.path("missing.xz");
