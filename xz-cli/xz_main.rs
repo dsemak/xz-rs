@@ -83,10 +83,9 @@ pub fn xz_main(invocation: Invocation) {
         process::exit(1);
     }
 
-    let listed = file_list.map(|list| match read_name_list(program, list) {
-        Ok(listed) => listed,
-        Err(diagnostic) => exit_with_error(&config, &diagnostic),
-    });
+    // Like upstream, an error in reading the list is reported after the files named on the
+    // command line and the names read before it are processed.
+    let listed = file_list.map(read_name_list);
 
     // Like upstream, signals that abort the operation and `SIGTSTP` are not handled in --list
     // mode, which creates no files, so a closed pipe on stdout terminates xz.
@@ -163,18 +162,10 @@ fn exit_with_error(config: &CliConfig, diagnostic: &Diagnostic) -> ! {
     process::exit(1);
 }
 
-/// Reads the names in the list of input file names `name_list` given to `program` with
-/// `--files` or `--files0`.
-fn read_name_list(program: &str, name_list: NameList) -> Result<ListedFiles, Diagnostic> {
+/// Reads the names in the list of input file names `name_list` given with `--files` or
+/// `--files0`.
+fn read_name_list(name_list: NameList) -> ListedFiles {
     let path = name_list.path().map(Path::to_path_buf);
-    match name_list.read() {
-        Ok(Names { names, error }) => Ok(ListedFiles { names, path, error }),
-        Err(source) => Err(Diagnostic::new(
-            DiagnosticCause::Error(Error::ReadFileList {
-                source: IoErrorNoCode::new(source),
-            }),
-            program,
-            path.as_deref(),
-        )),
-    }
+    let Names { names, error } = name_list.read();
+    ListedFiles { names, path, error }
 }

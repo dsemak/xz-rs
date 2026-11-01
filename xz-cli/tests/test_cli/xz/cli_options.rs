@@ -654,6 +654,91 @@ fn nul_byte_in_files_list_is_an_error() {
     }
 }
 
+/// Like upstream, which reads the list given with `--files` or `--files0` after it processes
+/// the files named on the command line, an error in reading the list is reported after they
+/// are processed.
+#[cfg(unix)]
+#[test]
+fn file_list_read_error_is_reported_after_operands() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a"), SAMPLE_TEXT).unwrap();
+    std::fs::create_dir(dir.path().join("dir")).unwrap();
+
+    for (args, file) in [
+        (&["-k", "a", "--files=dir"][..], "dir"),
+        (&["-k", "a", "--files0=dir"], "dir"),
+        (&["-k", "a", "--files"], "(stdin)"),
+    ] {
+        let stdin = std::fs::File::open(dir.path().join("dir")).unwrap();
+        let output = BinaryType::cargo("xz")
+            .command()
+            .args(args)
+            .current_dir(dir.path())
+            .stdin(stdin)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{args:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&output.stderr),
+            format!("xz: {file}: Error reading filenames: Is a directory\n"),
+            "{args:?}"
+        );
+        let decompressed = run_xz_in(dir.path(), &["-dc", "a.xz"], b"");
+        assert_eq!(decompressed.stdout, SAMPLE_TEXT.as_bytes(), "{args:?}");
+        std::fs::remove_file(dir.path().join("a.xz")).unwrap();
+    }
+}
+
+/// Like upstream, an error in reading the list given with `--files` is reported after the
+/// files named on the command line are listed with `--list`.
+#[cfg(unix)]
+#[test]
+fn file_list_read_error_is_reported_after_listed_operands() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a"), SAMPLE_TEXT).unwrap();
+    std::fs::create_dir(dir.path().join("dir")).unwrap();
+    let compressed = run_xz_in(dir.path(), &["-k", "a"], b"");
+    assert!(compressed.status.success());
+
+    for args in [&["-l"][..], &["--robot", "-l"]] {
+        let args = [args, &["a.xz", "missing.xz", "--files=dir"]].concat();
+        let output = run_xz_in(dir.path(), &args, b"");
+        assert_eq!(output.status.code(), Some(1), "{args:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&output.stderr),
+            "xz: missing.xz: No such file or directory\n\
+             xz: dir: Error reading filenames: Is a directory\n",
+            "{args:?}"
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(stdout.contains("a.xz\n"), "{args:?}: {stdout}");
+    }
+}
+
+/// Like upstream on POSIX systems, a CR before the LF that ends a name in the list given with
+/// `--files` is part of the name.
+#[cfg(unix)]
+#[test]
+fn files_list_keeps_carriage_return() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a"), SAMPLE_TEXT).unwrap();
+    std::fs::write(dir.path().join("list"), b"a\r\n").unwrap();
+
+    for (args, list) in [
+        (&["-k", "--files=list"][..], &b""[..]),
+        (&["-k", "--files"], b"a\r\n"),
+    ] {
+        let output = run_xz_in(dir.path(), args, list);
+        assert_eq!(output.status.code(), Some(1), "{args:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&output.stderr),
+            "xz: a?: No such file or directory\n",
+            "{args:?}"
+        );
+        assert!(!dir.path().join("a.xz").exists(), "{args:?}");
+    }
+}
+
 /// Like upstream, standard input is not processed if no files are named on the command line
 /// but a list is given with `--files` or `--files0`, even if the list is empty.
 #[test]
