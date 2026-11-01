@@ -17,7 +17,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 
 use xz_cli::{
-    inherit_ignored_sigpipe, shell_exit_status, xz_command, IoErrorNoCode, ScriptCommand,
+    inherit_ignored_sigpipe, script_spawn_failed, shell_exit_status, xz_command, IoErrorNoCode,
+    ScriptCommand,
 };
 
 /// Environment variables of compressors that upstream unsets so that they don't affect the
@@ -42,7 +43,10 @@ const EXIT_ERROR: i32 = 2;
 /// Names by which the program reports itself, like the upstream script.
 #[derive(Debug, Clone, Copy)]
 pub struct ProgramNames<'a> {
-    /// Prefix of the messages: `argv[0]` as it is given, like `$0`.
+    /// `argv[0]` as it is given, like `$0`, which is also `$0` of the shell that runs a
+    /// `DIFF` or `CMP` command.
+    pub argv0: &'a OsStr,
+    /// Prefix of the messages: [`argv0`](Self::argv0) converted lossily to UTF-8.
     pub path: &'a str,
     /// Name in the hint to run `--help`: the basename of `argv[0]`, like `${0##*/}`.
     pub name: &'a str,
@@ -159,7 +163,7 @@ pub fn run(
         }
     };
 
-    execute(program_name, compare_command, compare_args, invocation)
+    execute(names, compare_command, compare_args, invocation)
 }
 
 /// Checks that `file` can be opened for reading, like `<"$file"` in upstream does.
@@ -197,7 +201,7 @@ fn compare_both_decompressed(
         stdin: Some(feed2),
         first_file_fd: Some(feed1),
     };
-    execute(names.path, compare_command, compare_args, invocation)
+    execute(names, compare_command, compare_args, invocation)
 }
 
 /// Compares two files that are both decompressed.
@@ -244,7 +248,7 @@ fn compare_both_decompressed(
     }
 
     let status = execute(
-        program_name,
+        names,
         compare_command,
         compare_args,
         Invocation::piped([STDIN_OPERAND.into(), path.into()], feed1),
@@ -302,12 +306,13 @@ impl<'a> Invocation<'a> {
 /// Returns the exit status of the comparison program like a shell reports it, or `2` if
 /// decompression failed.
 fn execute(
-    program_name: &str,
+    names: ProgramNames<'_>,
     compare_command: &ScriptCommand,
     compare_args: &[OsString],
     invocation: Invocation<'_>,
 ) -> i32 {
-    let mut command = compare_command.command();
+    let program_name = names.path;
+    let mut command = compare_command.command(names.argv0);
     command
         .args(compare_args)
         .arg("--")
@@ -756,36 +761,16 @@ fn prepare_child(command: &mut Command) {
     inherit_ignored_sigpipe(command);
 }
 
-/// Starts `command`, reporting failure like a shell does.
+/// Starts `command`, reporting failure like a shell does (see [`script_spawn_failed`]).
 ///
 /// # Errors
 ///
 /// Returns the exit status a shell uses when it cannot run a command: `127` if the program
 /// was not found and `126` otherwise.
 fn spawn(program_name: &str, command: &mut Command) -> Result<Child, i32> {
-    command.spawn().map_err(|err| {
-        let program = command.get_program();
-        let not_found = err.kind() == io::ErrorKind::NotFound;
-        // Like a shell, report a program that isn't found in PATH differently from a path
-        // that doesn't exist.
-        if not_found && !program.as_encoded_bytes().contains(&b'/') {
-            eprintln!(
-                "{program_name}: {}: command not found",
-                program.to_string_lossy()
-            );
-        } else {
-            eprintln!(
-                "{program_name}: {}: {}",
-                program.to_string_lossy(),
-                IoErrorNoCode::new(err)
-            );
-        }
-        if not_found {
-            127
-        } else {
-            126
-        }
-    })
+    command
+        .spawn()
+        .map_err(|err| script_spawn_failed(OsStr::new(program_name), command.get_program(), err))
 }
 
 /// Waits for `child` to exit and returns its exit status like a shell reports it.

@@ -27,6 +27,23 @@ pub fn script_name(argv0: &OsStr, default: &str) -> OsString {
     last_component(argv0)
 }
 
+/// Returns the path of a wrapper invoked as `argv0`, which like `$0` in the upstream scripts
+/// prefixes its messages and those of the shell commands that it runs: `argv[0]` as it is
+/// given, or `default` if it is missing or empty, since upstream's `$0` is always the path of
+/// the script.
+///
+/// When a script is run by a name that is searched for in `PATH`, its `$0` is the path that
+/// was found there, which `argv[0]` doesn't tell: `PATH` isn't searched again since the
+/// caller may have found this program elsewhere or given it another `argv[0]`, so a wrapper
+/// run as `xzgrep` reports itself as `xzgrep` rather than e.g. `/usr/bin/xzgrep`.
+pub fn script_path(argv0: &OsStr, default: &str) -> OsString {
+    if argv0.is_empty() {
+        OsString::from(default)
+    } else {
+        argv0.to_os_string()
+    }
+}
+
 /// Returns what follows the last path separator of `path`, or all of it if it has none.
 #[cfg(unix)]
 fn last_component(path: &OsStr) -> OsString {
@@ -115,6 +132,25 @@ mod tests {
             "bin\\lzgrep"
         };
         assert_eq!(script_name(OsStr::new("bin\\lzgrep"), "xzgrep"), expected);
+    }
+
+    /// Test that the path of a wrapper is `argv[0]` as it is given, like `$0`, or the default
+    /// if `argv[0]` is empty.
+    #[test]
+    fn script_path_is_argv0() {
+        for (argv0, expected) in [
+            ("xzmore", "xzmore"),
+            ("./lzgrep", "./lzgrep"),
+            ("/usr/bin/xzcmp", "/usr/bin/xzcmp"),
+            ("dir/", "dir/"),
+            ("", "xzgrep"),
+        ] {
+            assert_eq!(
+                script_path(OsStr::new(argv0), "xzgrep"),
+                expected,
+                "{argv0:?}"
+            );
+        }
     }
 
     /// Test that bytes that aren't valid UTF-8 are kept in the name of a wrapper.

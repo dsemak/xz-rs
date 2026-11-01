@@ -126,3 +126,34 @@ add_test!(stdin_exit_status_is_that_of_pager, async {
     assert_eq!(out.status.code(), Some(3), "{}", out.stderr);
     assert_eq!(out.stderr, "");
 });
+
+// Like the shell running the upstream script, a file that cannot be opened and a pager that
+// doesn't exist are reported with `argv[0]` as it is given, like `$0`.
+#[cfg(unix)]
+add_test!(errors_are_reported_with_script_path, async {
+    let (mut fixture, _) = bad_files_fixture().await;
+    let missing = fixture.path("missing.xz");
+    let a_xz = fixture.compressed_path("a.txt");
+
+    let out = fixture
+        .run_cargo_as(
+            "xzmore",
+            "/usr/bin/xzmore",
+            &[&missing, &a_xz],
+            &[("PAGER", "xz-rs-no-such-pager")],
+        )
+        .await;
+
+    assert_eq!(out.status.code(), Some(0), "{}", out.stderr);
+    assert_eq!(out.stdout, format!("------> {a_xz} <------\n"));
+    let (first, second) = out.stderr.split_once('\n').unwrap();
+    assert_eq!(
+        first,
+        format!("/usr/bin/xzmore: {missing}: No such file or directory")
+    );
+    assert!(
+        second.starts_with("/usr/bin/xzmore: ") && second.contains("xz-rs-no-such-pager"),
+        "{}",
+        out.stderr
+    );
+});

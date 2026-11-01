@@ -39,8 +39,8 @@ pub use error::{
 };
 pub use filters::{filters_help, FilterChains};
 pub use io::{
-    generate_output_filename, open_input_file, open_output, script_write_stdout, validate_suffix,
-    write_stdout, BufferedStdout,
+    generate_output_filename, open_input_file, open_output, print_script_write_error,
+    script_write_failed, script_write_stdout, validate_suffix, write_stdout, BufferedStdout,
 };
 pub use lzmainfo::lzmainfo_main;
 pub use operations::{check_compression_settings, compress_file, decompress_file};
@@ -55,8 +55,8 @@ pub use signals::{
 pub use terminal::check_compressed_output;
 pub use utils::argfiles;
 pub use utils::nonprint::init_locale;
-pub use utils::progname::{progname, script_name};
-pub use utils::script_command::ScriptCommand;
+pub use utils::progname::{progname, script_name, script_path};
+pub use utils::script_command::{script_spawn_failed, ScriptCommand};
 pub use utils::std_streams::exit_success;
 pub use utils::xz_program::{xz_command, xz_program};
 pub use xz_args::Invocation;

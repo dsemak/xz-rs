@@ -7,7 +7,7 @@ use std::env;
 use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
 
-use xz_cli::{script_name, ScriptCommand};
+use xz_cli::{script_name, script_path, ScriptCommand};
 
 /// How the files are compared, which the name the program is invoked with selects.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -95,14 +95,8 @@ pub struct ParsedArgs {
 /// comparison command to match upstream behavior. Like upstream, parsing stops at the first
 /// `--help` or `--version`, so later arguments are ignored then.
 pub fn parse_args(argv0: &OsStr, args: &[OsString]) -> ParsedArgs {
-    // Upstream's `$0` is always the path of the script, so the name of the binary stands in
-    // for a missing or empty `argv[0]`.
     let default_name = env!("CARGO_BIN_NAME");
-    let program_path = if argv0.is_empty() {
-        OsString::from(default_name)
-    } else {
-        argv0.to_os_string()
-    };
+    let program_path = script_path(argv0, default_name);
     let program_name = script_name(argv0, default_name);
     let mode = Mode::from_program_name(&program_name);
 

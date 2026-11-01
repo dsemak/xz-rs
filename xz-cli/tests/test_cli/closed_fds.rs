@@ -7,7 +7,7 @@
 //! binary of the same name is installed in the reference release, it is run the same way
 //! and its diagnostics and exit status must be the same. The wrappers write their own output
 //! to standard output directly too, so that failing to write it to closed standard output
-//! changes their exit status like upstream.
+//! is reported and changes their exit status like upstream.
 
 use std::fs;
 use std::io::Write;
@@ -41,13 +41,17 @@ struct Case {
 /// written.
 ///
 /// Like `printf ... || exit 2` and `printf ... || r=2`, failing to print the name of a file
-/// makes the exit status 2, and like the `sed` of upstream, failing to write the prefixed
-/// output makes it at least 2. Before searching files, upstream xzgrep runs `exec 3>&1`,
-/// which fails with status 1 in some shells (e.g. bash) since standard output is open only
-/// for reading, and succeeds in others, so the exit status isn't compared with upstream's.
+/// is reported like the shell does and makes the exit status 2, and like the `sed` of
+/// upstream, failing to write the prefixed output makes it at least 2. The message of that
+/// `sed` depends on its implementation (e.g. `sed: stdout: Bad file descriptor`), so it isn't
+/// reproduced. Before searching files, upstream xzgrep runs `exec 3>&1`, which fails with
+/// status 1 in some shells (e.g. bash) since standard output is open only for reading, and
+/// succeeds in others, so the exit status isn't compared with upstream's.
 struct GrepCase {
     /// Arguments of xzgrep
     args: &'static [&'static str],
+    /// Expected standard error
+    stderr: &'static str,
     /// Whether `GREP` is set to a `grep` that doesn't support `--label`, so that xzgrep
     /// prefixes its output with the file names itself
     grep_without_label: bool,
@@ -466,21 +470,39 @@ add_test!(closed_standard_streams_match_upstream, async {
 const GREP_CASES: &[GrepCase] = &[
     GrepCase {
         args: &["-l", "x", "full.xz"],
+        stderr: "xzgrep: printf: write error: Bad file descriptor\n",
         grep_without_label: false,
     },
     GrepCase {
         args: &["-L", "zzz", "b.xz"],
+        stderr: "xzgrep: printf: write error: Bad file descriptor\n",
         grep_without_label: false,
     },
     GrepCase {
         args: &["x", "full.xz", "empty.xz"],
+        stderr: "",
         grep_without_label: true,
     },
 ];
 
-// Test that the wrappers report failing to write their own output to closed stdout with the
-// exit status of upstream, which the shell running the upstream script reports in words of
-// its own, while ours prints nothing.
+/// Removes the line number that bash puts after `$0` in its messages from the start of each
+/// line of `stderr`, which [`strip_program_names`] has removed `$0` from.
+fn strip_shell_line_numbers(stderr: &str) -> String {
+    stderr
+        .lines()
+        .map(|line| {
+            line.strip_prefix("line ")
+                .and_then(|rest| rest.split_once(": "))
+                .filter(|(number, _)| number.bytes().all(|byte| byte.is_ascii_digit()))
+                .map_or(line, |(_, message)| message)
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+// Test that the wrappers report failing to write their own output to closed stdout like the
+// shell running the upstream script, apart from the line number that bash adds, and with the
+// exit status of upstream.
 add_test!(wrappers_fail_to_write_closed_stdout, async {
     let dir = tempfile::tempdir().unwrap();
     setup(dir.path());
@@ -496,17 +518,54 @@ add_test!(wrappers_fail_to_write_closed_stdout, async {
             };
             let what = format!("{program} {option}");
             let ours = run(BinaryType::cargo(program)).await;
-            assert_eq!((ours.stderr.as_str(), ours.status), ("", Some(2)), "{what}");
+            let stderr = format!("{program}: printf: write error: Bad file descriptor\n");
+            assert_eq!(
+                (ours.stderr.as_str(), ours.status),
+                (stderr.as_str(), Some(2)),
+                "{what}"
+            );
 
-            if find_upstream_binary(program).is_some() {
+            if let Some(upstream_path) = find_upstream_binary(program) {
                 let upstream = run(BinaryType::system(program)).await;
+                let programs = [program, upstream_path.as_str()];
                 assert_eq!(
-                    upstream.status, ours.status,
-                    "{what} differs from upstream: {}",
-                    upstream.stderr
+                    (strip_program_names(&ours.stderr, &programs), ours.status),
+                    (
+                        strip_shell_line_numbers(&strip_program_names(&upstream.stderr, &programs)),
+                        upstream.status
+                    ),
+                    "{what} differs from upstream"
                 );
             }
         }
+    }
+
+    // Like `printf` without `|| exit` in upstream, failing to print the header of a file is
+    // reported, and the file is still shown.
+    let run = |binary: BinaryType| {
+        let mut command = binary.command();
+        command.arg("b.xz").env("PAGER", "cat");
+        run_closed(command, &[STDOUT], dir.path())
+    };
+    let ours = run(BinaryType::cargo("xzmore")).await;
+    assert_eq!(ours.status, Some(0), "{}", ours.stderr);
+    assert!(
+        ours.stderr
+            .starts_with("xzmore: printf: write error: Bad file descriptor\ncat: "),
+        "{}",
+        ours.stderr
+    );
+    if let Some(upstream_path) = find_upstream_binary("xzmore") {
+        let upstream = run(BinaryType::system("xzmore")).await;
+        let programs = ["xzmore", upstream_path.as_str()];
+        assert_eq!(
+            (strip_program_names(&ours.stderr, &programs), ours.status),
+            (
+                strip_shell_line_numbers(&strip_program_names(&upstream.stderr, &programs)),
+                upstream.status
+            ),
+            "xzmore b.xz differs from upstream"
+        );
     }
 
     let grep = dir.path().join(GREP_WITHOUT_LABEL);
@@ -519,7 +578,7 @@ add_test!(wrappers_fail_to_write_closed_stdout, async {
         let ours = run_closed(command, &[STDOUT], dir.path()).await;
         assert_eq!(
             (ours.stderr.as_str(), ours.status),
-            ("", Some(2)),
+            (case.stderr, Some(2)),
             "xzgrep {:?}",
             case.args
         );

@@ -195,3 +195,46 @@ add_test!(decompressor_killed_by_signal_stops_processing, async {
     assert_eq!(out.status.code(), Some(128 + libc::SIGTERM));
     assert!(out.stdout.is_empty(), "{}", out.stdout);
 });
+
+// Like the shell running the upstream script, a decompressor that isn't found in `PATH` and a
+// `GREP` command that cannot be run are reported with `argv[0]` as it is given, like `$0`.
+// The `grep` in `PATH` reads nothing and finds no match.
+#[cfg(unix)]
+add_test!(missing_commands_are_reported_with_script_path, async {
+    use std::path::Path;
+
+    use crate::common::write_script;
+
+    let (mut fixture, _, xz) = sample_fixture().await;
+    let bin = fixture.path("bin");
+    std::fs::create_dir(&bin).unwrap();
+    write_script(Path::new(&format!("{bin}/grep")), "exit 1\n");
+    let lzo = fixture.path("sample.lzo");
+    std::fs::write(&lzo, b"").unwrap();
+
+    let out = fixture
+        .run_cargo_as(
+            "xzgrep",
+            "/usr/bin/xzgrep",
+            &["two", &lzo],
+            &[("PATH", &bin)],
+        )
+        .await;
+    assert_eq!(out.status.code(), Some(2), "{}", out.stderr);
+    assert_eq!(out.stderr, "/usr/bin/xzgrep: lzop: command not found\n");
+
+    let out = fixture
+        .run_cargo_as(
+            "xzgrep",
+            "/usr/bin/xzgrep",
+            &["two", &xz],
+            &[("GREP", "xz-rs-no-such-grep")],
+        )
+        .await;
+    assert_eq!(out.status.code(), Some(127), "{}", out.stderr);
+    assert!(
+        out.stderr.starts_with("/usr/bin/xzgrep: ") && out.stderr.contains("xz-rs-no-such-grep"),
+        "{}",
+        out.stderr
+    );
+});

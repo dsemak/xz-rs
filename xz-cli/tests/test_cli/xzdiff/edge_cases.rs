@@ -152,7 +152,8 @@ add_test!(compressed_file_is_compared_to_standard_input, async {
 
 // Like a shell, a diff program that cannot be found is reported with exit status 127, also
 // while files are being decompressed for it. The default `diff` is reported with the name of
-// the tool, and a `DIFF` command by the shell that runs it, like upstream does with `eval`.
+// the tool, and a `DIFF` command by the shell that runs it, which like the shell running the
+// upstream script prefixes its message with the path of the tool (`$0`).
 add_test!(missing_diff_program_exits_with_127, async {
     let mut fixture = Fixture::with_files(&["a", "b"], &[b"a\n", b"b\n"]);
     let (a, b) = (fixture.path("a"), fixture.path("b"));
@@ -187,7 +188,7 @@ add_test!(missing_diff_program_exits_with_127, async {
                 .await;
             assert_eq!(out.status.code(), Some(127), "{args:?}: {}", out.stderr);
             assert!(
-                out.stderr.starts_with("sh: ") && out.stderr.contains(program),
+                out.stderr.starts_with("xzdiff: ") && out.stderr.contains(program),
                 "{args:?}: {}",
                 out.stderr
             );

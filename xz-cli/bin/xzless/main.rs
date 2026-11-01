@@ -43,11 +43,11 @@ pub(crate) fn main() {
         restore_default_sigpipe();
     }
     if parsed.show_help {
-        process::exit(print_usage(&name));
+        process::exit(print_usage(&parsed.program_path, &name));
     }
 
     if parsed.show_version {
-        process::exit(print_version());
+        process::exit(print_version(&parsed.program_path));
     }
 
     let version = less_version();
@@ -190,23 +190,24 @@ fn exec(mut less: Command) -> io::Error {
     }
 }
 
-/// Print usage text to stdout, with `name` as the name of the program.
+/// Print usage text to stdout, with `name` as the name of the program and `program_path` in
+/// the message if it fails.
 ///
 /// Returns the exit status of [`script_write_stdout`].
-fn print_usage(name: &str) -> i32 {
+fn print_usage(program_path: &OsStr, name: &str) -> i32 {
     let usage = format!(
         "Usage: {name} [OPTION]... [FILE]...\n\
 Display FILEs in a pager, using their uncompressed contents if they are\n\
 compressed. If no FILE is specified, read from standard input.\n\n\
 OPTIONs are the same as for '{LESS}'.\n\n",
     );
-    script_write_stdout(usage.as_bytes())
+    script_write_stdout(program_path, usage.as_bytes())
 }
 
-/// Print version text to stdout.
+/// Print version text to stdout, with `program_path` in the message if it fails.
 ///
 /// Returns the exit status of [`script_write_stdout`].
-fn print_version() -> i32 {
+fn print_version(program_path: &OsStr) -> i32 {
     let version = format!("{PROGRAM_NAME} (xz-rs) {}\n", env!("CARGO_PKG_VERSION"));
-    script_write_stdout(version.as_bytes())
+    script_write_stdout(program_path, version.as_bytes())
 }

@@ -4,13 +4,15 @@ use std::env;
 use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
 
-use xz_cli::script_name;
+use xz_cli::{script_name, script_path};
 
 /// Parsed command-line arguments for `xzmore`.
 #[derive(Debug, Clone)]
 pub struct ParsedArgs {
+    /// Name that prefixes the messages: `argv[0]` as it is given, like `$0` in upstream.
+    pub program_path: OsString,
     /// Name the program was invoked as (the basename of `argv[0]`), such as `lzmore`, which
-    /// the usage and messages are printed with like upstream does with `${0##*/}`.
+    /// the usage is printed with like upstream does with `${0##*/}`.
     pub program_name: OsString,
     /// Shell command that runs the pager (`PAGER`, or `more` if it is unset or empty).
     pub pager_command: OsString,
@@ -36,6 +38,7 @@ pub fn parse_args(argv0: &OsStr, args: &[OsString]) -> ParsedArgs {
     let show_version = first == Some(OsStr::new("--version"));
 
     ParsedArgs {
+        program_path: script_path(argv0, super::PROGRAM_NAME),
         program_name: script_name(argv0, super::PROGRAM_NAME),
         pager_command,
         files: args.iter().map(PathBuf::from).collect(),

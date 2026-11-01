@@ -1268,8 +1268,8 @@ fn closed_stdout_of_xzgrep_file_names() {
 }
 
 /// Like the shell running the upstream scripts, the wrappers are terminated by `SIGPIPE` when
-/// writing the help or the version to a closed pipe, or, like `printf ... || exit 2`, exit
-/// with status 2 if the parent has left `SIGPIPE` ignored.
+/// writing the help or the version to a closed pipe, or, like `printf ... || exit 2`, report
+/// the error and exit with status 2 if the parent has left `SIGPIPE` ignored.
 #[test]
 fn closed_stdout_of_wrapper_help() {
     let fixture = BrokenPipeFixture::new();
@@ -1287,14 +1287,19 @@ fn closed_stdout_of_wrapper_help() {
 
             let (status, stderr) = fixture.run(name, &[option], libc::SIG_IGN);
             assert_eq!(status.code(), Some(2), "{what}: {status:?}: {stderr}");
-            assert_eq!(stderr, "", "{what}");
+            assert_eq!(
+                stderr,
+                format!("{name}: printf: write error: Broken pipe\n"),
+                "{what}"
+            );
         }
     }
 }
 
 /// Like upstream, whose trap of `SIGPIPE` turns that signal into an exit, xzmore started
 /// without files on a terminal exits with status 1 after printing its usage, also when
-/// standard output is a closed pipe and whatever the action of `SIGPIPE`.
+/// standard output is a closed pipe and whatever the action of `SIGPIPE`. Like the shell,
+/// whose `printf` fails since the signal is trapped or ignored, the error is reported.
 #[test]
 fn closed_stdout_of_xzmore_usage_on_terminal() {
     let mut controller: libc::c_int = -1;
@@ -1322,7 +1327,10 @@ fn closed_stdout_of_xzmore_usage_on_terminal() {
             .stdout(closed_pipe());
         let (status, stderr) = ChildGuard::spawn(&mut command).wait();
         assert_eq!(status.code(), Some(1), "{action}: {status:?}: {stderr}");
-        assert_eq!(stderr, "", "{action}");
+        assert_eq!(
+            stderr, "xzmore: printf: write error: Broken pipe\n",
+            "{action}"
+        );
     }
 }
 

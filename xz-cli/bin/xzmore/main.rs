@@ -6,7 +6,7 @@
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
-use std::io::{self, IsTerminal, Read, Write};
+use std::io::{self, IsTerminal, Read};
 #[cfg(unix)]
 use std::os::fd::AsFd;
 #[cfg(windows)]
@@ -16,8 +16,9 @@ use std::process::{self, Command, Stdio};
 
 use xz_cli::{
     caught_signal, exit_if_signaled, exit_if_terminated_by_signal, inherit_ignored_sigpipe,
-    install_signal_handlers, restore_default_sigpipe, script_write_stdout, shell_exit_status,
-    xz_command, AbortOnSignal, IoErrorNoCode,
+    install_signal_handlers, print_script_write_error, restore_default_sigpipe,
+    script_write_failed, script_write_stdout, shell_exit_status, write_stdout, xz_command,
+    AbortOnSignal, IoErrorNoCode,
 };
 
 /// The name in the version line, which like upstream doesn't depend on the name the program
@@ -38,7 +39,7 @@ pub(crate) fn main() {
     let argv0 = env::args_os().next().unwrap_or_default();
     let args: Vec<OsString> = env::args_os().skip(1).collect();
     let parsed = opts::parse_args(&argv0, &args);
-    let name = parsed.program_name.to_string_lossy();
+    let path = parsed.program_path.to_string_lossy();
 
     if parsed.show_help || parsed.show_version {
         // Like the shell running the upstream script, which handles these options before
@@ -46,23 +47,26 @@ pub(crate) fn main() {
         restore_default_sigpipe();
     }
     if parsed.show_help {
-        process::exit(print_usage(&name));
+        process::exit(print_usage(&parsed));
     }
     if parsed.show_version {
-        process::exit(print_version());
+        process::exit(print_version(&parsed));
     }
     if parsed.files.is_empty() && io::stdin().is_terminal() {
         // Like upstream, don't wait for input typed on a terminal, but show how to use it.
         // Upstream exits with status 1 even if `printf` fails, since its trap of `SIGPIPE`
         // turns that signal into an exit too. The usage is printed before the handlers are
         // installed, while the Rust runtime ignores `SIGPIPE`, so that a closed pipe makes
-        // the write fail like other errors.
-        let _ = print_usage(&name);
+        // the write fail like other errors, and like the trapped `SIGPIPE` lets `printf`
+        // fail, the error is reported whatever the action of `SIGPIPE`.
+        if let Err(err) = write_stdout(usage(&parsed).as_bytes()) {
+            print_script_write_error(&parsed.program_path, "printf", err);
+        }
         process::exit(1);
     }
 
     if install_signal_handlers().is_err() {
-        eprintln!("{name}: Cannot establish signal handlers");
+        eprintln!("{path}: Cannot establish signal handlers");
         process::exit(2);
     }
 
@@ -79,7 +83,7 @@ pub(crate) fn main() {
         }
         Err(err) => {
             exit_if_signaled();
-            eprintln!("{name}: {err}");
+            eprintln!("{path}: {err}");
             process::exit(2);
         }
     }
@@ -112,18 +116,22 @@ fn run(parsed: &opts::ParsedArgs) -> Result<i32, String> {
 /// Returns the exit code `0` like upstream, whose exit status depends neither on the files nor
 /// on the pagers.
 fn page_files(parsed: &opts::ParsedArgs, files: &[PathBuf]) -> Result<i32, String> {
-    let name = parsed.program_name.to_string_lossy();
+    let path = parsed.program_path.to_string_lossy();
     let ask = io::stdout().is_terminal();
     let mut first = true;
 
     for file in files {
         // Upstream skips the file if the shell cannot open it for reading.
         if let Err(err) = File::open(file) {
-            eprintln!("{name}: {}: {}", file.display(), IoErrorNoCode::new(err));
+            eprintln!("{path}: {}: {}", file.display(), IoErrorNoCode::new(err));
             continue;
         }
 
-        let answer = if first { None } else { ask_next_file(file)? };
+        let answer = if first {
+            None
+        } else {
+            ask_next_file(&parsed.program_path, file)?
+        };
         if caught_signal().is_some() {
             return Ok(0);
         }
@@ -131,9 +139,13 @@ fn page_files(parsed: &opts::ParsedArgs, files: &[PathBuf]) -> Result<i32, Strin
             Some(b'e' | b'q') => return Ok(0),
             Some(b's') => {}
             _ => {
-                write_stdout(&framed(b"------> ", file, b" <------\n"))?;
+                write_shell_output(
+                    &parsed.program_path,
+                    "printf",
+                    &framed(b"------> ", file, b" <------\n"),
+                )?;
                 if let Err(err) = page(parsed, Some(file)) {
-                    eprintln!("{name}: {err}");
+                    eprintln!("{path}: {err}");
                 }
                 // Like upstream, which handles a signal once the pager has exited, don't
                 // show further files.
@@ -159,14 +171,15 @@ fn page_files(parsed: &opts::ParsedArgs, files: &[PathBuf]) -> Result<i32, Strin
 /// shell command (see [`shell_command`]), so that `PAGER` may hold arguments. Like the shell
 /// does, the pager is run even if `xz` cannot be started, which is reported, and the exit
 /// status of `xz` is ignored. If the shell itself cannot be started, the error is reported
-/// with the name of the shell.
+/// with the name of the shell. Errors are reported with the path of this program, which is
+/// `$0` of the shell too, like `$0` of the upstream script.
 ///
 /// # Returns
 ///
 /// Returns the exit code of the pager like the shell reports it. This process is terminated
 /// by the signal that terminated the pager.
 fn page(parsed: &opts::ParsedArgs, file: Option<&Path>) -> Result<i32, String> {
-    let name = parsed.program_name.to_string_lossy();
+    let path = parsed.program_path.to_string_lossy();
     let mut xz = xz_command();
     xz.args(["--format=auto", "-cdfqQ"]);
     if let Some(file) = file {
@@ -178,7 +191,7 @@ fn page(parsed: &opts::ParsedArgs, file: Option<&Path>) -> Result<i32, String> {
         Ok(child) => Some(child),
         Err(err) => {
             eprintln!(
-                "{name}: {}: {}",
+                "{path}: {}: {}",
                 xz.get_program().to_string_lossy(),
                 IoErrorNoCode::new(err)
             );
@@ -190,7 +203,7 @@ fn page(parsed: &opts::ParsedArgs, file: Option<&Path>) -> Result<i32, String> {
         .as_mut()
         .and_then(|child| child.stdout.take())
         .map_or_else(Stdio::null, Stdio::from);
-    let mut pager = shell_command(&parsed.pager_command);
+    let mut pager = shell_command(&parsed.pager_command, &parsed.program_path);
     pager.stdin(input);
     pager.stdout(Stdio::inherit());
     pager.stderr(Stdio::inherit());
@@ -212,10 +225,14 @@ fn page(parsed: &opts::ParsedArgs, file: Option<&Path>) -> Result<i32, String> {
 }
 
 /// Returns a command that runs `command` with the shell, like `eval` in upstream.
-fn shell_command(command: &OsStr) -> Command {
+///
+/// On Unix, `script_path` is `$0` of the shell, which prefixes its messages like `$0` of the
+/// shell running the upstream script, e.g. `/usr/bin/xzmore: nopager: command not found`.
+#[cfg_attr(windows, allow(unused_variables))]
+fn shell_command(command: &OsStr, script_path: &OsStr) -> Command {
     let mut cmd = Command::new(SHELL);
     #[cfg(unix)]
-    cmd.arg("-c").arg(command);
+    cmd.arg("-c").arg(command).arg(script_path);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -230,20 +247,25 @@ fn shell_command(command: &OsStr) -> Command {
 /// The prompt is written to standard output, and a single byte is read from standard input,
 /// which is put into non-canonical mode without echo meanwhile if it is a terminal. Like
 /// upstream, which exits once the pager has exited if a signal was caught, the line is not
-/// ended if a signal was caught while waiting for the answer.
+/// ended if a signal was caught while waiting for the answer. Write errors are reported with
+/// `program_path` (see [`write_shell_output`]).
 ///
 /// # Returns
 ///
 /// Returns the byte that was read, or `None` if none could be read, e.g. at end of input or
 /// because a signal was caught.
-fn ask_next_file(file: &Path) -> Result<Option<u8>, String> {
-    write_stdout(&framed(b"--More--(Next file: ", file, b")"))?;
+fn ask_next_file(program_path: &OsStr, file: &Path) -> Result<Option<u8>, String> {
+    write_shell_output(
+        program_path,
+        "printf",
+        &framed(b"--More--(Next file: ", file, b")"),
+    )?;
     let answer = {
         let _mode = KeypressMode::new();
         read_byte_from_stdin()
     };
     if caught_signal().is_none() {
-        write_stdout(b" \n")?;
+        write_shell_output(program_path, "echo", b" \n")?;
     }
     Ok(answer)
 }
@@ -278,13 +300,25 @@ fn framed(prefix: &[u8], file: &Path, suffix: &[u8]) -> Vec<u8> {
     text
 }
 
-/// Writes `bytes` to stdout and flushes it, so that it is shown before the pager starts.
-fn write_stdout(bytes: &[u8]) -> Result<(), String> {
-    let mut stdout = io::stdout().lock();
-    stdout
-        .write_all(bytes)
-        .and_then(|()| stdout.flush())
-        .map_err(|err| IoErrorNoCode::new(err).to_string())
+/// Writes `bytes` to stdout unbuffered, so that they are shown before the pager starts, like
+/// the shell builtin `command` (`printf` or `echo`) of the upstream script.
+///
+/// Like the shell, a failure is reported with `program_path` as `$0` (see
+/// [`script_write_failed`]), and the files are still shown.
+///
+/// # Errors
+///
+/// Returns the error if writing failed because a signal was caught, after which upstream
+/// exits.
+fn write_shell_output(program_path: &OsStr, command: &str, bytes: &[u8]) -> Result<(), String> {
+    match write_stdout(bytes) {
+        Ok(()) => Ok(()),
+        Err(err) if caught_signal().is_some() => Err(IoErrorNoCode::new(err).to_string()),
+        Err(err) => {
+            script_write_failed(program_path, command, err);
+            Ok(())
+        }
+    }
 }
 
 /// Keeps the terminal on standard input in non-canonical mode without echo, like `stty cbreak
@@ -336,21 +370,26 @@ impl Drop for KeypressMode {
     }
 }
 
-/// Print usage text to stdout, with `name` as the name of the program.
-///
-/// Returns the exit status of [`script_write_stdout`].
-fn print_usage(name: &str) -> i32 {
-    let usage = format!(
+/// Returns the usage text.
+fn usage(parsed: &opts::ParsedArgs) -> String {
+    let name = parsed.program_name.to_string_lossy();
+    format!(
         "Usage: {name} [OPTION]... [FILE]...\n\
 Like 'more', but operate on the uncompressed contents of xz compressed FILEs.\n",
-    );
-    script_write_stdout(usage.as_bytes())
+    )
+}
+
+/// Print usage text to stdout.
+///
+/// Returns the exit status of [`script_write_stdout`].
+fn print_usage(parsed: &opts::ParsedArgs) -> i32 {
+    script_write_stdout(&parsed.program_path, usage(parsed).as_bytes())
 }
 
 /// Print version text to stdout.
 ///
 /// Returns the exit status of [`script_write_stdout`].
-fn print_version() -> i32 {
+fn print_version(parsed: &opts::ParsedArgs) -> i32 {
     let version = format!("{PROGRAM_NAME} (xz-rs) {}\n", env!("CARGO_PKG_VERSION"));
-    script_write_stdout(version.as_bytes())
+    script_write_stdout(&parsed.program_path, version.as_bytes())
 }

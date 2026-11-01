@@ -5,11 +5,14 @@
 
 use std::ffi::{OsStr, OsString};
 
-use xz_cli::script_name;
+use xz_cli::{script_name, script_path};
 
 /// Parsed command-line arguments for `xzless`.
 #[derive(Debug, Clone)]
 pub struct ParsedArgs {
+    /// Name that prefixes the messages of the shell: `argv[0]` as it is given, like `$0` in
+    /// upstream.
+    pub program_path: OsString,
     /// Name the program was invoked as (the basename of `argv[0]`), such as `lzless`, which
     /// the usage and messages are printed with like upstream does with `${0##*/}`.
     pub program_name: OsString,
@@ -26,6 +29,7 @@ pub struct ParsedArgs {
 pub fn parse_args(argv0: &OsStr, args: &[OsString]) -> ParsedArgs {
     let first = args.first().map(OsString::as_os_str);
     ParsedArgs {
+        program_path: script_path(argv0, super::PROGRAM_NAME),
         program_name: script_name(argv0, super::PROGRAM_NAME),
         show_help: first == Some(OsStr::new("--help")),
         show_version: first == Some(OsStr::new("--version")),

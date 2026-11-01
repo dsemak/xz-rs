@@ -1,7 +1,11 @@
 //! Commands that the wrapper scripts run and that the user may replace.
 
 use std::ffi::{OsStr, OsString};
+use std::io;
 use std::process::Command;
+
+use crate::error::IoErrorNoCode;
+use crate::io::print_message;
 
 /// A command that the wrapper scripts run, which the user may replace with an environment
 /// variable, like `${GREP:-grep}` in upstream `xzgrep` or `${DIFF:-diff}` in `xzdiff`.
@@ -37,36 +41,38 @@ impl ScriptCommand {
     /// The default command is run directly. Like upstream, which runs the value of the
     /// environment variable with `eval`, the shell parses it on Unix, so that it may hold
     /// quoted arguments, variable assignments or several commands; the arguments follow it as
-    /// `"$@"`. On other platforms, it is split into words at whitespace, the first of which is
-    /// the program.
-    pub fn command(&self) -> Command {
+    /// `"$@"`. The shell's `$0` is `script_path`, the path of the wrapper, so that its
+    /// messages are prefixed with it like those of the shell running the upstream script,
+    /// e.g. `/usr/bin/xzgrep: nogrep: command not found`. On other platforms, the value is
+    /// split into words at whitespace, the first of which is the program.
+    pub fn command(&self, script_path: &OsStr) -> Command {
         match self {
             Self::Default(words) => {
                 let mut command = Command::new(words.first().copied().unwrap_or_default());
                 command.args(words.iter().skip(1));
                 command
             }
-            Self::Shell(value) => shell_command(value),
+            Self::Shell(value) => shell_command(value, script_path),
         }
     }
 }
 
 /// Returns a command that runs the shell command `value` followed by the arguments that are
-/// added to the returned command.
+/// added to the returned command, with `script_path` as `$0` of the shell.
 #[cfg(unix)]
-fn shell_command(value: &OsStr) -> Command {
+fn shell_command(value: &OsStr, script_path: &OsStr) -> Command {
     let mut script = value.to_os_string();
     script.push(" \"$@\"");
     let mut command = Command::new("sh");
     // The word after the script is `$0` of the shell, which names it in its messages.
-    command.arg("-c").arg(script).arg("sh");
+    command.arg("-c").arg(script).arg(script_path);
     command
 }
 
 /// Returns a command that runs the program named by the first word of `value`, with the
 /// other words and then the arguments that are added to the returned command as arguments.
 #[cfg(windows)]
-fn shell_command(value: &OsStr) -> Command {
+fn shell_command(value: &OsStr, _script_path: &OsStr) -> Command {
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
 
     let units: Vec<u16> = value.encode_wide().collect();
@@ -77,6 +83,32 @@ fn shell_command(value: &OsStr) -> Command {
     let mut command = Command::new(words.next().unwrap_or_default());
     command.args(words);
     command
+}
+
+/// Reports that `program`, a command of the upstream script at `script_path` (`$0`), could
+/// not be started because of `err`, like the shell running the script does, without the line
+/// number that bash puts after `$0`: `$0: lzop: command not found` if a program without a
+/// `/` in its name was not found in `PATH`, and `$0: PROGRAM: ERROR` otherwise.
+///
+/// Returns the exit status that the shell uses for such a command: `127` if the program was
+/// not found and `126` otherwise.
+pub fn script_spawn_failed(script_path: &OsStr, program: &OsStr, err: io::Error) -> i32 {
+    let script_path = script_path.to_string_lossy();
+    let program_text = program.to_string_lossy();
+    let not_found = err.kind() == io::ErrorKind::NotFound;
+    if not_found && !program.as_encoded_bytes().contains(&b'/') {
+        print_message(&format!("{script_path}: {program_text}: command not found"));
+    } else {
+        print_message(&format!(
+            "{script_path}: {program_text}: {}",
+            IoErrorNoCode::new(err)
+        ));
+    }
+    if not_found {
+        127
+    } else {
+        126
+    }
 }
 
 #[cfg(test)]
@@ -92,7 +124,7 @@ mod tests {
             let command = ScriptCommand::from_env(value, DEFAULT);
             assert_eq!(command, ScriptCommand::Default(DEFAULT));
             assert_eq!(command.text(), "grep -E");
-            let command = command.command();
+            let command = command.command(OsStr::new("xzgrep"));
             assert_eq!(command.get_program(), "grep");
             assert_eq!(command.get_args().collect::<Vec<_>>(), ["-E"]);
         }
@@ -109,8 +141,27 @@ mod tests {
     fn shell_command_is_parsed_by_the_shell() {
         let command =
             ScriptCommand::Shell(OsString::from("VAR='a b' && printf '%s|' \"$VAR\" 'c d'"));
-        let output = command.command().args(["e f", "$VAR"]).output().unwrap();
+        let output = command
+            .command(OsStr::new("xzgrep"))
+            .args(["e f", "$VAR"])
+            .output()
+            .unwrap();
         assert!(output.status.success());
         assert_eq!(output.stdout, b"a b|c d|e f|$VAR|");
+    }
+
+    /// Like `$0` of the upstream script, the path of the wrapper is `$0` of the shell, which
+    /// prefixes its messages.
+    #[cfg(unix)]
+    #[test]
+    fn shell_command_has_script_path_as_dollar_zero() {
+        let command = ScriptCommand::Shell(OsString::from("printf '%s|' \"$0\""));
+        let output = command
+            .command(OsStr::new("/usr/bin/xzgrep"))
+            .arg("a")
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        assert_eq!(output.stdout, b"/usr/bin/xzgrep|a|");
     }
 }

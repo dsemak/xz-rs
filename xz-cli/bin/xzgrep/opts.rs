@@ -10,7 +10,7 @@ use std::ffi::{OsStr, OsString};
 use std::ops::Range;
 use std::path::PathBuf;
 
-use xz_cli::{script_name, ScriptCommand};
+use xz_cli::{script_name, script_path, ScriptCommand};
 
 /// Short options that don't take an argument and can be followed by other options in the
 /// same command-line argument (e.g. `-in`). Digits are an alias for `-C` in GNU `grep`.
@@ -53,6 +53,8 @@ impl Environment {
 #[derive(Debug, Clone)]
 #[allow(clippy::struct_excessive_bools)]
 pub struct ParsedArgs {
+    /// Name that prefixes the messages: `argv[0]` as it is given, like `$0` in upstream.
+    pub program_path: OsString,
     /// Basename of argv[0], used in the usage text.
     pub program_name: OsString,
     /// Name of the wrapper mode (`xzgrep`, `xzegrep` or `xzfgrep`), used in the version text.
@@ -97,6 +99,7 @@ pub fn parse_args(
     let (default_grep, invoked_as) = wrapper_mode_from_argv0(&program_name);
 
     let mut parsed = ParsedArgs {
+        program_path: script_path(argv0, super::PROGRAM_NAME),
         program_name,
         invoked_as,
         grep: ScriptCommand::from_env(environment.grep.clone(), default_grep),
@@ -154,7 +157,7 @@ pub fn parse_args(
         if is_unsupported_option(bytes, &text) {
             return Err(format!(
                 "{}: {text}: Option not supported",
-                argv0.to_string_lossy()
+                parsed.program_path.to_string_lossy()
             ));
         }
         if bytes.starts_with(b"-e")

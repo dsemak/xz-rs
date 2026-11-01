@@ -861,6 +861,44 @@ impl Fixture {
             .await
     }
 
+    /// Runs our binary `name` with `argv0` as `argv[0]`, the arguments `args`, the environment
+    /// variables `env_vars` added and empty standard input.
+    ///
+    /// The wrappers prefix the messages of their shell commands with `argv[0]` as it is
+    /// given, like `$0` of the upstream scripts, which is the path of the script.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the binary cannot be run.
+    #[cfg(unix)]
+    pub async fn run_cargo_as(
+        &mut self,
+        name: &str,
+        argv0: &str,
+        args: &[&str],
+        env_vars: &[(&str, &str)],
+    ) -> Output {
+        use std::os::unix::process::CommandExt;
+
+        let mut command = BinaryType::cargo(name).command();
+        command
+            .arg0(argv0)
+            .args(args)
+            .envs(env_vars.iter().copied())
+            .stdin(Stdio::null());
+        let output = tokio::process::Command::from(command)
+            .kill_on_drop(true)
+            .output()
+            .await
+            .unwrap();
+        Output {
+            status: output.status,
+            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+            stdout_raw: output.stdout,
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        }
+    }
+
     /// Run a binary with the specified arguments
     async fn run(&mut self, binary_type: BinaryType, args: &[&str]) -> Output {
         self.run_with_stdin(binary_type, args, None).await

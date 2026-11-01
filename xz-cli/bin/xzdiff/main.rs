@@ -32,7 +32,7 @@ pub(crate) fn main() {
         process::exit(print_usage(&parsed));
     }
     if parsed.show_version {
-        process::exit(print_version(parsed.mode));
+        process::exit(print_version(&parsed));
     }
 
     if install_signal_handlers().is_err() {
@@ -72,6 +72,7 @@ fn run(parsed: &opts::ParsedArgs) -> i32 {
     let path = parsed.program_path.to_string_lossy();
     let name = parsed.program_name.to_string_lossy();
     let names = compare::ProgramNames {
+        argv0: &parsed.program_path,
         path: &path,
         name: &name,
         #[cfg(not(unix))]
@@ -100,13 +101,17 @@ FILE1 from which the compression format suffix has been stripped.\n\n\
 Do comparisons like '{compare_display}' does.  \
 OPTIONs are the same as for '{compare_display}'.\n\n",
     );
-    script_write_stdout(usage.as_bytes())
+    script_write_stdout(&parsed.program_path, usage.as_bytes())
 }
 
 /// Print version text to stdout.
 ///
 /// Returns the exit status of [`script_write_stdout`].
-fn print_version(mode: opts::Mode) -> i32 {
-    let version = format!("{} (xz-rs) {}\n", mode.program(), env!("CARGO_PKG_VERSION"));
-    script_write_stdout(version.as_bytes())
+fn print_version(parsed: &opts::ParsedArgs) -> i32 {
+    let version = format!(
+        "{} (xz-rs) {}\n",
+        parsed.mode.program(),
+        env!("CARGO_PKG_VERSION")
+    );
+    script_write_stdout(&parsed.program_path, version.as_bytes())
 }

@@ -5,14 +5,14 @@
 
 use std::env;
 use std::ffi::{OsStr, OsString};
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{self, Child, ChildStdout, Command, Stdio};
 
 use xz_cli::{
-    inherit_ignored_sigpipe, restore_default_sigpipe, script_write_error_status,
-    script_write_stdout, shell_exit_status, xz_command, BufferedStdout, IoErrorNoCode,
-    ScriptCommand,
+    inherit_ignored_sigpipe, restore_default_sigpipe, script_spawn_failed,
+    script_write_error_status, script_write_stdout, shell_exit_status, xz_command, BufferedStdout,
+    IoErrorNoCode, ScriptCommand,
 };
 
 const PROGRAM_NAME: &str = "xzgrep";
@@ -49,7 +49,7 @@ pub(crate) fn main() {
         process::exit(print_usage(&parsed));
     }
     if parsed.show_version {
-        process::exit(print_version(&parsed.invoked_as));
+        process::exit(print_version(&parsed));
     }
 
     process::exit(run(&parsed));
@@ -81,7 +81,7 @@ fn run(parsed: &opts::ParsedArgs) -> i32 {
         OutputMode::FilesWithoutMatch
     } else if !parsed.with_filename && (files.len() == 1 || parsed.no_filename) {
         OutputMode::Plain
-    } else if grep_supports_label(&parsed.grep) {
+    } else if grep_supports_label(&parsed.program_path, &parsed.grep) {
         OutputMode::Label
     } else {
         OutputMode::Prefixed
@@ -126,19 +126,19 @@ Look for instances of PATTERN in the input FILEs, using their\n\
 uncompressed contents if they are compressed.\n\n\
 OPTIONs are the same as for '{grep_display}'.\n\n",
     );
-    script_write_stdout(usage.as_bytes())
+    script_write_stdout(&parsed.program_path, usage.as_bytes())
 }
 
 /// Print version text to stdout.
 ///
 /// Returns the exit status of [`script_write_stdout`].
-fn print_version(invoked_as: &OsStr) -> i32 {
+fn print_version(parsed: &opts::ParsedArgs) -> i32 {
     let version = format!(
         "{} (xz-rs) {}\n",
-        invoked_as.to_string_lossy(),
+        parsed.invoked_as.to_string_lossy(),
         env!("CARGO_PKG_VERSION")
     );
-    script_write_stdout(version.as_bytes())
+    script_write_stdout(&parsed.program_path, version.as_bytes())
 }
 
 /// How the matches in each file are reported.
@@ -228,7 +228,7 @@ fn search_file(
     file: &Path,
     output: OutputMode,
 ) -> (i32, DecompressorStatus) {
-    let mut grep = parsed.grep.command();
+    let mut grep = parsed.grep.command(&parsed.program_path);
     grep.args(&parsed.grep_args);
     match output {
         OutputMode::FilesWithMatches | OutputMode::FilesWithoutMatch => {
@@ -273,14 +273,18 @@ fn search_file(
         prefix
     });
     let (grep_status, decompressor) =
-        run_pipeline(&parsed.program_name, grep, decompressor, prefix.as_deref());
+        run_pipeline(&parsed.program_path, grep, decompressor, prefix.as_deref());
 
     let r = match output {
-        OutputMode::FilesWithMatches if grep_status == 0 => write_file_name(file),
-        OutputMode::FilesWithoutMatch if grep_status == 1 => match write_file_name(file) {
-            0 => 1,
-            status => status,
-        },
+        OutputMode::FilesWithMatches if grep_status == 0 => {
+            write_file_name(&parsed.program_path, file)
+        }
+        OutputMode::FilesWithoutMatch if grep_status == 1 => {
+            match write_file_name(&parsed.program_path, file) {
+                0 => 1,
+                status => status,
+            }
+        }
         _ => grep_status,
     };
     (r, decompressor)
@@ -295,13 +299,14 @@ fn prepare_child(command: &mut Command) {
 }
 
 /// Writes the name of `file` followed by a newline to stdout, unbuffered, so that the output
-/// stays ordered with that of `grep`.
+/// stays ordered with that of `grep`. A failure is reported with `program_path` like the
+/// shell does.
 ///
 /// Returns the exit status of [`script_write_stdout`].
-fn write_file_name(file: &Path) -> i32 {
+fn write_file_name(program_path: &OsStr, file: &Path) -> i32 {
     let mut line = file.as_os_str().as_encoded_bytes().to_vec();
     line.push(b'\n');
-    script_write_stdout(&line)
+    script_write_stdout(program_path, &line)
 }
 
 /// Runs `decompressor` with its output piped into `grep`.
@@ -312,12 +317,12 @@ fn write_file_name(file: &Path) -> i32 {
 /// Returns the exit status of `grep`, which is that of copying its output instead if that is
 /// larger, and the outcome of decompression.
 fn run_pipeline(
-    program_name: &OsStr,
+    program_path: &OsStr,
     mut grep: Command,
     mut decompressor: Command,
     prefix: Option<&[u8]>,
 ) -> (i32, DecompressorStatus) {
-    let mut decompressor = spawn(program_name, &mut decompressor).ok();
+    let mut decompressor = spawn(program_path, &mut decompressor).ok();
 
     let grep_input = decompressor
         .as_mut()
@@ -329,7 +334,7 @@ fn run_pipeline(
     } else {
         Stdio::inherit()
     });
-    let grep_child = spawn(program_name, &mut grep);
+    let grep_child = spawn(program_path, &mut grep);
     // Close the copy of the read end of the pipe that `grep` holds, so that the
     // decompressor isn't left blocked writing to it if grep exits early or couldn't be
     // started.
@@ -343,7 +348,7 @@ fn run_pipeline(
                 (Some(prefix), Some(output)) => copy_with_prefix(output, prefix),
                 _ => 0,
             };
-            let status = wait(program_name, &mut child);
+            let status = wait(program_path, &mut child);
             if copy_status == 0 {
                 status
             } else {
@@ -354,7 +359,7 @@ fn run_pipeline(
     };
 
     let decompressor_status = match decompressor {
-        Some(mut child) => match wait(program_name, &mut child) {
+        Some(mut child) => match wait(program_path, &mut child) {
             0 => DecompressorStatus::Success,
             status if is_sigpipe_status(status) => DecompressorStatus::Success,
             status if status >= 128 => DecompressorStatus::Signaled(status),
@@ -411,37 +416,26 @@ fn is_sigpipe_status(status: i32) -> bool {
     }
 }
 
-/// Starts `command`, reporting failure like a shell does.
+/// Starts `command`, reporting failure like a shell does (see [`script_spawn_failed`]).
 ///
 /// # Errors
 ///
 /// Returns the exit status a shell uses when it cannot run a command: `127` if the program
 /// was not found and `126` otherwise.
-fn spawn(program_name: &OsStr, command: &mut Command) -> Result<Child, i32> {
-    command.spawn().map_err(|err| {
-        let status = if err.kind() == io::ErrorKind::NotFound {
-            127
-        } else {
-            126
-        };
-        eprintln!(
-            "{}: {}: {}",
-            program_name.to_string_lossy(),
-            command.get_program().to_string_lossy(),
-            IoErrorNoCode::new(err)
-        );
-        status
-    })
+fn spawn(program_path: &OsStr, command: &mut Command) -> Result<Child, i32> {
+    command
+        .spawn()
+        .map_err(|err| script_spawn_failed(program_path, command.get_program(), err))
 }
 
 /// Waits for `child` to exit and returns its exit status like a shell reports it.
-fn wait(program_name: &OsStr, child: &mut Child) -> i32 {
+fn wait(program_path: &OsStr, child: &mut Child) -> i32 {
     match child.wait() {
         Ok(status) => shell_exit_status(status).unwrap_or(2),
         Err(err) => {
             eprintln!(
                 "{}: {}",
-                program_name.to_string_lossy(),
+                program_path.to_string_lossy(),
                 IoErrorNoCode::new(err)
             );
             2
@@ -451,8 +445,8 @@ fn wait(program_name: &OsStr, child: &mut Child) -> i32 {
 
 /// Checks whether the `grep` implementation supports `-H --label` (GNU and *BSDs), which
 /// lets it prefix lines read from stdin with the name of the file.
-fn grep_supports_label(grep: &ScriptCommand) -> bool {
-    let mut command = grep.command();
+fn grep_supports_label(program_path: &OsStr, grep: &ScriptCommand) -> bool {
+    let mut command = grep.command(program_path);
     command
         .args(["-H", "--label=f", "x"])
         .stdin(Stdio::piped())

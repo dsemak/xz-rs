@@ -749,13 +749,41 @@ pub fn write_stdout(data: &[u8]) -> io::Result<()> {
 /// Writes `data` to standard output with [`write_stdout`], like the upstream scripts print
 /// their own output with `printf ... || exit 2`.
 ///
+/// A failure is reported like the shell running the script at `script_path` (`$0`) does (see
+/// [`script_write_failed`]).
+///
 /// Returns `0` on success and otherwise the exit status of that command (see
 /// [`script_write_error_status`]).
-pub fn script_write_stdout(data: &[u8]) -> i32 {
+pub fn script_write_stdout(script_path: &OsStr, data: &[u8]) -> i32 {
     match write_stdout(data) {
         Ok(()) => 0,
-        Err(err) => script_write_error_status(&err),
+        Err(err) => script_write_failed(script_path, "printf", err),
     }
+}
+
+/// Handles the failure `err` of the shell builtin `command` (such as `printf` or `echo`) of
+/// the upstream script at `script_path` (`$0`) to write to standard output: unless `SIGPIPE`
+/// terminates the command, it is reported like the shell does (see
+/// [`print_script_write_error`]).
+///
+/// Returns the exit status of the command (see [`script_write_error_status`]).
+pub fn script_write_failed(script_path: &OsStr, command: &str, err: io::Error) -> i32 {
+    let status = script_write_error_status(&err);
+    if status == 2 {
+        print_script_write_error(script_path, command, err);
+    }
+    status
+}
+
+/// Reports that the shell builtin `command` of the upstream script at `script_path` (`$0`)
+/// failed to write to standard output with `err`, like the shell does: `$0: printf: write
+/// error: Bad file descriptor`, without the line number that bash puts after `$0`.
+pub fn print_script_write_error(script_path: &OsStr, command: &str, err: io::Error) {
+    print_message(&format!(
+        "{}: {command}: write error: {}",
+        script_path.to_string_lossy(),
+        IoErrorNoCode::new(err)
+    ));
 }
 
 /// Returns an unbuffered writer for standard output.
