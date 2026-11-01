@@ -2,7 +2,7 @@ use xz_core::LiblzmaVersion;
 
 use crate::add_test;
 use crate::common::{generate_random_data, generated_text, Fixture};
-use crate::xz::options::getopt;
+use crate::xz::options::{getopt, LONG_OPTIONS_IN_CLUSTERS};
 use crate::KB;
 
 /// Text of `xzdec --help` when it is invoked as `xzdec`, like that of upstream without the
@@ -271,6 +271,45 @@ add_test!(ignored_options_may_be_abbreviated, async {
         .await;
     assert!(output.status.success(), "{}", output.stderr);
     assert!(output.stdout_raw == generated_text());
+});
+
+// Test that, like upstream with the C library of Apple, a `-` in a cluster of short options
+// starts a long option named by the rest of the cluster, and that one that ends the cluster
+// is rejected without a message. Elsewhere, like with GNU, it is an invalid short option.
+add_test!(long_options_in_short_option_clusters, async {
+    let mut fixture = fixture_with_xz_file().await;
+    let a = fixture.compressed_path("a");
+
+    let apple = LONG_OPTIONS_IN_CLUSTERS;
+    let output = fixture
+        .run_cargo_like_upstream("xzdec", &["-c-keep", "-q-stdout", &a], b"")
+        .await;
+    if apple {
+        assert!(output.status.success(), "{}", output.stderr);
+        assert!(output.stdout_raw == generated_text());
+    } else {
+        assert_eq!(output.status.code(), Some(1));
+        let invalid = getopt("xzdec", "invalid option -- -", "invalid option -- '-'");
+        assert_eq!(output.stderr, invalid);
+    }
+
+    for (args, message) in [
+        (&["-c-bogus"][..], "unrecognized option `--bogus'"),
+        (&["-q-help=1"], "option `--help' doesn't allow an argument"),
+        (&["-d-", "-h"], ""),
+    ] {
+        let output = fixture.run_cargo_like_upstream("xzdec", args, b"").await;
+        assert_eq!(output.status.code(), Some(1), "{args:?}");
+        assert!(output.stdout_raw.is_empty(), "{args:?}");
+        let expected = if !apple {
+            getopt("xzdec", "invalid option -- -", "invalid option -- '-'")
+        } else if message.is_empty() {
+            String::new()
+        } else {
+            format!("xzdec: {message}\n")
+        };
+        assert_eq!(output.stderr, expected, "{args:?}");
+    }
 });
 
 // Test that, like upstream, the options end at `--`, or at the first file if

@@ -47,6 +47,13 @@ pub(super) const BSD_GETOPT: bool = cfg!(any(
     target_os = "openbsd"
 ));
 
+/// Whether a `-` in a cluster of short options starts a long option on this platform, like
+/// with the `getopt_long()` of the C library of Apple.
+///
+/// The same platforms as `LONG_OPTIONS_IN_CLUSTERS` in `xz-cli/utils/getopt.rs`, which an
+/// integration test can't import.
+pub(crate) const LONG_OPTIONS_IN_CLUSTERS: bool = cfg!(any(target_os = "macos", target_os = "ios"));
+
 /// Returns the message of `getopt_long()` of the platform prefixed with `program`: `bsd` on
 /// macOS and the BSDs, whose C library upstream uses there, and `gnu` elsewhere.
 pub(crate) fn getopt(program: &str, bsd: &str, gnu: &str) -> String {
@@ -396,6 +403,77 @@ add_test!(usage_errors_are_reported_like_upstream, async {
     ];
     for (program, args, stderr) in cases {
         check(&mut fixture, program, args, &[], (1, NOTHING, &stderr)).await;
+    }
+});
+
+// Test that, like upstream with the C library of Apple, a `-` in a cluster of short options
+// starts a long option named by the rest of the cluster, and that one that ends the cluster
+// is rejected with only the hint to try `--help`. Elsewhere, like with GNU, it is an invalid
+// short option.
+add_test!(long_options_in_short_option_clusters, async {
+    let mut fixture = fixture().await;
+    let error = |program: &str, message: &str| format!("{program}: {message}\n");
+    let cases = if LONG_OPTIONS_IN_CLUSTERS {
+        vec![
+            (
+                "xz",
+                &["-k-dec", "-c-memlimit=10MiB", "{}/plain.txt.xz"][..],
+                (0, DATA, String::new()),
+            ),
+            (
+                "unxz",
+                &["-k-stdout", "{}/plain.txt.xz"],
+                (0, DATA, String::new()),
+            ),
+            (
+                "xz",
+                &["-c-bogus"],
+                (
+                    1,
+                    NOTHING,
+                    error("xz", "unrecognized option `--bogus'") + &try_help("xz"),
+                ),
+            ),
+            (
+                "xz",
+                &["-c--h"],
+                (
+                    1,
+                    NOTHING,
+                    error("xz", "unrecognized option `---h'") + &try_help("xz"),
+                ),
+            ),
+            (
+                "lzma",
+                &["-c-ver"],
+                (
+                    1,
+                    NOTHING,
+                    error("lzma", "option `--ver' is ambiguous") + &try_help("lzma"),
+                ),
+            ),
+            (
+                "xzcat",
+                &["-q-keep=1"],
+                (
+                    1,
+                    NOTHING,
+                    error("xzcat", "option `--keep' doesn't allow an argument"),
+                ),
+            ),
+            ("xz", &["-k-"], (1, NOTHING, try_help("xz"))),
+            ("xz", &["-qc-", "-h"], (1, NOTHING, String::new())),
+        ]
+    } else {
+        let invalid =
+            getopt("xz", "invalid option -- -", "invalid option -- '-'") + &try_help("xz");
+        vec![
+            ("xz", &["-c-keep"][..], (1, NOTHING, invalid.clone())),
+            ("xz", &["-k-"], (1, NOTHING, invalid)),
+        ]
+    };
+    for (program, args, (code, stdout, stderr)) in cases {
+        check(&mut fixture, program, args, &[], (code, stdout, &stderr)).await;
     }
 });
 

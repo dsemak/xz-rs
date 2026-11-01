@@ -6,7 +6,9 @@
 //! - Options are returned in the order they are given, so that the last of options that
 //!   override each other wins, and options may be repeated.
 //! - Short options may be clustered (`-dc9`), and the argument of a short option is either
-//!   the rest of its cluster (`-T2`) or the next command line argument (`-T 2`).
+//!   the rest of its cluster (`-T2`) or the next command line argument (`-T 2`). With the C
+//!   library of Apple, a `-` in a cluster starts a long option (`-c-keep`, see
+//!   [`LONG_OPTIONS_IN_CLUSTERS`]).
 //! - Long options may be abbreviated to any unambiguous prefix (`--decomp`). Their required
 //!   argument is either given after `=` (`--threads=2`) or as the next command line argument
 //!   (`--threads 2`), while an optional argument can only be given after `=`.
@@ -98,6 +100,10 @@ pub(crate) enum Error {
     InvalidShort(u8),
     /// A short option requires an argument, but it is the last command line argument.
     ShortArgumentRequired(u8),
+    /// A cluster of short options ends with `-`, which starts a long option without a name
+    /// (see [`LONG_OPTIONS_IN_CLUSTERS`]). The C library of Apple rejects it without a
+    /// message, so that this error has none.
+    MissingLongName,
 }
 
 /// Whether the errors are worded like the `getopt_long()` of the BSD C library, which
@@ -142,6 +148,15 @@ pub(crate) fn program_name(program: &str) -> Vec<u8> {
     program.as_bytes().to_vec()
 }
 
+/// Whether a `-` in a cluster of short options starts a long option named by the rest of the
+/// cluster, like in `getopt_long()` of the C library of Apple, where `-c-keep` is `-c --keep`
+/// and `-c-` is an error without a message ([`Error::MissingLongName`]), rather than being
+/// an invalid short option like in that of GNU.
+///
+/// The other BSDs share this code of `getopt_long()`, but they are left out until the
+/// behaviour of upstream there is verified, so that `-` stays an invalid short option.
+const LONG_OPTIONS_IN_CLUSTERS: bool = cfg!(any(target_os = "macos", target_os = "ios"));
+
 /// Whether the C library escapes the control characters in the messages of `getopt_long()`,
 /// like that of Apple does when it prints them (see [`escape_controls`]).
 const ESCAPED_CONTROLS: bool = cfg!(any(target_os = "macos", target_os = "ios"));
@@ -175,16 +190,14 @@ impl Error {
     /// named `program` in its other messages (see [`program_name`]).
     ///
     /// Like `getopt_long()`, the names in the message are printed as given, even if they
-    /// aren't valid UTF-8, after the name it uses for the program. A failure to report the
-    /// error can't be reported.
+    /// aren't valid UTF-8, after the name it uses for the program, and nothing is printed
+    /// for [`Error::MissingLongName`]. A failure to report the error can't be reported.
     pub(crate) fn report(&self, program: &str) {
-        let message = [
-            &program_name(program),
-            b": ".as_slice(),
-            &self.message(),
-            b"\n",
-        ]
-        .concat();
+        let message = self.message();
+        if message.is_empty() {
+            return;
+        }
+        let message = [&program_name(program), b": ".as_slice(), &message, b"\n"].concat();
         let _ = io::stderr().write_all(&message);
     }
 
@@ -219,6 +232,7 @@ impl Error {
                 std::slice::from_ref(name),
                 "",
             ),
+            Error::MissingLongName => return Vec::new(),
         };
         [start.as_bytes(), name, end.as_bytes()].concat()
     }
@@ -243,6 +257,7 @@ impl Error {
                 std::slice::from_ref(name),
                 "'",
             ),
+            Error::MissingLongName => return Vec::new(),
         };
         let mut message = [start.as_bytes(), name, end.as_bytes()].concat();
         if let Error::Ambiguous { possibilities, .. } = self {
@@ -322,12 +337,20 @@ impl<'a, T: Copy + PartialEq> Parser<'a, T> {
         }
     }
 
-    /// Parses the short option at `index` in the cluster `arg`.
+    /// Parses the short option at `index` in the cluster `arg`, or the long option that
+    /// follows a `-` there (see [`LONG_OPTIONS_IN_CLUSTERS`]).
     fn short_option(&mut self, arg: OsString, index: usize) -> Result<Arg<T>, Error> {
         let bytes = arg.as_encoded_bytes();
         let name = bytes[index];
         let rest = index + 1;
         let has_rest = rest < bytes.len();
+
+        if LONG_OPTIONS_IN_CLUSTERS && name == b'-' {
+            if !has_rest {
+                return Err(Error::MissingLongName);
+            }
+            return self.long_option(&arg, rest);
+        }
 
         let Some(option) = self.short.iter().find(|option| option.name == name) else {
             if has_rest {
@@ -353,11 +376,12 @@ impl<'a, T: Copy + PartialEq> Parser<'a, T> {
         Ok(Arg::Option(option.id, value))
     }
 
-    /// Parses the long option `arg`, which starts with `--`.
-    fn long_option(&mut self, arg: &OsStr) -> Result<Arg<T>, Error> {
-        let given = &arg.as_encoded_bytes()[2..];
+    /// Parses the long option whose name starts at the byte `start` of `arg`, after `--` or
+    /// after a `-` in a cluster of short options.
+    fn long_option(&mut self, arg: &OsStr, start: usize) -> Result<Arg<T>, Error> {
+        let given = &arg.as_encoded_bytes()[start..];
         let (name, value_index) = match given.iter().position(|&byte| byte == b'=') {
-            Some(index) => (&given[..index], Some(2 + index + 1)),
+            Some(index) => (&given[..index], Some(start + index + 1)),
             None => (given, None),
         };
         let given_name = || name.to_vec();
@@ -444,7 +468,7 @@ impl<T: Copy + PartialEq> Iterator for Parser<'_, T> {
             return self.args.next().map(|arg| Ok(Arg::Operand(arg)));
         }
         if bytes.starts_with(b"--") {
-            return Some(self.long_option(&arg));
+            return Some(self.long_option(&arg, 2));
         }
         if bytes.len() > 1 && bytes[0] == b'-' {
             return Some(self.short_option(arg, 1));
@@ -660,6 +684,73 @@ mod tests {
                 }),
             ]
         );
+    }
+
+    /// With the C library of Apple, a `-` in a cluster of short options starts a long option
+    /// named by the rest of the cluster, which takes an argument like after `--`, and a `-`
+    /// that ends the cluster is an error. Elsewhere, it is an invalid short option.
+    #[test]
+    fn long_options_in_clusters() {
+        if !LONG_OPTIONS_IN_CLUSTERS {
+            assert_eq!(
+                parse(&["-c-d", "-d-"]),
+                [
+                    option(Opt::Stdout, None),
+                    Err(Error::InvalidShort(b'-')),
+                    option(Opt::Decompress, None),
+                    option(Opt::Decompress, None),
+                    Err(Error::InvalidShort(b'-')),
+                ]
+            );
+            return;
+        }
+        assert_eq!(
+            parse(&[
+                "-c-std",
+                "-d-threads",
+                "2",
+                "-c-thr=3",
+                "-T1-x",
+                "-d-mem",
+                "-c--x",
+                "-c-",
+            ]),
+            [
+                option(Opt::Stdout, None),
+                option(Opt::Stdout, None),
+                option(Opt::Decompress, None),
+                option(Opt::Threads, Some("2")),
+                option(Opt::Stdout, None),
+                option(Opt::Threads, Some("3")),
+                option(Opt::Threads, Some("1-x")),
+                option(Opt::Decompress, None),
+                Err(Error::Ambiguous {
+                    given: "mem".into(),
+                    name_len: 3,
+                    possibilities: vec!["memlimit-compress", "memlimit", "memory"],
+                }),
+                option(Opt::Stdout, None),
+                Err(Error::Unrecognized("-x".into())),
+                option(Opt::Stdout, None),
+                Err(Error::MissingLongName),
+            ]
+        );
+        assert_eq!(
+            parse(&["-d-std=1", "-c-thr"]),
+            [
+                option(Opt::Decompress, None),
+                Err(Error::ArgumentNotAllowed {
+                    given: "std".into(),
+                    name: "stdout"
+                }),
+                option(Opt::Stdout, None),
+                Err(Error::ArgumentRequired {
+                    given: "thr".into(),
+                    name: "threads"
+                }),
+            ]
+        );
+        assert!(Error::MissingLongName.message_with(false).is_empty());
     }
 
     /// Options and operands may be mixed, and `--` ends the options while `-` is an operand.
