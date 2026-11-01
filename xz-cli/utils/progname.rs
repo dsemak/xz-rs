@@ -1,7 +1,6 @@
 //! Name of a program in its messages, like upstream's `tuklib_progname`.
 
 use std::ffi::{OsStr, OsString};
-use std::path::Path;
 
 /// Returns the name of this program, which prefixes its messages, like upstream
 /// `tuklib_progname_init()` sets it from `argv[0]`, or `default` if the arguments of the
@@ -18,12 +17,35 @@ pub fn progname(default: &str) -> String {
 }
 
 /// Returns the name of a wrapper invoked as `argv0`, like `${0##*/}` in the upstream scripts:
-/// the last component of its path, or `default` if it has none, as when `argv[0]` is missing
-/// or empty, since upstream's `$0` is always the path of the script.
+/// what follows the last `/` (or `\` on Windows) of `argv[0]`, which is empty if it ends in
+/// one, or `default` if `argv[0]` is missing or empty, since upstream's `$0` is always the
+/// path of the script.
 pub fn script_name(argv0: &OsStr, default: &str) -> OsString {
-    Path::new(argv0)
-        .file_name()
-        .map_or_else(|| OsString::from(default), OsStr::to_os_string)
+    if argv0.is_empty() {
+        return OsString::from(default);
+    }
+    last_component(argv0)
+}
+
+/// Returns what follows the last path separator of `path`, or all of it if it has none.
+#[cfg(unix)]
+fn last_component(path: &OsStr) -> OsString {
+    use std::os::unix::ffi::OsStrExt;
+
+    let bytes = path.as_bytes();
+    let start = bytes
+        .iter()
+        .rposition(|&byte| byte == b'/')
+        .map_or(0, |separator| separator + 1);
+    OsStr::from_bytes(&bytes[start..]).to_os_string()
+}
+
+/// Returns what follows the last path separator of `path`, or all of it if it has none.
+#[cfg(not(unix))]
+fn last_component(path: &OsStr) -> OsString {
+    let path = path.to_string_lossy();
+    let start = path.rfind(['/', '\\']).map_or(0, |separator| separator + 1);
+    OsString::from(&path[start..])
 }
 
 /// Returns the name of the program invoked as `argv0` (see [`progname`]).
@@ -66,14 +88,18 @@ mod tests {
         }
     }
 
-    /// Test that the name of a wrapper is the last component of `argv[0]`, or the default if
-    /// it has none.
+    /// Test that the name of a wrapper is what follows the last `/` of `argv[0]`, like
+    /// `${0##*/}`, or the default if `argv[0]` is empty.
     #[test]
     fn script_name_is_basename_of_argv0() {
         for (argv0, expected) in [
             ("lzmore", "lzmore"),
             ("/usr/local/bin/lzless", "lzless"),
             ("bin/xzegrep", "xzegrep"),
+            ("x/..", ".."),
+            (".", "."),
+            ("dir/", ""),
+            ("/", ""),
             ("", "xzgrep"),
         ] {
             assert_eq!(
@@ -82,6 +108,26 @@ mod tests {
                 "{argv0:?}"
             );
         }
+
+        let expected = if cfg!(windows) {
+            "lzgrep"
+        } else {
+            "bin\\lzgrep"
+        };
+        assert_eq!(script_name(OsStr::new("bin\\lzgrep"), "xzgrep"), expected);
+    }
+
+    /// Test that bytes that aren't valid UTF-8 are kept in the name of a wrapper.
+    #[cfg(unix)]
+    #[test]
+    fn script_name_keeps_bytes_of_argv0() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let argv0 = OsStr::from_bytes(b"/bin/\xffcmp");
+        assert_eq!(
+            script_name(argv0, "xzdiff").as_bytes(),
+            b"\xffcmp".as_slice()
+        );
     }
 
     /// Test that on DOS-like systems, the path and the suffix are removed from the name,

@@ -19,10 +19,14 @@ path = "bin/lzcat/main.rs"
 [[bin]]
 name = "lzcmp"
 path = "bin/lzcmp/main.rs"
+# The unit tests of the shared source run with those of the program it is from.
+test = false
 
 [[bin]]
 name = "lzdiff"
 path = "bin/lzdiff/main.rs"
+# The unit tests of the shared source run with those of the program it is from.
+test = false
 
 [[bin]]
 name = "lzegrep"
@@ -83,6 +87,8 @@ path = "bin/xzcat/main.rs"
 [[bin]]
 name = "xzcmp"
 path = "bin/xzcmp/main.rs"
+# The unit tests of the shared source run with those of the program it is from.
+test = false
 
 [[bin]]
 name = "xzdec"

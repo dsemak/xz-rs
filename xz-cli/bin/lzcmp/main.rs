@@ -1,11 +1,11 @@
 //! Compressed file comparison utility using `cmp`
 //!
 //! Upstream installs `lzcmp` as a link to `xzdiff`, which compares the files like `cmp` when
-//! the name it is invoked with contains `cmp`, like `xzcmp` does. This is `xzcmp`.
+//! the name it is invoked with contains `cmp`. Like such a link, this is `xzdiff`.
 
-#[path = "../xzcmp/main.rs"]
-mod xzcmp;
+#[path = "../xzdiff/main.rs"]
+mod xzdiff;
 
 fn main() {
-    xzcmp::main();
+    xzdiff::main();
 }

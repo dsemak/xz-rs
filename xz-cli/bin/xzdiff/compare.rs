@@ -39,6 +39,19 @@ const FIRST_FILE_FD_PATH: &str = "/dev/fd/5";
 /// Exit status for errors.
 const EXIT_ERROR: i32 = 2;
 
+/// Names by which the program reports itself, like the upstream script.
+#[derive(Debug, Clone, Copy)]
+pub struct ProgramNames<'a> {
+    /// Prefix of the messages: `argv[0]` as it is given, like `$0`.
+    pub path: &'a str,
+    /// Name in the hint to run `--help`: the basename of `argv[0]`, like `${0##*/}`.
+    pub name: &'a str,
+    /// `xzdiff` or `xzcmp`, like `$prog`, which names the temporary files that are used
+    /// where `/dev/fd` cannot be.
+    #[cfg(not(unix))]
+    pub program: &'a str,
+}
+
 /// Restores the default action of `SIGCHLD` if the parent process has left it ignored.
 ///
 /// With `SIGCHLD` ignored, the kernel reaps child processes as soon as they exit, so their
@@ -66,13 +79,15 @@ pub fn restore_default_sigchld() {
 ///
 /// Returns the exit status of the comparison program like a shell reports it, or `2` if an
 /// operand cannot be read, the operands are invalid or decompression fails. Errors are
-/// reported to stderr, prefixed with `program_name`.
+/// reported to stderr, prefixed with the path in `names`.
 pub fn run(
-    program_name: &str,
+    names: ProgramNames<'_>,
     compare_command: &ScriptCommand,
     compare_args: &[OsString],
     operands: &[PathBuf],
 ) -> i32 {
+    let program_name = names.path;
+
     // Like upstream, check that the files can be read before doing anything else.
     for file in operands {
         if file.as_os_str() == STDIN_OPERAND {
@@ -119,7 +134,7 @@ pub fn run(
                 // `- FILE` and `diff` do, instead of to empty input.
                 (Some(feed1), Some(feed2)) => {
                     return compare_both_decompressed(
-                        program_name,
+                        names,
                         compare_command,
                         compare_args,
                         feed1,
@@ -137,7 +152,8 @@ pub fn run(
         }
         _ => {
             eprintln!(
-                "{program_name}: Invalid number of operands; try '{program_name} --help' for help"
+                "{program_name}: Invalid number of operands; try '{} --help' for help",
+                names.name
             );
             return EXIT_ERROR;
         }
@@ -170,7 +186,7 @@ fn check_readable(file: &Path) -> io::Result<()> {
 /// standard input, like upstream does on systems that support `/dev/fd`.
 #[cfg(unix)]
 fn compare_both_decompressed(
-    program_name: &str,
+    names: ProgramNames<'_>,
     compare_command: &ScriptCommand,
     compare_args: &[OsString],
     feed1: Feed<'_>,
@@ -181,7 +197,7 @@ fn compare_both_decompressed(
         stdin: Some(feed2),
         first_file_fd: Some(feed1),
     };
-    execute(program_name, compare_command, compare_args, invocation)
+    execute(names.path, compare_command, compare_args, invocation)
 }
 
 /// Compares two files that are both decompressed.
@@ -191,14 +207,15 @@ fn compare_both_decompressed(
 /// file from standard input.
 #[cfg(not(unix))]
 fn compare_both_decompressed(
-    program_name: &str,
+    names: ProgramNames<'_>,
     compare_command: &ScriptCommand,
     compare_args: &[OsString],
     feed1: Feed<'_>,
     feed2: Feed<'_>,
 ) -> i32 {
+    let program_name = names.path;
     let dir = match tempfile::Builder::new()
-        .prefix(&format!("{program_name}."))
+        .prefix(&format!("{}.", names.program))
         .tempdir()
     {
         Ok(dir) => dir,
@@ -210,7 +227,7 @@ fn compare_both_decompressed(
 
     let path = dir
         .path()
-        .join(temporary_file_name(feed2.file, program_name));
+        .join(temporary_file_name(feed2.file, names.program));
     let output = match File::create(&path) {
         Ok(output) => output,
         Err(err) => {

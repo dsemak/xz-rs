@@ -1,7 +1,9 @@
-//! XZ-compressed file diff utility
+//! XZ-compressed file diff and comparison utility
 //!
 //! This utility compares XZ-compressed files without explicitly
-//! decompressing them to disk.
+//! decompressing them to disk. Like the upstream `xzdiff` script, which is
+//! installed as `xzcmp` too, it compares them like `cmp` when the name it is
+//! invoked with contains `cmp`, and like `diff` otherwise.
 
 use std::env;
 use std::ffi::OsString;
@@ -9,19 +11,17 @@ use std::process;
 
 use xz_cli::{
     caught_signal, install_signal_handlers, restore_default_sigpipe, script_write_stdout,
-    ScriptCommand,
 };
-
-const PROGRAM_NAME: &str = "xzdiff";
 
 mod compare;
 mod opts;
 
-/// Runs `xzdiff`, which also runs as `lzdiff`, the names that upstream
-/// installs as links to it.
+/// Runs `xzdiff`, which also runs as `xzcmp`, `lzcmp` and `lzdiff`, the
+/// names that upstream installs as links to it.
 pub(crate) fn main() {
+    let argv0 = env::args_os().next().unwrap_or_default();
     let args: Vec<OsString> = env::args_os().skip(1).collect();
-    let parsed = opts::parse_args(&args);
+    let parsed = opts::parse_args(&argv0, &args);
 
     if parsed.show_help || parsed.show_version {
         // Like the shell running the upstream script, which sets its traps only when it
@@ -29,22 +29,25 @@ pub(crate) fn main() {
         restore_default_sigpipe();
     }
     if parsed.show_help {
-        process::exit(print_usage(&parsed.diff_command));
+        process::exit(print_usage(&parsed));
     }
     if parsed.show_version {
-        process::exit(print_version());
+        process::exit(print_version(parsed.mode));
     }
 
     if install_signal_handlers().is_err() {
-        eprintln!("{PROGRAM_NAME}: Cannot establish signal handlers");
+        eprintln!(
+            "{}: Cannot establish signal handlers",
+            parsed.program_path.to_string_lossy()
+        );
         process::exit(2);
     }
     compare::restore_default_sigchld();
 
     let code = run(&parsed);
 
-    // A signal makes it exit with status 2 once diff has exited. Upstream sets a trap that
-    // does this only where it decompresses into temporary files (without /dev/fd), and
+    // A signal makes it exit with status 2 once diff or cmp has exited. Upstream sets a trap
+    // that does this only where it decompresses into temporary files (without /dev/fd), and
     // is terminated by the signal otherwise; the status is kept the same everywhere.
     if caught_signal().is_some() {
         process::exit(2);
@@ -53,7 +56,7 @@ pub(crate) fn main() {
     process::exit(code);
 }
 
-/// Execute the `xzdiff` command.
+/// Execute the `xzdiff` or `xzcmp` command.
 ///
 /// # Returns
 ///
@@ -62,14 +65,22 @@ pub(crate) fn main() {
 /// - `0`: no differences
 /// - `1`: differences found
 /// - `2`: error (including decompression failures)
-/// - `126`: `diff` could not be run
-/// - `127`: `diff` was not found
-/// - `128` plus the signal number: `diff` was terminated by a signal
+/// - `126`: `diff` or `cmp` could not be run
+/// - `127`: `diff` or `cmp` was not found
+/// - `128` plus the signal number: `diff` or `cmp` was terminated by a signal
 fn run(parsed: &opts::ParsedArgs) -> i32 {
+    let path = parsed.program_path.to_string_lossy();
+    let name = parsed.program_name.to_string_lossy();
+    let names = compare::ProgramNames {
+        path: &path,
+        name: &name,
+        #[cfg(not(unix))]
+        program: parsed.mode.program(),
+    };
     compare::run(
-        PROGRAM_NAME,
-        &parsed.diff_command,
-        &parsed.diff_args,
+        names,
+        &parsed.compare_command,
+        &parsed.compare_args,
         &parsed.operands,
     )
 }
@@ -77,15 +88,17 @@ fn run(parsed: &opts::ParsedArgs) -> i32 {
 /// Print usage text to stdout.
 ///
 /// Returns the exit status of [`script_write_stdout`].
-fn print_usage(diff_command: &ScriptCommand) -> i32 {
-    let diff_text = diff_command.text();
-    let diff_display = diff_text.to_string_lossy();
+fn print_usage(parsed: &opts::ParsedArgs) -> i32 {
+    let name = parsed.program_name.to_string_lossy();
+    let compare_text = parsed.compare_command.text();
+    let compare_display = compare_text.to_string_lossy();
     let usage = format!(
-        "Usage: xzdiff [OPTION]... FILE1 [FILE2]\n\
+        "Usage: {name} [OPTION]... FILE1 [FILE2]\n\
 Compare FILE1 to FILE2, using their uncompressed contents if they are\n\
-compressed. If FILE2 is omitted, then the files compared are FILE1 and\n\
+compressed.  If FILE2 is omitted, then the files compared are FILE1 and\n\
 FILE1 from which the compression format suffix has been stripped.\n\n\
-Do comparisons like '{diff_display}' does. OPTIONs are the same as for '{diff_display}'.\n\n",
+Do comparisons like '{compare_display}' does.  \
+OPTIONs are the same as for '{compare_display}'.\n\n",
     );
     script_write_stdout(usage.as_bytes())
 }
@@ -93,7 +106,7 @@ Do comparisons like '{diff_display}' does. OPTIONs are the same as for '{diff_di
 /// Print version text to stdout.
 ///
 /// Returns the exit status of [`script_write_stdout`].
-fn print_version() -> i32 {
-    let version = format!("{PROGRAM_NAME} (xz-rs) {}\n", env!("CARGO_PKG_VERSION"));
+fn print_version(mode: opts::Mode) -> i32 {
+    let version = format!("{} (xz-rs) {}\n", mode.program(), env!("CARGO_PKG_VERSION"));
     script_write_stdout(version.as_bytes())
 }
