@@ -142,7 +142,7 @@ fn programs_accept_all_options() {
     .config;
     assert!(parsed.no_warn && parsed.keep && parsed.force && parsed.ignore_check);
     assert!(parsed.single_stream);
-    assert_eq!(parsed.suffix.as_deref(), Some(".foo"));
+    assert_eq!(parsed.suffix.as_deref(), Some(OsStr::new(".foo")));
 
     let parsed = parse_env(Invocation::Lzcat, &["-9e", "-T2", "-M", "1MiB"], &[])
         .unwrap()
@@ -942,11 +942,11 @@ fn environment_is_split_at_whitespace() {
     assert!(split_environment(OsStr::new(" \t ")).is_empty());
 }
 
-/// Test that a suffix that isn't valid UTF-8 is refused rather than changed, and reported
-/// with its bytes masked, while the names of the files are kept as they are.
+/// Test that, like upstream, the bytes of a suffix that isn't valid UTF-8 are used as they
+/// are, and masked when the suffix is refused.
 #[cfg(unix)]
 #[test]
-fn non_unicode_suffix_is_refused() {
+fn non_unicode_suffix_is_used_as_it_is() {
     use std::os::unix::ffi::OsStrExt;
 
     let args = |suffix: &[u8]| {
@@ -956,16 +956,20 @@ fn non_unicode_suffix_is_refused() {
             OsStr::from_bytes(b"in\xff").to_owned(),
         ]
     };
-    match parse_args(Invocation::Xz, "xz", args(b".\xff"), |_| None) {
+    let parsed = parse_args(Invocation::Xz, "xz", args(b".\xff"), |_| None).unwrap();
+    assert_eq!(
+        parsed.config.suffix.as_deref(),
+        Some(OsStr::from_bytes(b".\xff"))
+    );
+    assert_eq!(parsed.files, [PathBuf::from(OsStr::from_bytes(b"in\xff"))]);
+
+    match parse_args(Invocation::Xz, "xz", args(b"\xff\xef\xbf\xbf/"), |_| None) {
         Err(Exit::Invalid { error, .. }) => assert_eq!(
             format_option_error("xz", &*error),
-            "xz: .?: Invalid filename suffix"
+            "xz: ????/: Invalid filename suffix"
         ),
         other => panic!("the suffix was not refused: {other:?}"),
     }
-    let parsed = parse_args(Invocation::Xz, "xz", args(b".x"), |_| None).unwrap();
-    assert_eq!(parsed.config.suffix.as_deref(), Some(".x"));
-    assert_eq!(parsed.files, [PathBuf::from(OsStr::from_bytes(b"in\xff"))]);
 }
 
 /// Test that non-printable characters in the values of options are masked in the messages

@@ -452,7 +452,7 @@ struct State<'a> {
     /// Integrity check type (`--check`), or `None` for the default
     check: Option<IntegrityCheck>,
     /// Suffix of compressed files (`--suffix`)
-    suffix: Option<String>,
+    suffix: Option<OsString>,
     /// Size of the Blocks (`--block-size`), or `None` for the default
     block_size: Option<NonZeroU64>,
     /// Sizes and filter chains of the Blocks (`--block-list`), if given
@@ -548,11 +548,10 @@ impl<'a> State<'a> {
 
     /// Applies the option `opt` with the argument `value`, if any.
     ///
-    /// Like upstream, the arguments are text, except for the name of the list of `--files`
-    /// and `--files0`. The others are parsed as the text that [`arg_text`] returns, in which
-    /// bytes that aren't valid UTF-8 make an invalid value but are reported as they are,
-    /// except for `--suffix`, which would change the names of the output files and so is
-    /// refused instead. Upstream uses the bytes of such a suffix as they are.
+    /// Like upstream, the arguments are text, except for `--suffix` and the name of the list
+    /// of `--files` and `--files0`, whose bytes are used as they are. The others are
+    /// parsed as the text that [`arg_text`] returns, in which bytes that aren't valid UTF-8
+    /// make an invalid value but are reported as they are.
     fn apply(&mut self, opt: Opt, value: Option<OsString>) -> Result<(), Exit> {
         let text = value.as_deref().map(arg_text);
         // The argument of an option that requires one.
@@ -605,13 +604,9 @@ impl<'a> State<'a> {
             Opt::Quiet => self.verbosity = self.verbosity.saturating_sub(1),
             Opt::Verbose => self.verbosity = (self.verbosity + 1).min(V_DEBUG),
             Opt::Suffix => {
-                let suffix = value.as_deref().and_then(OsStr::to_str).ok_or_else(|| {
-                    self.invalid(Error::InvalidSuffix {
-                        suffix: mask_arg(arg),
-                    })
-                })?;
-                validate_suffix(suffix).map_err(|err| self.invalid(err))?;
-                self.suffix = Some(suffix.to_owned());
+                let suffix = value.unwrap_or_default();
+                validate_suffix(&suffix).map_err(|err| self.invalid(err))?;
+                self.suffix = Some(suffix);
             }
             Opt::Files(delimiter) => {
                 if self.file_list.is_some() {

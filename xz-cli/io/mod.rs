@@ -53,16 +53,20 @@ fn compression_suffixes(format: DecodeMode) -> &'static [&'static str] {
 /// Validates a `--suffix` value.
 ///
 /// Like upstream xz, an empty suffix (output name equal to the input name) and a suffix
-/// containing a directory separator (output in another directory) are rejected.
+/// containing a directory separator (output in another directory) are rejected. Like
+/// upstream, which uses the bytes of the suffix as they are, a suffix that isn't valid
+/// UTF-8 is accepted.
 ///
 /// # Errors
 ///
 /// Returns [`Error::InvalidSuffix`] if the suffix is rejected, which is reported with
 /// non-printable characters masked like upstream does.
-pub fn validate_suffix(suffix: &str) -> std::result::Result<(), Error> {
+pub fn validate_suffix(suffix: &OsStr) -> std::result::Result<(), Error> {
+    // The bytes of ASCII characters stand only for those characters in the encoded bytes.
     let has_separator = suffix
-        .chars()
-        .any(|c| std::path::is_separator(c) || (cfg!(windows) && c == ':'));
+        .as_encoded_bytes()
+        .iter()
+        .any(|&byte| std::path::is_separator(char::from(byte)) || (cfg!(windows) && byte == b':'));
     if suffix.is_empty() || has_separator {
         return Err(Error::InvalidSuffix {
             suffix: mask_nonprint(suffix),
@@ -102,7 +106,7 @@ pub fn validate_suffix(suffix: &str) -> std::result::Result<(), Error> {
 pub fn generate_output_filename(
     input: &Path,
     mode: OperationMode,
-    suffix: Option<&str>,
+    suffix: Option<&OsStr>,
     format: DecodeMode,
 ) -> Result<PathBuf> {
     match mode {
@@ -122,7 +126,7 @@ pub fn generate_output_filename(
 ///
 /// Like upstream, files that already have a suffix of `format` or the custom `suffix` are
 /// refused, even when the other one is appended.
-fn compressed_name(input: &Path, suffix: Option<&str>, format: DecodeMode) -> Result<PathBuf> {
+fn compressed_name(input: &Path, suffix: Option<&OsStr>, format: DecodeMode) -> Result<PathBuf> {
     let file_name = input.file_name().ok_or_else(|| {
         DiagnosticCause::from(Error::InvalidOutputFilename {
             path: input.to_path_buf(),
@@ -130,9 +134,10 @@ fn compressed_name(input: &Path, suffix: Option<&str>, format: DecodeMode) -> Re
     })?;
 
     let format_suffixes = compression_suffixes(format);
-    if let Some(&existing) = format_suffixes
+    if let Some(existing) = format_suffixes
         .iter()
-        .chain(suffix.as_slice())
+        .map(OsStr::new)
+        .chain(suffix)
         .find(|known| strip_name_suffix(file_name, known).is_some())
     {
         return Err(DiagnosticCause::from(Warning::AlreadyHasSuffix {
@@ -142,7 +147,7 @@ fn compressed_name(input: &Path, suffix: Option<&str>, format: DecodeMode) -> Re
     }
 
     let new_suffix = suffix
-        .or_else(|| format_suffixes.first().copied())
+        .or_else(|| format_suffixes.first().map(OsStr::new))
         .ok_or_else(|| DiagnosticCause::from(Error::RawFormatRequiresSuffix))?;
     let mut new_name = file_name.to_os_string();
     new_name.push(new_suffix);
@@ -151,7 +156,7 @@ fn compressed_name(input: &Path, suffix: Option<&str>, format: DecodeMode) -> Re
 
 /// Returns the name of the file into which `input` is decompressed, or `None` if its suffix
 /// is unknown.
-fn uncompressed_name(input: &Path, suffix: Option<&str>, format: DecodeMode) -> Option<PathBuf> {
+fn uncompressed_name(input: &Path, suffix: Option<&OsStr>, format: DecodeMode) -> Option<PathBuf> {
     let file_name = input.file_name()?;
 
     // Like upstream, the built-in suffixes aren't recognized for raw data.
@@ -161,7 +166,8 @@ fn uncompressed_name(input: &Path, suffix: Option<&str>, format: DecodeMode) -> 
         DECOMPRESSION_SUFFIXES
             .iter()
             .find_map(|&(compressed, uncompressed)| {
-                strip_name_suffix(file_name, compressed).map(|stem| (stem, uncompressed))
+                strip_name_suffix(file_name, OsStr::new(compressed))
+                    .map(|stem| (stem, uncompressed))
             })
     };
     let (stem, new_suffix) = builtin.or_else(|| {
@@ -176,25 +182,40 @@ fn uncompressed_name(input: &Path, suffix: Option<&str>, format: DecodeMode) -> 
 }
 
 /// Returns `name` without `suffix` if it ends with `suffix` and is longer than it, like
-/// `test_suffix()` in upstream xz.
+/// `test_suffix()` in upstream xz, which compares the bytes of the names.
 ///
 /// Like upstream, the comparison ignores the case of ASCII letters on Windows only.
-fn strip_name_suffix<'a>(name: &'a OsStr, suffix: &str) -> Option<&'a OsStr> {
+fn strip_name_suffix<'a>(name: &'a OsStr, suffix: &OsStr) -> Option<&'a OsStr> {
     let bytes = name.as_encoded_bytes();
+    let suffix = suffix.as_encoded_bytes();
     let stem_len = bytes
         .len()
         .checked_sub(suffix.len())
         .filter(|&len| len > 0)?;
-    let tail = &bytes[stem_len..];
+    let (stem, tail) = bytes.split_at(stem_len);
     let matches = if cfg!(windows) {
-        tail.eq_ignore_ascii_case(suffix.as_bytes())
+        tail.eq_ignore_ascii_case(suffix)
     } else {
-        tail == suffix.as_bytes()
+        tail == suffix
     };
-    // SAFETY: `tail` equals the valid UTF-8 `suffix`, except possibly for the case of ASCII
-    // letters, so `bytes` is split immediately before a valid UTF-8 substring (or at its end
-    // if `suffix` is empty), which `from_encoded_bytes_unchecked` permits.
-    matches.then(|| unsafe { OsStr::from_encoded_bytes_unchecked(&bytes[..stem_len]) })
+    if !matches {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        Some(OsStr::from_bytes(stem))
+    }
+    #[cfg(not(unix))]
+    {
+        // SAFETY: `tail` is valid UTF-8, so `bytes` is split immediately before a valid
+        // non-empty UTF-8 substring or at its end, which `from_encoded_bytes_unchecked`
+        // permits. A suffix with an unpaired surrogate, which isn't valid UTF-8, is never
+        // recognized.
+        std::str::from_utf8(tail)
+            .is_ok()
+            .then(|| unsafe { OsStr::from_encoded_bytes_unchecked(stem) })
+    }
 }
 
 /// Returns a buffered reader of stdin, which may be in non-blocking mode (see

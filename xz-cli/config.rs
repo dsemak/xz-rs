@@ -1,6 +1,7 @@
 //! Configuration types and constants for XZ CLI operations.
 
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::num::NonZeroU64;
 use std::time::Duration;
 
@@ -90,7 +91,7 @@ pub struct CliConfig {
     /// Machine-readable output
     pub robot: bool,
     /// Custom suffix for compressed files
-    pub suffix: Option<String>,
+    pub suffix: Option<OsString>,
     /// Decompress only the first stream
     pub single_stream: bool,
     /// Skip integrity check verification

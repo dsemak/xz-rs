@@ -1,3 +1,4 @@
+use std::ffi::OsStr;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 
@@ -66,7 +67,7 @@ fn assert_output_name(
 ) {
     let context = format!("{input} {mode:?} {suffix:?} {format:?}");
     match (
-        generate_output_filename(Path::new(input), mode, suffix, format),
+        generate_output_filename(Path::new(input), mode, suffix.map(OsStr::new), format),
         expected,
     ) {
         (Ok(path), OutputName::Name(name)) => assert_eq!(path, Path::new(name), "{context}"),
@@ -206,7 +207,6 @@ fn generate_output_filename_decompress_like_upstream() {
 #[cfg(unix)]
 #[test]
 fn generate_output_filename_non_utf8_names() {
-    use std::ffi::OsStr;
     use std::os::unix::ffi::OsStrExt;
 
     let path = |bytes: &[u8]| Path::new(OsStr::from_bytes(bytes)).to_path_buf();
@@ -223,11 +223,37 @@ fn generate_output_filename_non_utf8_names() {
     let output = generate_output_filename(
         &path(b"n\xff.foo"),
         OperationMode::Decompress,
-        Some(".foo"),
+        Some(OsStr::new(".foo")),
         DecodeMode::Auto,
     )
     .unwrap();
     assert_eq!(output, path(b"n\xff"));
+
+    // Like upstream, the bytes of a suffix that isn't valid UTF-8 are used as they are, also
+    // in the middle of a character of the name.
+    let suffix = Some(OsStr::from_bytes(b"\xa9\xff"));
+    let output = generate_output_filename(
+        &path(b"n\xc3"),
+        OperationMode::Compress,
+        suffix,
+        DecodeMode::Auto,
+    )
+    .unwrap();
+    assert_eq!(output, path(b"n\xc3\xa9\xff"));
+    let output =
+        generate_output_filename(&output, OperationMode::Decompress, suffix, DecodeMode::Auto)
+            .unwrap();
+    assert_eq!(output, path(b"n\xc3"));
+    let result = generate_output_filename(
+        &path(b"n\xc3\xa9\xff"),
+        OperationMode::Compress,
+        suffix,
+        DecodeMode::Auto,
+    );
+    assert!(matches!(
+        result,
+        Err(DiagnosticCause::Warning(Warning::AlreadyHasSuffix { suffix, .. })) if suffix == "??"
+    ));
 
     let output = generate_output_filename(
         &path(b"n\xff"),

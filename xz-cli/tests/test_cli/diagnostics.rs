@@ -700,6 +700,32 @@ const MASK_CASES: &[MaskCase] = &[
         utf8_stderr: "xz: x.\u{e9}: File already has '\u{e9}' suffix, skipping\n",
         status: 2,
     },
+    // Like upstream, the bytes of a suffix are used as they are, even if they aren't valid
+    // UTF-8, and only when it names a file.
+    MaskCase {
+        program: "xz",
+        args: &[b"-k", b"-S", b"\xa9", b"x.\xc3\xa9"],
+        setup: file_with_unicode_suffix,
+        c_stderr: "xz: x.??: File already has '?' suffix, skipping\n",
+        utf8_stderr: "xz: x.\u{e9}: File already has '?' suffix, skipping\n",
+        status: 2,
+    },
+    MaskCase {
+        program: "xz",
+        args: &[b"-dk", b"-S", b"\xa9", b"x.\xc3\xa9"],
+        setup: file_with_unicode_suffix,
+        c_stderr: "xz: x.??: File format not recognized\n",
+        utf8_stderr: "xz: x.\u{e9}: File format not recognized\n",
+        status: 1,
+    },
+    MaskCase {
+        program: "xz",
+        args: &[b"-S", b"\xff\x01/", b"x.\xc3\xa9"],
+        setup: file_with_unicode_suffix,
+        c_stderr: "xz: ??/: Invalid filename suffix\n",
+        utf8_stderr: "xz: ??/: Invalid filename suffix\n",
+        status: 1,
+    },
     MaskCase {
         program: "xz",
         args: &[b"--files=l\x01\xc3\xa9"],
@@ -804,5 +830,67 @@ add_test!(nonprintable_characters_are_masked_like_upstream, async {
                 case.args
             );
         }
+    }
+});
+
+/// Runs `xz` as `binary` in `dir` with the suffix `.\xff` and the arguments `args` and
+/// returns its standard error without the program name and its exit status.
+async fn run_with_non_utf8_suffix(binary: &BinaryType, dir: &Path, args: &[&[u8]]) -> Outcome {
+    use std::os::unix::ffi::OsStrExt;
+
+    let output = tokio::process::Command::from(binary.command())
+        .arg("-S")
+        .arg(std::ffi::OsStr::from_bytes(b".\xff"))
+        .args(args.iter().map(|arg| std::ffi::OsStr::from_bytes(arg)))
+        .current_dir(dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .output()
+        .await
+        .unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    Outcome {
+        stderr: strip_program_names(&stderr, &["xz", binary.get_path().as_str()]),
+        status: output.status.code(),
+    }
+}
+
+// Test that, like upstream, a suffix that isn't valid UTF-8 is appended to the name of the
+// compressed file as it is, and removed from it when decompressing. Filesystems that refuse
+// such a name, like APFS, make creating the file fail as they do for upstream.
+add_test!(non_utf8_suffix_names_the_output_file, async {
+    let binaries = std::iter::once(BinaryType::cargo("xz"))
+        .chain(find_upstream_binary("xz").map(|_| BinaryType::system("xz")));
+    let mut outcomes = Vec::new();
+    for binary in binaries {
+        let dir = tempfile::tempdir().unwrap();
+        text_file(dir.path());
+
+        let compressed = run_with_non_utf8_suffix(&binary, dir.path(), &[b"b.txt"]).await;
+        if compressed.status == Some(0) {
+            assert!(!dir.path().join("b.txt").exists());
+            let decompressed =
+                run_with_non_utf8_suffix(&binary, dir.path(), &[b"-d", b"b.txt.\xff"]).await;
+            assert_eq!(
+                (decompressed.stderr.as_str(), decompressed.status),
+                ("", Some(0))
+            );
+            assert_eq!(
+                fs::read(dir.path().join("b.txt")).unwrap(),
+                SAMPLE_TEXT.as_bytes()
+            );
+        } else {
+            assert_eq!(
+                (compressed.stderr.as_str(), compressed.status),
+                ("b.txt.?: Illegal byte sequence", Some(1))
+            );
+            assert!(dir.path().join("b.txt").exists());
+        }
+        outcomes.push((compressed.stderr, compressed.status));
+    }
+    if let [ours, upstream] = outcomes.as_slice() {
+        assert_eq!(ours, upstream, "differs from upstream");
     }
 });
