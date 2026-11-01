@@ -418,7 +418,7 @@ pub fn extract_file_info<R: Read + Seek>(
 
     // Parse concatenated Streams from the end of the file.
     let mut pos = file_size;
-    let mut indices_rev: Vec<Index> = Vec::new();
+    let mut combined: Option<Index> = None;
 
     while pos > 0 {
         // Stream Padding consists of 0x00 bytes and its size is a multiple of four bytes.
@@ -427,20 +427,19 @@ pub fn extract_file_info<R: Read + Seek>(
         let (mut index, stream_start) = parse_stream_from_end(reader, footer_end, memlimit_value)?;
         index.set_stream_padding(padding).map_err(Error::Backend)?;
 
-        indices_rev.push(index);
+        // Like upstream, the Streams parsed so far are appended to the Index of the earlier
+        // Stream. `lzma_index_cat()` moves the Streams of its destination into the source,
+        // so growing the combined Index as the destination would be quadratic.
+        if let Some(later) = combined.take() {
+            index.append(later).map_err(Error::Backend)?;
+        }
+        combined = Some(index);
         pos = stream_start;
     }
 
     // The file is not empty, so at least one Stream has been parsed.
-    indices_rev.reverse();
-    let mut it = indices_rev.into_iter();
-    let mut combined = it.next().ok_or_else(corrupt)?;
-    for idx in it {
-        combined.append(idx).map_err(Error::Backend)?;
-    }
-
     Ok(FileInfo {
-        index: combined,
+        index: combined.ok_or_else(corrupt)?,
         file_size,
     })
 }
@@ -825,6 +824,32 @@ mod tests {
             "{:?}",
             result.err()
         );
+    }
+
+    /// Test that the Indexes of many concatenated Streams are combined in linear time and in
+    /// file order. Combining them in the wrong order takes minutes for this many Streams.
+    #[test]
+    fn test_extract_file_info_many_streams() {
+        const STREAMS: u64 = 50_000;
+
+        let stream = compress_to_xz(b"");
+        let stream_size = stream.len() as u64;
+        let file = stream.repeat(STREAMS as usize);
+
+        let start = std::time::Instant::now();
+        let info = extract_file_info(&mut Cursor::new(file), None).unwrap();
+        let elapsed = start.elapsed();
+
+        assert!(
+            elapsed < std::time::Duration::from_secs(20),
+            "took {elapsed:?}"
+        );
+        assert_eq!(info.stream_count(), STREAMS);
+        assert_eq!(info.file_size(), STREAMS * stream_size);
+        for (i, stream) in (0..).zip(info.streams()) {
+            assert_eq!(stream.number, i + 1);
+            assert_eq!(stream.compressed_offset, i * stream_size);
+        }
     }
 
     /// Test that failing to read the file is reported as a read error.
