@@ -495,6 +495,10 @@ fn configure_target_specific(build: &mut cc::Build, target: &Target) {
         Threading::None => {}
     }
 
+    for clock in target.clock_macros() {
+        build.define(clock, "1");
+    }
+
     if target.links_libpthread() {
         println!("cargo:rustc-link-lib=pthread");
     }

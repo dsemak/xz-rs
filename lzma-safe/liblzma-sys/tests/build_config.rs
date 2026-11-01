@@ -112,6 +112,63 @@ fn targets_without_an_os_family_have_no_threads() {
 }
 
 #[test]
+fn clocks_use_condattr_setclock_with_posix_threads() {
+    let all: &[&str] = &[
+        "HAVE_CLOCK_GETTIME",
+        "HAVE_CLOCK_MONOTONIC",
+        "HAVE_PTHREAD_CONDATTR_SETCLOCK",
+    ];
+    for os in [
+        "linux",
+        "android",
+        "freebsd",
+        "netbsd",
+        "openbsd",
+        "dragonfly",
+        "solaris",
+        "illumos",
+        "aix",
+        "hurd",
+        "haiku",
+        "nto",
+        "fuchsia",
+        "cygwin",
+    ] {
+        let candidate = target(os, "unknown", "x86_64", "unix");
+        assert_eq!(candidate.clock_macros(), all, "{os}");
+    }
+
+    let atomics = Target {
+        features: vec!["atomics".to_string()],
+        ..emscripten()
+    };
+    assert_eq!(atomics.clock_macros(), all);
+}
+
+#[test]
+fn clocks_have_no_condattr_setclock_elsewhere() {
+    let clock_gettime: &[&str] = &["HAVE_CLOCK_GETTIME", "HAVE_CLOCK_MONOTONIC"];
+    for candidate in [
+        macos(),
+        target("ios", "apple", "aarch64", "unix"),
+        target("l4re", "unknown", "x86_64", "unix"),
+        target("redox", "unknown", "x86_64", "unix"),
+        // Without threads there are no condition variables.
+        emscripten(),
+    ] {
+        assert_eq!(candidate.clock_macros(), clock_gettime, "{}", candidate.os);
+    }
+}
+
+#[test]
+fn clocks_have_no_macro_on_windows_or_unknown_systems() {
+    assert!(windows().clock_macros().is_empty());
+    assert!(target("vxworks", "wrs", "x86_64", "unix")
+        .clock_macros()
+        .is_empty());
+}
+
+#[test]
 fn physmem_uses_sysconf_where_available() {
     for os in [
         "linux",

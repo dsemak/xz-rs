@@ -1,9 +1,10 @@
 //! Target-specific configuration of the vendored liblzma build
 //!
 //! XZ Utils' configure and CMake scripts probe the build host for threading
-//! support and for the methods used to detect RAM, CPU cores and CPU
-//! features. The vendored build has no configure step, so this module picks
-//! the same settings from the target description Cargo provides.
+//! support, for the clock functions and for the methods used to detect RAM,
+//! CPU cores and CPU features. The vendored build has no configure step, so
+//! this module picks the same settings from the target description Cargo
+//! provides.
 //!
 //! The selection logic does not read the environment itself, so it can be
 //! tested for targets other than the host (see `tests/build_config.rs`).
@@ -101,6 +102,61 @@ impl Target {
     /// Bionic provides the pthread API in libc and ships no libpthread.
     pub fn links_libpthread(&self) -> bool {
         self.threading() == Threading::Posix && self.os != "android"
+    }
+
+    /// Select the macros that describe the clocks available to liblzma
+    ///
+    /// Upstream checks for `clock_gettime()` and `CLOCK_MONOTONIC` on every
+    /// target, and for `pthread_condattr_setclock()` when POSIX threads are
+    /// used. With all three, the condition variables of the multithreaded
+    /// coders time out by the monotonic clock, so changing the system time
+    /// does not affect them. With only the first two, `CLOCK_REALTIME` is
+    /// used, as on Apple's systems. `HAVE_CLOCK_GETTIME` also adds a clock
+    /// ID to every condition variable, which changes the memory usage that
+    /// the multithreaded encoder reports. Windows needs no macro because
+    /// its native threads do not use them.
+    ///
+    /// The lists follow the C libraries' declarations and the clock that
+    /// Rust's standard library selects for its own condition variables.
+    /// Android relies on the minimum API level of Rust's supported NDK
+    /// being at least 21, where bionic introduced
+    /// `pthread_condattr_setclock()`. L4Re and Redox stay on
+    /// `CLOCK_REALTIME`, as in the standard library, until their support is
+    /// confirmed.
+    pub fn clock_macros(&self) -> &'static [&'static str] {
+        const CLOCK_GETTIME: &[&str] = &["HAVE_CLOCK_GETTIME", "HAVE_CLOCK_MONOTONIC"];
+        const CONDATTR_SETCLOCK: &[&str] = &[
+            "HAVE_CLOCK_GETTIME",
+            "HAVE_CLOCK_MONOTONIC",
+            "HAVE_PTHREAD_CONDATTR_SETCLOCK",
+        ];
+
+        let has_condattr_setclock = self.is_bsd()
+            || matches!(
+                self.os.as_str(),
+                "linux"
+                    | "android"
+                    | "solaris"
+                    | "illumos"
+                    | "aix"
+                    | "hurd"
+                    | "haiku"
+                    | "nto"
+                    | "fuchsia"
+                    | "emscripten"
+                    | "cygwin"
+            );
+        let has_clock_gettime = has_condattr_setclock
+            || self.is_apple()
+            || matches!(self.os.as_str(), "l4re" | "redox");
+
+        if has_condattr_setclock && self.threading() == Threading::Posix {
+            CONDATTR_SETCLOCK
+        } else if has_clock_gettime {
+            CLOCK_GETTIME
+        } else {
+            &[]
+        }
     }
 
     /// Select how tuklib detects the amount of RAM (`TUKLIB_PHYSMEM_*`)
