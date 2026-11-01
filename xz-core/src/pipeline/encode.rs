@@ -205,6 +205,10 @@ pub struct EncoderSession {
     flush_on_timeout: bool,
     total_in: u64,
     total_out: u64,
+    /// Error of a step after which the output collected in the output buffer is returned,
+    /// returned by the next call of [`Self::run`] once that output has been handed to the
+    /// caller.
+    pending_error: Option<Error>,
 }
 
 impl EncoderSession {
@@ -237,6 +241,7 @@ impl EncoderSession {
             flush_on_timeout: options.flushes_on_timeout(),
             total_in: 0,
             total_out: 0,
+            pending_error: None,
         })
     }
 
@@ -260,11 +265,23 @@ impl EncoderSession {
     /// The abort check of the options is called before each call, so that waiting for the
     /// multithreaded encoder ends with the next timeout once it asks to stop.
     ///
+    /// Like upstream `xz`, which writes out its output buffer even if the encoder fails, a
+    /// call that fails returns the output collected in the output buffer, including what the
+    /// failing call has produced (e.g. the Stream Header written before the options of the
+    /// first Block turn out to be unsupported), and the error is returned by the next call.
+    /// Failing to change to the filter chain of the next Block is instead returned right
+    /// away, since upstream exits at once then without writing out its output buffer.
+    ///
     /// # Errors
     ///
-    /// Returns [`Error::Aborted`] if the abort check asks to stop, or the backend error
-    /// reported by the encoder.
+    /// Returns [`Error::Aborted`] if the abort check asks to stop,
+    /// [`Error::FilterChainChange`] if the encoder can't change to the filter chain of the
+    /// next Block, or the backend error reported by the encoder.
     pub fn run(&mut self) -> Result<EncodeOutcome> {
+        if let Some(err) = self.pending_error.take() {
+            return Err(err);
+        }
+
         if self
             .abort_check
             .as_ref()
@@ -285,7 +302,15 @@ impl EncoderSession {
 
         let input = &self.input[self.consumed..self.pending_len];
         let output = &mut self.output[self.buffered..];
-        let progress = self.encoder.process(input, output, action)?;
+        let progress = match self.encoder.process(input, output, action) {
+            Ok(progress) => progress,
+            Err(failure) => {
+                self.buffered += failure.bytes_written;
+                self.consumed += failure.bytes_read;
+                self.total_in += failure.bytes_read as u64;
+                return self.fail_after_output(Error::Backend(failure.error));
+            }
+        };
         self.buffered += progress.bytes_written;
         self.consumed += progress.bytes_read;
         self.total_in += progress.bytes_read as u64;
@@ -299,7 +324,15 @@ impl EncoderSession {
             Action::FullBarrier if progress.completed => {
                 self.flushing = None;
                 if let Some(chain) = self.blocks.start_next_block() {
-                    self.encoder.change_chain(chain)?;
+                    if let Err(err) = self.encoder.change_chain(chain) {
+                        // Like upstream, a full output buffer is still written before the
+                        // error is reported, unlike output that doesn't fill the buffer.
+                        if self.buffered == self.output.len() {
+                            self.pending_error = Some(err);
+                            return Ok(EncodeOutcome::new(self.buffered, EncodeAction::Continue));
+                        }
+                        return Err(err);
+                    }
                 }
                 EncodeAction::Continue
             }
@@ -311,6 +344,16 @@ impl EncoderSession {
             _ => 0,
         };
         Ok(EncodeOutcome::new(returned, next))
+    }
+
+    /// Fails with `err` after returning the output collected in the output buffer, if any,
+    /// in which case `err` is returned by the next call of [`Self::run`].
+    fn fail_after_output(&mut self, err: Error) -> Result<EncodeOutcome> {
+        if self.buffered == 0 {
+            return Err(err);
+        }
+        self.pending_error = Some(err);
+        Ok(EncodeOutcome::new(self.buffered, EncodeAction::Continue))
     }
 
     /// Returns the buffer that the next read should fill.

@@ -64,7 +64,9 @@ fn xz_message_from_core_error(err: &CoreError) -> String {
 /// file, [`crate::io::OutputFile::abort`] reports a write error about that file instead.
 ///
 /// Errors about the memory usage limit keep the required memory and the limit, which
-/// upstream reports on a second line (see [`Error::detail`]).
+/// upstream reports on a second line (see [`Error::detail`]). Failing to change the filter
+/// chain keeps the number of the chain, which upstream reports in a fatal error (see
+/// [`Error::is_fatal`]).
 fn diagnostic_from_core_error(err: CoreError, to_error: fn(String) -> Error) -> DiagnosticCause {
     match err {
         CoreError::Read(source) => DiagnosticCause::from(Error::ReadInput {
@@ -78,6 +80,12 @@ fn diagnostic_from_core_error(err: CoreError, to_error: fn(String) -> Error) -> 
         } => DiagnosticCause::from(Error::MemlimitTooLow { required, limit }),
         CoreError::MemlimitExceeded { required, limit } => {
             DiagnosticCause::from(Error::MemlimitExceeded { required, limit })
+        }
+        CoreError::FilterChainChange { chain, source } => {
+            DiagnosticCause::from(Error::FilterChainChange {
+                chain,
+                message: source.xz_message().to_string(),
+            })
         }
         err => DiagnosticCause::from(to_error(xz_message_from_core_error(&err))),
     }

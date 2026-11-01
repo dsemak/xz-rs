@@ -159,19 +159,12 @@ impl BuiltEncoder {
         input: &[u8],
         output: &mut [u8],
         action: lzma_safe::Action,
-    ) -> std::result::Result<EncoderProgress, lzma_safe::Error> {
-        let (bytes_read, bytes_written) = match self {
-            BuiltEncoder::Xz { encoder, .. } => {
-                return encoder.process_with_status(input, output, action);
-            }
-            BuiltEncoder::Raw(enc) => return enc.process_with_status(input, output, action),
-            BuiltEncoder::Lzma(enc) => enc.process(input, output, action)?,
-        };
-        Ok(EncoderProgress {
-            bytes_read,
-            bytes_written,
-            completed: self.is_finished(),
-        })
+    ) -> std::result::Result<EncoderProgress, lzma_safe::Failure> {
+        match self {
+            BuiltEncoder::Xz { encoder, .. } => encoder.process_with_status(input, output, action),
+            BuiltEncoder::Lzma(enc) => enc.process_with_status(input, output, action),
+            BuiltEncoder::Raw(enc) => enc.process_with_status(input, output, action),
+        }
     }
 
     /// Changes the filter chain of the `.xz` encoder to `chain`, which must be one of the
@@ -179,13 +172,16 @@ impl BuiltEncoder {
     ///
     /// # Errors
     ///
-    /// Returns the error of liblzma if the chain can't be changed.
+    /// Returns [`Error::FilterChainChange`] with the error of liblzma if the chain can't be
+    /// changed.
     pub(crate) fn change_chain(&mut self, chain: u32) -> Result<()> {
         match self {
             BuiltEncoder::Xz {
                 encoder, chains, ..
             } => match chains.get(&chain) {
-                Some(filters) => encoder.update_filters(filters).map_err(Error::from),
+                Some(filters) => encoder
+                    .update_filters(filters)
+                    .map_err(|source| Error::FilterChainChange { chain, source }),
                 None => Err(Error::InvalidOption(missing_chain_message(chain))),
             },
             BuiltEncoder::Lzma(_) | BuiltEncoder::Raw(_) => {

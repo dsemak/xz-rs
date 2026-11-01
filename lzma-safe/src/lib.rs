@@ -42,7 +42,7 @@ mod ffi;
 
 pub use decoder::{Decoder, FileInfoDecoder, IndexDecoder, Lzma1Properties, RawDecoder};
 pub use encoder::{AloneEncoder, Encoder, RawEncoder};
-pub use error::{Error, Result};
+pub use error::{Error, Failure, Result};
 pub use stream::{BlockInfo, Index, IndexEntry, IndexIterMode, IndexIterator, Stream, StreamInfo};
 
 /// Size of the legacy `LZMA_Alone` header in bytes.

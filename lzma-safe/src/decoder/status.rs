@@ -1,7 +1,5 @@
 //! Outcomes of a decoding step.
 
-use std::fmt;
-
 /// Status of the decoder after a successful [`super::Decoder::process_with_status`] call.
 ///
 /// Besides `LZMA_OK` and `LZMA_STREAM_END`, liblzma reports a few informational codes when
@@ -64,39 +62,6 @@ pub struct Progress {
 
     /// Status of the decoder after the call.
     pub status: Status,
-}
-
-/// Error of a failed [`super::Decoder::process_with_status`] or
-/// [`super::RawDecoder::process_with_status`] call, with the progress the call made before
-/// liblzma detected the error.
-///
-/// liblzma may consume input and produce output in the same call that fails, e.g. decode the
-/// data that precedes corrupt input or a complete Stream followed by invalid data. Upstream
-/// `xz` writes that output before reporting the error.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Failure {
-    /// Error reported by liblzma.
-    pub error: crate::Error,
-
-    /// Number of input bytes consumed by the call before the error.
-    pub bytes_read: usize,
-
-    /// Number of output bytes produced by the call before the error.
-    pub bytes_written: usize,
-}
-
-impl fmt::Display for Failure {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.error.fmt(f)
-    }
-}
-
-impl std::error::Error for Failure {}
-
-impl From<Failure> for crate::Error {
-    fn from(failure: Failure) -> Self {
-        failure.error
-    }
 }
 
 #[cfg(test)]

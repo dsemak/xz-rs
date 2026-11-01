@@ -902,6 +902,46 @@ fn raw_encoder_rejects_flush_with_bcj() {
     );
 }
 
+/// Test that a failing call reports the output it has produced before the error: the
+/// Stream Header that the multi-threaded `.xz` encoder writes before the options of the
+/// first Block turn out to be unsupported, like upstream `xz -T2 --arm=start=2 --lzma2`
+/// writes. The single-threaded encoder rejects such options when it is created.
+#[test]
+fn failure_reports_output_before_error() {
+    let filters = options::parse_filter_chain("arm:start=2 lzma2:preset=0", false).unwrap();
+    let options = Options {
+        check: IntegrityCheck::Crc64,
+        threads: 2,
+        // liblzma can't determine the default Block size with this chain.
+        block_size: 1 << 20,
+        filters,
+        ..Default::default()
+    };
+    let mut encoder = Encoder::new_mt(options, Stream::default()).unwrap();
+
+    // The worker threads report the error once they have started, so the encoder may return
+    // without an error before.
+    let mut compressed = Vec::new();
+    let mut input = TEST_DATA;
+    let mut output = vec![0u8; 4096];
+    let failure = loop {
+        match encoder.process_with_status(input, &mut output, Action::Finish) {
+            Ok(progress) => {
+                input = &input[progress.bytes_read..];
+                compressed.extend_from_slice(&output[..progress.bytes_written]);
+            }
+            Err(failure) => break failure,
+        }
+    };
+    compressed.extend_from_slice(&output[..failure.bytes_written]);
+
+    assert_eq!(failure.error, Error::OptionsError);
+    assert_eq!(
+        compressed,
+        [0xFD, b'7', b'z', b'X', b'Z', 0, 0, 4, 0xE6, 0xD6, 0xB4, 0x46]
+    );
+}
+
 /// Test that filter chain strings are parsed like `xz --filters` does, including presets,
 /// `--` separators and the options of each filter.
 #[test]

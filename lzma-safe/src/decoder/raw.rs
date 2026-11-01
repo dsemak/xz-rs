@@ -166,11 +166,7 @@ impl RawDecoder {
         action: Action,
     ) -> std::result::Result<Progress, Failure> {
         let Some(mut stream) = self.stream.take() else {
-            return Err(Failure {
-                error: Error::ProgError,
-                bytes_read: 0,
-                bytes_written: 0,
-            });
+            return Err(Failure::without_progress(Error::ProgError));
         };
 
         // Always replace the input window: `input` is only borrowed for this call, so a pointer

@@ -7,7 +7,9 @@
 //! only [`crate::Action::Run`] and [`crate::Action::Finish`] are supported.
 
 use crate::encoder::options::Lzma1Options;
-use crate::{Action, Error, Result, Stream};
+use crate::{Action, Error, Failure, Result, Stream};
+
+use super::Progress;
 
 /// Streaming encoder for the legacy `.lzma` (`LZMA_Alone`) container format.
 ///
@@ -50,12 +52,30 @@ impl AloneEncoder {
         output: &mut [u8],
         action: Action,
     ) -> Result<(usize, usize)> {
+        self.process_with_status(input, output, action)
+            .map(|progress| (progress.bytes_read, progress.bytes_written))
+            .map_err(Error::from)
+    }
+
+    /// Processes input data like [`Self::process`], also returning whether the stream has
+    /// ended, which [`Progress::completed`] reports once [`Action::Finish`] has been completed.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`Failure`] with the same errors as [`Self::process`], together with the
+    /// input consumed and the output produced by the call before the error was detected.
+    pub fn process_with_status(
+        &mut self,
+        input: &[u8],
+        output: &mut [u8],
+        action: Action,
+    ) -> std::result::Result<Progress, Failure> {
         if !matches!(action, Action::Run | Action::Finish) {
-            return Err(Error::ProgError);
+            return Err(Failure::without_progress(Error::ProgError));
         }
 
         let Some(mut stream) = self.stream.take() else {
-            return Err(Error::ProgError);
+            return Err(Failure::without_progress(Error::ProgError));
         };
 
         // Always replace the input window: `input` is only borrowed for this call, so a pointer
@@ -73,20 +93,30 @@ impl AloneEncoder {
         self.total_in = stream.total_in();
         self.total_out = stream.total_out();
 
-        match result {
-            Ok(()) => {
+        let completed = match result {
+            Ok(()) => false,
+            Err(Error::StreamEnd) => true,
+            Err(error) => {
                 self.stream = Some(stream);
-                Ok((bytes_read, bytes_written))
+                return Err(Failure {
+                    error,
+                    bytes_read,
+                    bytes_written,
+                });
             }
-            Err(Error::StreamEnd) => {
-                stream.finish();
-                Ok((bytes_read, bytes_written))
-            }
-            Err(err) => {
-                self.stream = Some(stream);
-                Err(err)
-            }
+        };
+
+        if completed {
+            stream.finish();
+        } else {
+            self.stream = Some(stream);
         }
+
+        Ok(Progress {
+            bytes_read,
+            bytes_written,
+            completed,
+        })
     }
 
     /// Whether the underlying stream has been closed.

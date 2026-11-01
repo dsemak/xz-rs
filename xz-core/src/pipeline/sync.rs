@@ -960,6 +960,73 @@ mod tests {
         }
     }
 
+    /// Test that the output that the encoder has produced before failing is written before
+    /// the error is returned, like upstream `xz -T2 --arm=start=2 --lzma2` writes the Stream
+    /// Header.
+    #[test]
+    fn sync_encoder_error_writes_output_before_it() {
+        let filters =
+            lzma_safe::encoder::options::parse_filter_chain("arm:start=2 lzma2:preset=0", false)
+                .unwrap();
+        let options = CompressionOptions::default()
+            .with_threads(Threading::Exact(2))
+            .with_force_mt(true)
+            .with_block_size(NonZeroU64::new(1 << 20))
+            .with_filters(filters);
+        let mut compressed = Vec::new();
+        let err = compress(b"data".as_slice(), &mut compressed, &options).unwrap_err();
+
+        assert!(
+            matches!(err, Error::Backend(BackendError::OptionsError)),
+            "{err:?}"
+        );
+        assert_eq!(compressed.len(), crate::XZ_STREAM_HEADER_SIZE);
+        assert!(compressed.starts_with(&crate::XZ_STREAM_HEADER_MAGIC));
+    }
+
+    /// Test that failing to change to the filter chain of the next Block is reported with
+    /// the number of the chain, without writing the output collected since the output buffer
+    /// was last written, like upstream `xz` exits right away then.
+    #[test]
+    fn sync_failed_filter_chain_change_is_reported_with_chain() {
+        let chain = |filters: &str| {
+            lzma_safe::encoder::options::parse_filter_chain(filters, false).unwrap()
+        };
+        let options = CompressionOptions::default()
+            .with_threads(Threading::Exact(1))
+            .with_filters(chain("1"))
+            .with_block_filters(1, chain("arm:start=2 lzma2:preset=0"))
+            .with_block_list(vec![
+                BlockListEntry {
+                    chain: 0,
+                    size: NonZeroU64::new(1000).unwrap(),
+                },
+                BlockListEntry {
+                    chain: 1,
+                    size: NonZeroU64::new(1000).unwrap(),
+                },
+            ]);
+        let mut compressed = Vec::new();
+        let err = compress(
+            pseudo_random_text(10_000).as_slice(),
+            &mut compressed,
+            &options,
+        )
+        .unwrap_err();
+
+        assert!(
+            matches!(
+                err,
+                Error::FilterChainChange {
+                    chain: 1,
+                    source: BackendError::OptionsError
+                }
+            ),
+            "{err:?}"
+        );
+        assert!(compressed.is_empty());
+    }
+
     /// Test that Blocks end where the Block size and list say, also when the input is read
     /// in small chunks that don't line up with them.
     #[test]

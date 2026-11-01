@@ -2,7 +2,7 @@
 //! `--filters-help`.
 
 use crate::add_test;
-use crate::common::{generate_random_data, Fixture, SAMPLE_TEXT};
+use crate::common::{find_upstream_binary, generate_random_data, Fixture, SAMPLE_TEXT};
 
 /// Returns the filter chains of the Blocks of the `.xz` data `compressed`, as listed by
 /// `xz --robot --list -vv`.
@@ -455,5 +455,111 @@ add_test!(filter_chain_string_masks_nonprint, async {
             .await;
         assert_eq!(output.status.code(), Some(1), "{option:?}");
         assert_eq!(output.stderr, message, "{option:?}");
+    }
+});
+
+// Test that, like upstream, the output that the encoder has produced before failing is
+// written: the multi-threaded encoder rejects the options of a filter only once it starts
+// a Block, after it has written the Stream Header, and further files are still processed.
+add_test!(encoder_error_writes_output_before_it, async {
+    let mut fixture = Fixture::with_files(&["small", "empty"], &[b"hello world\n", b""]);
+    let output = fixture
+        .run_cargo_like_upstream("xz", &["-c", "-T2", "--arm=start=2", "--lzma2"], b"data")
+        .await;
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(output.stderr, "xz: (stdin): Unsupported options\n");
+    assert_eq!(
+        output.stdout_raw,
+        [0xFD, b'7', b'z', b'X', b'Z', 0, 0, 4, 0xE6, 0xD6, 0xB4, 0x46]
+    );
+
+    for upstream in [false, true] {
+        let mut fixture = Fixture::with_files(&["small", "empty"], &[b"hello world\n", b""]);
+        let (small, empty) = (fixture.path("small"), fixture.path("empty"));
+        let args = ["-c", "-T2", "--arm=start=2", "--lzma2", &small, &empty];
+        let (output, program) = if upstream {
+            let Some(output) = fixture.run_upstream("xz", &args).await else {
+                continue;
+            };
+            (output, find_upstream_binary("xz").unwrap())
+        } else {
+            (fixture.run_cargo("xz", &args).await, "xz".to_owned())
+        };
+        assert_eq!(output.status.code(), Some(1), "upstream: {upstream}");
+        assert_eq!(
+            output.stderr,
+            format!("{program}: {small}: Unsupported options\n")
+        );
+        // The Stream Header of the first file is followed by the Stream of the empty file.
+        assert_eq!(output.stdout_raw.len(), 12 + 32, "upstream: {upstream}");
+        let decompressed = fixture
+            .run_cargo_like_upstream("xz", &["-dc"], &output.stdout_raw[12..])
+            .await;
+        assert!(decompressed.status.success(), "{}", decompressed.stderr);
+    }
+});
+
+// Test that, like upstream, failing to change to the filter chain of the next Block of
+// `--block-list` is a fatal error: no statistics follow it and no further files are
+// processed, and the output file is left as far as the output buffer has been written,
+// while the input file is kept.
+add_test!(filter_chain_change_error_is_fatal, async {
+    const ARGS: [&str; 3] = [
+        "-T1",
+        "--filters1=arm:start=2 lzma2",
+        "--block-list=0:30000,1:100",
+    ];
+    let s1 = generate_random_data(300_000);
+    let s2 = generate_random_data(40_893);
+
+    let mut fixture = Fixture::with_file("unused", b"");
+    let args = [&["-cv"], &ARGS[..]].concat();
+    let output = fixture.run_cargo_like_upstream("xz", &args, &s1).await;
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(
+        output.stderr,
+        "(stdin): 29.3 KiB / 29.3 KiB = 1.001\n\
+         xz: Error changing to filter chain 1: Unsupported options\n"
+    );
+    // Only the full output buffers have been written.
+    assert_eq!(output.stdout_raw.len(), 3 * 8192);
+    let stdout = output.stdout_raw;
+
+    for upstream in [false, true] {
+        let mut fixture = Fixture::with_files(&["s1", "s2"], &[&s1, &s2]);
+        let (path1, path2) = (fixture.path("s1"), fixture.path("s2"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            std::fs::set_permissions(&path1, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        let args = [&ARGS[..], &[&path1, &path2]].concat();
+        let (output, program) = if upstream {
+            let Some(output) = fixture.run_upstream("xz", &args).await else {
+                continue;
+            };
+            (output, find_upstream_binary("xz").unwrap())
+        } else {
+            (fixture.run_cargo("xz", &args).await, "xz".to_owned())
+        };
+        assert_eq!(output.status.code(), Some(1), "upstream: {upstream}");
+        assert_eq!(
+            output.stderr,
+            format!("{program}: Error changing to filter chain 1: Unsupported options\n")
+        );
+        fixture.assert_files(&["s1", "s2"], &[&s1, &s2]);
+        let compressed = std::fs::read(fixture.compressed_path("s1")).unwrap();
+        assert_eq!(compressed.len(), stdout.len(), "upstream: {upstream}");
+        assert!(compressed == stdout, "upstream: {upstream}");
+        // The attributes of the input file are never copied to the output file.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            let metadata = std::fs::metadata(fixture.compressed_path("s1")).unwrap();
+            assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
+        }
+        assert!(!fixture.file_exists("s2.xz"));
     }
 });

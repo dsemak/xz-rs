@@ -767,6 +767,16 @@ pub enum Error {
     #[error("Unsupported filter chain or filter options")]
     UnsupportedCompressionSettings,
 
+    /// The encoder failed to change to the filter chain of the next Block of `--block-list`,
+    /// which ends processing at once like upstream `xz` (see [`Error::is_fatal`])
+    #[error("Error changing to filter chain {chain}: {message}")]
+    FilterChainChange {
+        /// Number of the filter chain, where 0 is the default filter chain
+        chain: u32,
+        /// Error message from liblzma
+        message: String,
+    },
+
     /// The multi-threaded encoder can't determine its default Block size with a filter
     /// chain, because liblzma doesn't support the chain
     #[error("Unsupported options in filter chain {chain}")]
@@ -993,12 +1003,21 @@ impl Error {
                 | Error::Lzma1InXzFormat
                 | Error::UnsupportedCompressionSettings
                 | Error::UnsupportedChainOptions { .. }
+                | Error::FilterChainChange { .. }
                 | Error::MemlimitTooLow { .. }
                 | Error::CompressedOutputToTerminal
                 | Error::CompressedInputFromTerminal
                 | Error::WriteOutput { .. }
                 | Error::XzdecWriteOutput { .. }
         )
+    }
+
+    /// Returns `true` if this error ends processing at once, like upstream `xz` reports it
+    /// with `message_fatal()`: no further files are processed, the incomplete output file is
+    /// left in place, and the statistics of the progress indicator that follow other errors
+    /// aren't shown.
+    pub fn is_fatal(&self) -> bool {
+        matches!(self, Error::FilterChainChange { .. })
     }
 
     /// Returns the additional lines upstream `xz` prints after the message of this error, if

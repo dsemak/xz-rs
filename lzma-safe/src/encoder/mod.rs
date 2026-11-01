@@ -8,11 +8,13 @@ mod raw;
 #[cfg(test)]
 mod tests;
 
+pub use crate::Failure;
 pub use alone::AloneEncoder;
 pub use options::Options;
 pub use raw::RawEncoder;
 
-/// Result of a successful [`Encoder::process_with_status`] call.
+/// Result of a successful [`Encoder::process_with_status`],
+/// [`RawEncoder::process_with_status`] or [`AloneEncoder::process_with_status`] call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Progress {
     /// Number of input bytes consumed by the call.
@@ -184,6 +186,7 @@ impl Encoder {
     ) -> Result<(usize, usize)> {
         self.process_with_status(input, output, action)
             .map(|progress| (progress.bytes_read, progress.bytes_written))
+            .map_err(crate::Error::from)
     }
 
     /// Compresses input data like [`Self::process`], also returning whether `action` has
@@ -196,7 +199,10 @@ impl Encoder {
     ///
     /// # Errors
     ///
-    /// Returns the same errors as [`Self::process`].
+    /// Returns a [`Failure`] with the same errors as [`Self::process`], together with the
+    /// input consumed and the output produced by the call before the error was detected,
+    /// e.g. the Stream Header written before the options of the first Block turn out to be
+    /// unsupported.
     ///
     /// # Returns
     ///
@@ -206,10 +212,10 @@ impl Encoder {
         input: &[u8],
         output: &mut [u8],
         action: Action,
-    ) -> Result<Progress> {
+    ) -> std::result::Result<Progress, Failure> {
         let Some(mut stream) = self.stream.take() else {
             // Stream is already finished; this is a logic error.
-            return Err(crate::Error::ProgError);
+            return Err(Failure::without_progress(crate::Error::ProgError));
         };
 
         // Always replace the input window: `input` is only borrowed for this call, so a pointer
@@ -233,10 +239,14 @@ impl Encoder {
         let completed = match result {
             Ok(()) => false,
             Err(crate::Error::StreamEnd) => true,
-            Err(err) => {
+            Err(error) => {
                 // On error, retain the stream for possible recovery or inspection.
                 self.stream = Some(stream);
-                return Err(err);
+                return Err(Failure {
+                    error,
+                    bytes_read,
+                    bytes_written,
+                });
             }
         };
 

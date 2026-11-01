@@ -73,6 +73,18 @@ pub enum Error {
         capacity: usize,
     },
 
+    /// The `.xz` encoder failed to change to the filter chain of the next Block of the
+    /// Block list (see [`crate::options::CompressionOptions::with_block_list`]).
+    ///
+    /// Upstream `xz` treats this as a fatal error and exits right away, without writing out
+    /// the output that the encoder has produced since the output buffer was last written.
+    FilterChainChange {
+        /// Number of the filter chain, where 0 is the default filter chain
+        chain: u32,
+        /// Error reported by liblzma
+        source: BackendError,
+    },
+
     /// Compression or decompression was stopped by the callback set with
     /// [`crate::options::CompressionOptions::with_abort_check`] or
     /// [`crate::options::DecompressionOptions::with_abort_check`].
@@ -110,6 +122,9 @@ impl fmt::Display for Error {
             Error::AllocationFailed { capacity } => {
                 write!(f, "unable to allocate temporary buffer of {capacity} bytes")
             }
+            Error::FilterChainChange { chain, source } => {
+                write!(f, "changing to filter chain {chain} failed: {source}")
+            }
             Error::Aborted => f.write_str("operation aborted"),
         }
     }
@@ -118,7 +133,7 @@ impl fmt::Display for Error {
 impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Error::Backend(err) => Some(err),
+            Error::Backend(err) | Error::FilterChainChange { source: err, .. } => Some(err),
             Error::Io(err) | Error::Read(err) | Error::Write(err) => Some(err),
             _ => None,
         }

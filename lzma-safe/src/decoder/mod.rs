@@ -11,12 +11,13 @@ mod status;
 #[cfg(test)]
 mod tests;
 
+pub use crate::Failure;
 pub use file_info::FileInfoDecoder;
 pub use index::IndexDecoder;
 pub use lzma1::{Lzma1Properties, LZMA1_PROPERTIES_SIZE};
 pub use options::Options;
 pub use raw::RawDecoder;
-pub use status::{Failure, Progress, Status};
+pub use status::{Progress, Status};
 
 /// Safe wrapper around an `lzma_stream` configured for decompression.
 pub struct Decoder {
@@ -302,11 +303,7 @@ impl Decoder {
         // Take ownership of the stream for this operation.
         let Some(mut stream) = self.stream.take() else {
             // Stream is already finished or dropped; this is a logic error.
-            return Err(Failure {
-                error: crate::Error::ProgError,
-                bytes_read: 0,
-                bytes_written: 0,
-            });
+            return Err(Failure::without_progress(crate::Error::ProgError));
         };
 
         // Always replace the input window: `input` is only borrowed for this call, so a pointer

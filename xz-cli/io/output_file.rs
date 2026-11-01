@@ -153,6 +153,20 @@ impl OutputFile {
         }
     }
 
+    /// Closes the incomplete output file without removing it after the operation writing it
+    /// has failed with a fatal error (see [`Error::is_fatal`]).
+    ///
+    /// Like upstream xz, which exits at once then, the data written so far is left in the
+    /// file as it is: pending data, such as a hole at the end of sparse output, isn't written
+    /// out, and the attributes of the input aren't copied.
+    pub(crate) fn abandon(self) {
+        let Self {
+            writer, created, ..
+        } = self;
+        writer.discard();
+        created.keep();
+    }
+
     /// Opens the existing file `path` like [`OutputFile::create`] would create sparse output,
     /// but only for reading, so that writing to it fails.
     #[cfg(test)]

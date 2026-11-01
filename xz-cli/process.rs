@@ -433,9 +433,10 @@ fn process_file_with_warnings(
 ///
 /// Like upstream, the output file (if any) is completed (the attributes are copied and it is
 /// synchronized and closed) before the input is removed, and the input is kept if this
-/// fails. If the operation failed, the incomplete output is removed instead. The input is
-/// removed only if the output was written to a file, and only if its name still refers to
-/// the file that was opened.
+/// fails. If the operation failed, the incomplete output is removed instead, unless it failed
+/// with a fatal error, after which upstream leaves it in place (see [`Error::is_fatal`]). The
+/// input is removed only if the output was written to a file, and only if its name still
+/// refers to the file that was opened.
 ///
 /// # Parameters
 ///
@@ -462,6 +463,10 @@ fn complete_file(
     };
     match result {
         Ok(()) => file.finish(&input_metadata, warnings)?,
+        Err(error) if error.as_error().is_some_and(Error::is_fatal) => {
+            file.abandon();
+            return Err(FileFailure::from(error));
+        }
         Err(error) => return Err(file.abort(error)),
     }
 
@@ -716,11 +721,13 @@ fn refuse_stdin(config: &CliConfig, error: Error) -> DiagnosticCause {
 ///
 /// # Returns
 ///
-/// [`ControlFlow::Break`] if a signal aborted the operation or if writing to stdout failed with
-/// a broken pipe that ends processing (see [`broken_pipe_ends_processing`]), in which case no
-/// further files must be processed. The error is not recorded if it is the failure to read or
-/// write caused by the signal, or a broken pipe that upstream doesn't report. Like upstream,
-/// warnings about removing the output file are still recorded after a signal.
+/// [`ControlFlow::Break`] if a signal aborted the operation, if it failed with a fatal error
+/// (see [`Error::is_fatal`]) or if writing to stdout failed with a broken pipe that ends
+/// processing (see [`broken_pipe_ends_processing`]), in which case no further files must be
+/// processed. The error is not recorded if it is the failure to read or write caused by the
+/// signal, or a broken pipe that upstream doesn't report. Like upstream, warnings about
+/// removing the output file are still recorded after a signal, while no statistics of the
+/// progress indicator follow a fatal error.
 fn process_and_record(
     input: Input<'_>,
     config: &CliConfig,
@@ -766,7 +773,11 @@ fn process_and_record(
         } else if !signals::io_aborted() {
             // Like upstream, failing because a signal aborted reading or writing is not
             // reported, but another error that occurred meanwhile is.
+            let fatal = error.as_error().is_some_and(Error::is_fatal);
             report.record_with_progress(error, program, file, || progress.failure_statistics());
+            if fatal {
+                return ControlFlow::Break(());
+            }
         }
         if let Some(statistics) = progress.failure_statistics() {
             report.record_progress(statistics);

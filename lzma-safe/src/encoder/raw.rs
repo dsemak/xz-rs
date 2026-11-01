@@ -3,7 +3,7 @@
 //! This encoder targets raw liblzma filter streams without any container header or footer.
 
 use crate::encoder::options::{FilterConfig, FilterType, Lzma1Options, RawFilters};
-use crate::{Action, Error, Result, Stream};
+use crate::{Action, Error, Failure, Result, Stream};
 
 use super::Progress;
 
@@ -65,6 +65,7 @@ impl RawEncoder {
     ) -> Result<(usize, usize)> {
         self.process_with_status(input, output, action)
             .map(|progress| (progress.bytes_read, progress.bytes_written))
+            .map_err(Error::from)
     }
 
     /// Processes input data like [`Self::process`], also returning whether `action` has been
@@ -78,20 +79,22 @@ impl RawEncoder {
     ///
     /// # Errors
     ///
-    /// Returns the same errors as [`Self::process`], and [`crate::Error::OptionsError`] if
-    /// a filter of the chain doesn't support flushing.
+    /// Returns a [`Failure`] with the same errors as [`Self::process`], and
+    /// [`crate::Error::OptionsError`] if a filter of the chain doesn't support flushing,
+    /// together with the input consumed and the output produced by the call before the error
+    /// was detected.
     pub fn process_with_status(
         &mut self,
         input: &[u8],
         output: &mut [u8],
         action: Action,
-    ) -> Result<Progress> {
+    ) -> std::result::Result<Progress, Failure> {
         if !matches!(action, Action::Run | Action::SyncFlush | Action::Finish) {
-            return Err(Error::ProgError);
+            return Err(Failure::without_progress(Error::ProgError));
         }
 
         let Some(mut stream) = self.stream.take() else {
-            return Err(Error::ProgError);
+            return Err(Failure::without_progress(Error::ProgError));
         };
 
         // Always replace the input window: `input` is only borrowed for this call, so a pointer
@@ -112,9 +115,13 @@ impl RawEncoder {
         let completed = match result {
             Ok(()) => false,
             Err(Error::StreamEnd) => true,
-            Err(err) => {
+            Err(error) => {
                 self.stream = Some(stream);
-                return Err(err);
+                return Err(Failure {
+                    error,
+                    bytes_read,
+                    bytes_written,
+                });
             }
         };
 

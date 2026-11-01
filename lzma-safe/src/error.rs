@@ -64,6 +64,51 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
+/// Error of a failed `process_with_status` call of an encoder or decoder, such as
+/// [`crate::Encoder::process_with_status`] or [`crate::Decoder::process_with_status`], with
+/// the progress the call made before liblzma detected the error.
+///
+/// liblzma may consume input and produce output in the same call that fails, e.g. decode the
+/// data that precedes corrupt input or a complete Stream followed by invalid data, or write
+/// the Stream Header before the options of the first Block turn out to be unsupported.
+/// Upstream `xz` writes that output before reporting the error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Failure {
+    /// Error reported by liblzma.
+    pub error: Error,
+
+    /// Number of input bytes consumed by the call before the error.
+    pub bytes_read: usize,
+
+    /// Number of output bytes produced by the call before the error.
+    pub bytes_written: usize,
+}
+
+impl Failure {
+    /// Returns the failure of a call that fails with `error` before making any progress.
+    pub(crate) const fn without_progress(error: Error) -> Self {
+        Self {
+            error,
+            bytes_read: 0,
+            bytes_written: 0,
+        }
+    }
+}
+
+impl fmt::Display for Failure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.error.fmt(f)
+    }
+}
+
+impl std::error::Error for Failure {}
+
+impl From<Failure> for Error {
+    fn from(failure: Failure) -> Self {
+        failure.error
+    }
+}
+
 impl From<liblzma_sys::lzma_ret> for Error {
     fn from(ret: liblzma_sys::lzma_ret) -> Error {
         match ret {
