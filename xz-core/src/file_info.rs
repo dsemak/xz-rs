@@ -311,12 +311,18 @@ fn checked_index_len(index_size: u64) -> Result<usize> {
     usize::try_from(index_size).map_err(|_| Error::Backend(BackendError::MemError))
 }
 
-/// Decode the Index field `index_buf`, whose decoded form may use up to `memlimit` bytes.
-fn decode_index(index_buf: &[u8], memlimit: u64) -> Result<Index> {
-    let mut required = memlimit;
+/// Decode the Index field `index_buf` when the Indexes decoded before it already use
+/// `memused` bytes of `memlimit`.
+///
+/// Like liblzma's file info decoder, the limit applies to all the Indexes together, and the
+/// memory needed is reported for all of them.
+fn decode_index(index_buf: &[u8], memlimit: u64, memused: u64) -> Result<Index> {
+    // The subtraction cannot saturate: the Indexes decoded so far fitted in the limit
+    // separately, and combining them never uses more memory than they did.
+    let mut required = memlimit.saturating_sub(memused);
     Index::decode_xz_index_field(index_buf, &mut required).map_err(|err| match err {
         BackendError::MemLimitError => Error::MemlimitExceeded {
-            required,
+            required: memused.saturating_add(required),
             limit: memlimit,
         },
         // The Index field is decoded from a buffer of its exact size, so needing more input
@@ -328,11 +334,15 @@ fn decode_index(index_buf: &[u8], memlimit: u64) -> Result<Index> {
 
 /// Parse a single XZ Stream by reading the Stream Footer, Index field, and Stream Header.
 ///
+/// `memused` is the memory used by the Indexes of the Streams that follow it, which counts
+/// towards `memlimit` as well.
+///
 /// Returns the decoded [`Index`] and the Stream start offset.
 fn parse_stream_from_end<R: Read + Seek>(
     reader: &mut R,
     footer_end: u64,
     memlimit: u64,
+    memused: u64,
 ) -> Result<(Index, u64)> {
     if footer_end < MIN_STREAM_SIZE {
         return Err(corrupt());
@@ -357,7 +367,7 @@ fn parse_stream_from_end<R: Read + Seek>(
     let mut index_buf = vec![0u8; index_len];
     read_exact_at(reader, index_start, &mut index_buf)?;
 
-    let mut index = decode_index(&index_buf, memlimit)?;
+    let mut index = decode_index(&index_buf, memlimit, memused)?;
     index
         .set_stream_flags_from_footer(&footer)
         .map_err(hide_format_error)?;
@@ -396,7 +406,8 @@ fn parse_stream_from_end<R: Read + Seek>(
 ///   the Magic Bytes of an XZ Stream Header
 /// - [`Error::Backend`] with [`BackendError::DataError`] if the file is corrupt, or with
 ///   [`BackendError::BufError`] if it ends earlier than its structure says
-/// - [`Error::MemlimitExceeded`] if decoding an Index needs more memory than `memlimit`
+/// - [`Error::MemlimitExceeded`] if the Indexes of all Streams together need more memory
+///   than `memlimit`
 /// - [`Error::Read`] if reading fails, or [`Error::Io`] if seeking fails
 pub fn extract_file_info<R: Read + Seek>(
     reader: &mut R,
@@ -424,7 +435,9 @@ pub fn extract_file_info<R: Read + Seek>(
         // Stream Padding consists of 0x00 bytes and its size is a multiple of four bytes.
         let (footer_end, padding) = consume_stream_padding(reader, pos)?;
 
-        let (mut index, stream_start) = parse_stream_from_end(reader, footer_end, memlimit_value)?;
+        let memused = combined.as_ref().map_or(0, Index::memused);
+        let (mut index, stream_start) =
+            parse_stream_from_end(reader, footer_end, memlimit_value, memused)?;
         index.set_stream_padding(padding).map_err(Error::Backend)?;
 
         // Like upstream, the Streams parsed so far are appended to the Index of the earlier
@@ -824,6 +837,44 @@ mod tests {
             "{:?}",
             result.err()
         );
+    }
+
+    /// Test that the memory usage limit applies to the Indexes of all Streams together, like
+    /// in liblzma's file info decoder, rather than to each of them separately.
+    #[test]
+    fn test_extract_file_info_memlimit_of_all_streams() {
+        const STREAMS: usize = 100;
+
+        let stream = compress_to_xz(b"a");
+        let one = extract_file_info(&mut Cursor::new(&stream), None).unwrap();
+        let file = stream.repeat(STREAMS);
+        let all = extract_file_info(&mut Cursor::new(&file), None).unwrap();
+        let one_memused = one.index.memused();
+        let two = extract_file_info(&mut Cursor::new(stream.repeat(2)), None).unwrap();
+        let two_memused = two.index.memused();
+        let all_memused = all.index.memused();
+        assert!(all_memused > 2 * one_memused);
+
+        // Each Index fits in this limit, and so do the last two together, but adding the
+        // third one doesn't. The memory needed is that of the two combined Indexes plus the
+        // third Index, as liblzma reports it.
+        let limit = 2 * one_memused;
+        assert!(two_memused + one_memused > limit);
+        let result = extract_file_info(&mut Cursor::new(&file), NonZeroU64::new(limit));
+        assert!(
+            matches!(
+                result,
+                Err(Error::MemlimitExceeded { required, limit: l })
+                    if l == limit && required == two_memused + one_memused
+            ),
+            "{:?}",
+            result.err()
+        );
+
+        // The Indexes decoded so far never use more than the combined Index of the file.
+        let limit = NonZeroU64::new(all_memused + one_memused);
+        let info = extract_file_info(&mut Cursor::new(&file), limit).unwrap();
+        assert_eq!(info.stream_count(), STREAMS as u64);
     }
 
     /// Test that the Indexes of many concatenated Streams are combined in linear time and in

@@ -76,6 +76,12 @@ impl Index {
         ffi::lzma_index_checks(self)
     }
 
+    /// Return the approximate amount of memory in bytes that the index uses, as liblzma
+    /// accounts for it when checking a memory usage limit.
+    pub fn memused(&self) -> u64 {
+        ffi::lzma_index_memused(self)
+    }
+
     /// Decode an XZ Index field (as stored in the Stream) into an [`Index`].
     ///
     /// If decoding fails with [`Error::MemLimitError`], `memlimit` is set to the amount of
@@ -778,6 +784,15 @@ mod tests {
         let mut left = unsafe { Index::from_raw(raw, Some(LzmaAllocator::default())) }.unwrap();
         left.append(build_index(&[1])).unwrap();
         assert_eq!(left.stream_count(), 2);
+    }
+
+    /// Test that `Index::memused()` accounts for every Stream and every group of Blocks.
+    #[test]
+    fn memused_matches_memusage_of_counts() {
+        let index = build_index(&[1, 0, 600]);
+        // SAFETY: `lzma_index_memusage` only does arithmetic on its arguments.
+        let expected = unsafe { liblzma_sys::lzma_index_memusage(3, 601) };
+        assert_eq!(index.memused(), expected);
     }
 
     /// Test that an Index decoded with a custom allocator is freed through it.

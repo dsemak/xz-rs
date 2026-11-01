@@ -359,6 +359,12 @@ pub(crate) fn lzma_index_uncompressed_size(index: &Index) -> u64 {
     unsafe { liblzma_sys::lzma_index_uncompressed_size(index.as_ptr()) }
 }
 
+/// Returns the approximate memory usage of the given `Index` in bytes.
+pub(crate) fn lzma_index_memused(index: &Index) -> u64 {
+    // SAFETY: The index pointer is valid and owned by the caller.
+    unsafe { liblzma_sys::lzma_index_memused(index.as_ptr()) }
+}
+
 /// Returns a bitmask of integrity checks found in the given `Index`.
 pub(crate) fn lzma_index_checks(index: &Index) -> u32 {
     // SAFETY: The index pointer is valid and owned by the caller.

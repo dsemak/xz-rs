@@ -646,3 +646,42 @@ add_test!(
         assert_eq!(stdout, file.repeat(3));
     }
 );
+
+// Like upstream, the memory usage limit applies to the Indexes of all Streams together, so
+// a file of many Streams can need more memory than the limit although each of its Indexes
+// fits in it.
+add_test!(list_applies_memlimit_to_indexes_of_all_streams, async {
+    let stream = Vector::bundled("good-1-check-crc64.xz");
+    let streams = stream.data().repeat(100);
+    let mut fixture = Fixture::with_files(&["one.xz", "many.xz"], &[stream.data(), &streams]);
+
+    let (code, stdout, stderr) = run_list(&mut fixture, &["-l", "-M10KiB"], &["one.xz"]).await;
+    assert_eq!(code, Some(0), "{stderr}");
+    assert!(stdout.ends_with("  CRC64   one.xz\n"), "{stdout}");
+
+    let diagnostics = "xz: many.xz: Memory usage limit reached\n\
+        xz: 1 MiB of memory is required. The limit is 10240 B.\n";
+    for (options, expected) in [
+        (&["-l", "-M10KiB"][..], ""),
+        (&["-lvv", "-M10KiB"], "many.xz (1/1)\n"),
+        (
+            &["--robot", "-l", "-M10KiB"],
+            "totals\t0\t0\t0\t0\t---\tNone\t0\t0\n",
+        ),
+    ] {
+        let (code, stdout, stderr) = run_list(&mut fixture, options, &["many.xz"]).await;
+        assert_eq!(code, Some(1), "{options:?}");
+        assert_eq!(stdout, expected, "{options:?}");
+        assert_eq!(stderr, diagnostics, "{options:?}");
+    }
+
+    let (code, stdout, stderr) = run_list(&mut fixture, &["-l", "-M1MiB"], &["many.xz"]).await;
+    assert_eq!(code, Some(0), "{stderr}");
+    assert_eq!(
+        stdout,
+        concat!(
+            "Strms  Blocks   Compressed Uncompressed  Ratio  Check   Filename\n",
+            "  100     100       7200 B       1300 B  5.538  CRC64   many.xz\n",
+        )
+    );
+});
