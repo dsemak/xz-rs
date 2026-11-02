@@ -207,6 +207,12 @@ impl Drop for Index {
     }
 }
 
+// SAFETY: Index exclusively owns its `lzma_index`, which is plain heap data that liblzma
+// doesn't tie to the thread that created it, and its allocator, whose Rust allocator is
+// `Send + Sync`. Sync is deliberately not implemented: nothing needs shared access to an
+// index from several threads.
+unsafe impl Send for Index {}
+
 impl<'a> IntoIterator for &'a Index {
     type Item = IndexEntry;
     type IntoIter = IndexIterator<'a>;
@@ -812,6 +818,28 @@ mod tests {
         assert!(index.allocator.is_some());
 
         drop(index);
+        let allocs = counter.allocs.load(Ordering::Relaxed);
+        assert!(allocs > 0);
+        assert_eq!(counter.frees.load(Ordering::Relaxed), allocs);
+    }
+
+    /// Test that an Index with a custom allocator can be used and freed on another thread.
+    #[test]
+    fn index_is_send() {
+        let encoded = build_index(&[3]).encode_xz_index_field().unwrap();
+
+        let counter = Arc::new(CountingAllocator::default());
+        let allocator: Arc<dyn Allocator> = counter.clone();
+        let context = LzmaAllocator::from_allocator(allocator);
+
+        let mut memlimit = u64::MAX;
+        let (index, _) =
+            ffi::decode_xz_index_field(&mut memlimit, &encoded, Some(&context)).unwrap();
+        let block_count = std::thread::spawn(move || index.block_count())
+            .join()
+            .unwrap();
+        assert_eq!(block_count, 3);
+
         let allocs = counter.allocs.load(Ordering::Relaxed);
         assert!(allocs > 0);
         assert_eq!(counter.frees.load(Ordering::Relaxed), allocs);

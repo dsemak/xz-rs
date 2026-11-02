@@ -467,6 +467,13 @@ mod tests {
 
     use super::*;
 
+    /// Test that a `FileInfo` can be sent to another thread.
+    #[test]
+    fn file_info_is_send() {
+        fn assert_send<T: Send>() {}
+        assert_send::<FileInfo>();
+    }
+
     /// Test basic file info extraction.
     #[test]
     fn test_extract_file_info_basic() {

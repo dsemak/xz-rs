@@ -1,9 +1,10 @@
 //! Thin wrappers around the `liblzma` FFI calls used by the safe API.
 
+use std::os::raw::c_void;
 use std::ptr;
 
 use crate::error::{result_from_lzma_ret, Result};
-use crate::stream::{BlockHeader, StreamFlags};
+use crate::stream::{Allocator, BlockHeader, StdAllocator, StreamFlags};
 use crate::{decoder, encoder, Action, Error, Index, IndexIterMode, IndexIterator, Stream};
 
 /// Call `lzma_code` with a safe return type.
@@ -203,19 +204,18 @@ pub(crate) fn lzma_lzma1_properties_decode(
         options: ptr::null_mut(),
     };
     // SAFETY: `filter` names the LZMA1 filter and `props` is valid for reads of its length.
-    // The options are allocated with the default allocator.
+    // The options are allocated with `OWNED_ALLOCATOR`.
     let ret = unsafe {
         liblzma_sys::lzma_properties_decode(
             ptr::from_mut(&mut filter),
-            ptr::null(),
+            ptr::from_ref(&OWNED_ALLOCATOR),
             props.as_ptr(),
             props.len(),
         )
     };
     result_from_lzma_ret(ret, ())?;
     // SAFETY: On success, liblzma has set the options to an `lzma_options_lzma` allocated with
-    // the default allocator, which is `malloc`, so it is freed with `free` like upstream
-    // `lzmainfo` does (see `take_allocated_string`).
+    // `OWNED_ALLOCATOR` that nothing else frees.
     let properties = unsafe {
         let options = filter.options.cast::<liblzma_sys::lzma_options_lzma>();
         let properties = decoder::Lzma1Properties {
@@ -224,7 +224,7 @@ pub(crate) fn lzma_lzma1_properties_decode(
             lp: (*options).lp,
             pb: (*options).pb,
         };
-        libc::free(filter.options);
+        owned_free(ptr::null_mut(), filter.options);
         properties
     };
     Ok(properties)
@@ -593,7 +593,70 @@ const LZMA_STR_DECODER: u32 = 0x20;
 /// command line options.
 const LZMA_STR_GETOPT_LONG: u32 = 0x40;
 
-/// A filter chain array for liblzma to fill in, whose filter options are freed on drop.
+/// The allocator passed to liblzma for the memory that liblzma hands over to this crate to
+/// free: decoded filter options and the strings of the `lzma_str_*` functions.
+///
+/// liblzma's default allocator is the `malloc` of the C runtime that liblzma is linked with,
+/// which on Windows isn't necessarily the C runtime of this crate when liblzma is a system
+/// DLL, so this crate couldn't safely free that memory itself. With this allocator, liblzma
+/// allocates the memory with `StdAllocator`, and this crate frees it with `owned_free`.
+///
+/// It is a `const` rather than a `static` because `lzma_allocator` holds a raw pointer and
+/// so isn't `Sync`; that is fine since liblzma uses the allocator only during the call it
+/// is passed to and doesn't keep the pointer afterwards.
+const OWNED_ALLOCATOR: liblzma_sys::lzma_allocator = liblzma_sys::lzma_allocator {
+    alloc: Some(owned_alloc),
+    free: Some(owned_free),
+    opaque: ptr::null_mut(),
+};
+
+#[cfg(test)]
+thread_local! {
+    /// The numbers of the blocks that `owned_alloc` has allocated and that `owned_free` has
+    /// freed on this thread.
+    static OWNED_ALLOCATIONS: std::cell::Cell<(usize, usize)> =
+        const { std::cell::Cell::new((0, 0)) };
+}
+
+/// Count an allocation (`alloc` is true) or a free of the non-NULL `block` in
+/// `OWNED_ALLOCATIONS`.
+#[cfg(test)]
+fn record_owned_block(block: *mut c_void, alloc: bool) {
+    if !block.is_null() {
+        OWNED_ALLOCATIONS.with(|counts| {
+            let (allocs, frees) = counts.get();
+            counts.set(if alloc {
+                (allocs + 1, frees)
+            } else {
+                (allocs, frees + 1)
+            });
+        });
+    }
+}
+
+/// The `alloc` function of `OWNED_ALLOCATOR`.
+extern "C" fn owned_alloc(_opaque: *mut c_void, nmemb: usize, size: usize) -> *mut c_void {
+    let block = StdAllocator.alloc(nmemb, size);
+    #[cfg(test)]
+    record_owned_block(block, true);
+    block
+}
+
+/// The `free` function of `OWNED_ALLOCATOR`.
+///
+/// # Safety
+///
+/// `block` must be NULL or a pointer returned by `owned_alloc` that hasn't been freed yet.
+unsafe extern "C" fn owned_free(_opaque: *mut c_void, block: *mut c_void) {
+    #[cfg(test)]
+    record_owned_block(block, false);
+    // SAFETY: The caller guarantees that `block` is NULL or was allocated by `owned_alloc`,
+    // which allocates with `StdAllocator`.
+    unsafe { StdAllocator.free(block) };
+}
+
+/// A filter chain array for liblzma to fill in with filter options allocated with
+/// `OWNED_ALLOCATOR`, which are freed on drop.
 struct DecodedFilters([liblzma_sys::lzma_filter; liblzma_sys::LZMA_FILTERS_MAX as usize + 1]);
 
 impl DecodedFilters {
@@ -620,9 +683,11 @@ impl DecodedFilters {
 impl Drop for DecodedFilters {
     fn drop(&mut self) {
         // SAFETY: The array is terminated by `LZMA_VLI_UNKNOWN`, and the options of the
-        // filters before it are either NULL or were allocated by liblzma with the default
-        // allocator, which `lzma_filters_free` uses when given NULL.
-        unsafe { liblzma_sys::lzma_filters_free(self.0.as_mut_ptr(), ptr::null()) };
+        // filters before it are either NULL or were allocated by liblzma with
+        // `OWNED_ALLOCATOR`.
+        unsafe {
+            liblzma_sys::lzma_filters_free(self.0.as_mut_ptr(), ptr::from_ref(&OWNED_ALLOCATOR));
+        };
     }
 }
 
@@ -655,11 +720,11 @@ pub(crate) fn lzma_block_header_decode(
 
     // SAFETY: `block` is initialized and its filter array has room for
     // `LZMA_FILTERS_MAX + 1` filters. `input` holds at least `header_size` bytes, which is
-    // how many liblzma reads. The filter options are allocated with the default allocator.
+    // how many liblzma reads. The filter options are allocated with `OWNED_ALLOCATOR`.
     let ret = unsafe {
         liblzma_sys::lzma_block_header_decode(
             ptr::from_mut(&mut block),
-            ptr::null(),
+            ptr::from_ref(&OWNED_ALLOCATOR),
             input.as_ptr(),
         )
     };
@@ -687,12 +752,12 @@ pub(crate) fn lzma_block_header_decode(
             ptr::from_mut(&mut chain),
             filters.0.as_ptr(),
             LZMA_STR_DECODER | LZMA_STR_GETOPT_LONG,
-            ptr::null(),
+            ptr::from_ref(&OWNED_ALLOCATOR),
         )
     };
     result_from_lzma_ret(ret, ())?;
-    // SAFETY: On success, liblzma has set `chain` to a string allocated with the default
-    // allocator.
+    // SAFETY: On success, liblzma has set `chain` to a string allocated with
+    // `OWNED_ALLOCATOR`.
     let filter_chain = unsafe { take_allocated_string(chain) };
 
     Ok(BlockHeader {
@@ -706,25 +771,21 @@ pub(crate) fn lzma_block_header_decode(
     })
 }
 
-/// Copies a NUL-terminated string that liblzma has allocated with the default allocator and
-/// frees it.
-///
-/// The default allocator is `malloc`, so the string is freed with `free`, as upstream `xz`
-/// does. Like the allocator of this crate, this relies on liblzma using the same C runtime as
-/// the `libc` crate.
+/// Copies a NUL-terminated string that liblzma has allocated with `OWNED_ALLOCATOR` and frees
+/// it.
 ///
 /// # Safety
 ///
 /// `string` must be a non-NULL pointer to a NUL-terminated string allocated by liblzma with
-/// the default allocator, which must not be used afterwards.
+/// `OWNED_ALLOCATOR`, which must not be used afterwards.
 unsafe fn take_allocated_string(string: *mut std::os::raw::c_char) -> String {
     // SAFETY: The caller guarantees that `string` is a valid NUL-terminated string allocated
-    // with `malloc` that nothing else frees.
+    // with `OWNED_ALLOCATOR` that nothing else frees.
     unsafe {
         let copy = std::ffi::CStr::from_ptr(string)
             .to_string_lossy()
             .into_owned();
-        libc::free(string.cast());
+        owned_free(ptr::null_mut(), string.cast());
         copy
     }
 }
@@ -754,14 +815,14 @@ pub(crate) fn lzma_str_to_filters(
     let mut error_pos: std::os::raw::c_int = 0;
     // SAFETY: `input` is NUL-terminated, `error_pos` is a valid out-pointer and `filters` has
     // room for `LZMA_FILTERS_MAX + 1` filters. On success, liblzma allocates the filter
-    // options with the default allocator, which `DecodedFilters` frees on drop.
+    // options with `OWNED_ALLOCATOR`, which `DecodedFilters` frees on drop.
     let message = unsafe {
         liblzma_sys::lzma_str_to_filters(
             input.as_ptr(),
             ptr::from_mut(&mut error_pos),
             filters.0.as_mut_ptr(),
             flags,
-            ptr::null(),
+            ptr::from_ref(&OWNED_ALLOCATOR),
         )
     };
     let position = usize::try_from(error_pos).unwrap_or(0);
@@ -795,12 +856,12 @@ pub(crate) fn lzma_str_list_encoder_filters() -> Result<String> {
             ptr::from_mut(&mut list),
             LZMA_VLI_UNKNOWN,
             LZMA_STR_ENCODER,
-            ptr::null(),
+            ptr::from_ref(&OWNED_ALLOCATOR),
         )
     };
     result_from_lzma_ret(ret, ())?;
-    // SAFETY: On success, liblzma has set `list` to a string allocated with the default
-    // allocator.
+    // SAFETY: On success, liblzma has set `list` to a string allocated with
+    // `OWNED_ALLOCATOR`.
     Ok(unsafe { take_allocated_string(list) })
 }
 
@@ -817,12 +878,12 @@ pub(crate) fn lzma_str_from_encoder_filters(
             ptr::from_mut(&mut chain),
             filters.as_ptr(),
             LZMA_STR_ENCODER | LZMA_STR_GETOPT_LONG,
-            ptr::null(),
+            ptr::from_ref(&OWNED_ALLOCATOR),
         )
     };
     result_from_lzma_ret(ret, ())?;
-    // SAFETY: On success, liblzma has set `chain` to a string allocated with the default
-    // allocator.
+    // SAFETY: On success, liblzma has set `chain` to a string allocated with
+    // `OWNED_ALLOCATOR`.
     Ok(unsafe { take_allocated_string(chain) })
 }
 
@@ -860,4 +921,78 @@ pub(crate) fn lzma_physmem() -> u64 {
 pub(crate) fn lzma_cputhreads() -> u32 {
     // SAFETY: `lzma_cputhreads` takes no arguments and has no preconditions.
     unsafe { liblzma_sys::lzma_cputhreads() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Runs `f` and asserts that liblzma has allocated memory with `OWNED_ALLOCATOR` while it
+    /// ran, all of which has been freed by the time it returned.
+    fn assert_owned_allocations_freed<T>(f: impl FnOnce() -> T) -> T {
+        let (allocs_before, frees_before) = OWNED_ALLOCATIONS.with(std::cell::Cell::get);
+        let value = f();
+        let (allocs_after, frees_after) = OWNED_ALLOCATIONS.with(std::cell::Cell::get);
+        let allocs = allocs_after - allocs_before;
+        assert!(allocs > 0, "liblzma didn't allocate with OWNED_ALLOCATOR");
+        assert_eq!(frees_after - frees_before, allocs);
+        value
+    }
+
+    /// Test that the LZMA1 options decoded from properties are allocated and freed with
+    /// `OWNED_ALLOCATOR`.
+    #[test]
+    fn lzma1_properties_decode_uses_owned_allocator() {
+        let props = [0x5D, 0x00, 0x00, 0x80, 0x00];
+        let properties = assert_owned_allocations_freed(|| lzma_lzma1_properties_decode(&props));
+        let properties = properties.unwrap();
+        assert_eq!(properties.dict_size, 8 << 20);
+        assert_eq!((properties.lc, properties.lp, properties.pb), (3, 0, 2));
+    }
+
+    /// Test that the filter options and the filter chain string of a decoded Block Header are
+    /// allocated and freed with `OWNED_ALLOCATOR`.
+    #[test]
+    fn block_header_decode_uses_owned_allocator() {
+        // One LZMA2 filter with an 8 MiB dictionary and no size fields.
+        let mut header = vec![0x02, 0x00, 0x21, 0x01, 0x16, 0x00, 0x00, 0x00];
+        // SAFETY: `header` is valid for reads of `header.len()` bytes.
+        let crc = unsafe { liblzma_sys::lzma_crc32(header.as_ptr(), header.len(), 0) };
+        header.extend_from_slice(&crc.to_le_bytes());
+
+        let block = assert_owned_allocations_freed(|| lzma_block_header_decode(&header, 0, 112));
+        let block = block.unwrap();
+        assert_eq!(block.header_size, 12);
+        assert_eq!(block.compressed_size, 100);
+        assert_eq!(block.filter_chain, "--lzma2=dict=8MiB");
+    }
+
+    /// Test that the filter options parsed from a string are allocated and freed with
+    /// `OWNED_ALLOCATOR`, also when liblzma rejects a later part of the string.
+    #[test]
+    fn str_to_filters_uses_owned_allocator() {
+        let chain = c"x86 lzma2:preset=1";
+        let filters = assert_owned_allocations_freed(|| lzma_str_to_filters(chain, false));
+        assert_eq!(filters.unwrap().len(), 2);
+
+        let chain = c"delta:dist=2 lzma2:foo=1";
+        let error = assert_owned_allocations_freed(|| lzma_str_to_filters(chain, false));
+        assert!(error.is_err());
+    }
+
+    /// Test that the strings of `lzma_str_list_filters` and `lzma_str_from_filters` are
+    /// allocated and freed with `OWNED_ALLOCATOR`.
+    #[test]
+    fn str_functions_use_owned_allocator() {
+        let help = assert_owned_allocations_freed(lzma_str_list_encoder_filters).unwrap();
+        assert!(help.lines().any(|line| line.starts_with("lzma2:")));
+
+        let filters = encoder::options::prepare_filters(&[encoder::options::FilterConfig {
+            filter_type: encoder::options::FilterType::Lzma2,
+            options: None,
+        }]);
+        let chain =
+            assert_owned_allocations_freed(|| lzma_str_from_encoder_filters(&filters)).unwrap();
+        assert!(chain.starts_with("--lzma2="));
+    }
 }

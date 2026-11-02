@@ -383,26 +383,24 @@ impl Default for DeltaOptions {
 }
 
 /// Keeps allocated filter options alive for the duration of an FFI call.
-pub enum OwnedFilterOptions {
+pub(crate) enum OwnedFilterOptions {
     /// LZMA1/2 options and optional preset dictionary.
     Lzma {
         opts: Box<liblzma_sys::lzma_options_lzma>,
-        dict: Option<Box<[u8]>>,
+        _dict: Option<Box<[u8]>>,
     },
     /// BCJ filter options.
     Bcj(Box<liblzma_sys::lzma_options_bcj>),
     /// Delta filter options.
     Delta(Box<liblzma_sys::lzma_options_delta>),
-    /// No options (for filters that do not require them).
-    None,
 }
 
 /// Prepared filter chain plus the owned option storage.
-pub struct RawFilters {
+pub(crate) struct RawFilters {
     /// The filter chain as expected by liblzma (terminated by `LZMA_VLI_UNKNOWN`).
-    pub filters: Vec<liblzma_sys::lzma_filter>,
+    pub(crate) filters: Vec<liblzma_sys::lzma_filter>,
     /// Owned option buffers to ensure pointers remain valid.
-    pub owned: Vec<OwnedFilterOptions>,
+    _owned: Vec<OwnedFilterOptions>,
 }
 
 impl RawFilters {
@@ -411,7 +409,7 @@ impl RawFilters {
     /// # Safety
     ///
     /// Pointer is valid while `self` is alive.
-    pub fn as_ptr(&self) -> *const liblzma_sys::lzma_filter {
+    pub(crate) fn as_ptr(&self) -> *const liblzma_sys::lzma_filter {
         if self.filters.is_empty() {
             std::ptr::null()
         } else {
@@ -452,7 +450,10 @@ pub fn raw_decoder_memusage(configs: &[FilterConfig]) -> Option<u64> {
 }
 
 /// Prepares a single-filter raw LZMA1 chain using already-validated encoder options.
-pub fn prepare_lzma1_filters(options: &super::Lzma1Options, filter_type: FilterType) -> RawFilters {
+pub(crate) fn prepare_lzma1_filters(
+    options: &super::Lzma1Options,
+    filter_type: FilterType,
+) -> RawFilters {
     debug_assert!(matches!(
         filter_type,
         FilterType::Lzma1 | FilterType::Lzma1Ext
@@ -469,7 +470,7 @@ pub fn prepare_lzma1_filters(options: &super::Lzma1Options, filter_type: FilterT
                 options: std::ptr::null_mut(),
             },
         ],
-        owned: vec![owned],
+        _owned: vec![owned],
     }
 }
 
@@ -551,7 +552,7 @@ fn create_lzma_filter(
 
     let owned = OwnedFilterOptions::Lzma {
         opts,
-        dict: dict_owned,
+        _dict: dict_owned,
     };
 
     // Get pointer to the options struct.
@@ -727,5 +728,8 @@ pub(crate) fn prepare_filters(configs: &[FilterConfig]) -> RawFilters {
         options: std::ptr::null_mut(),
     });
 
-    RawFilters { filters, owned }
+    RawFilters {
+        filters,
+        _owned: owned,
+    }
 }

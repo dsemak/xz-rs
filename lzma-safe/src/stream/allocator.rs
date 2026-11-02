@@ -133,13 +133,6 @@ impl Clone for LzmaAllocator {
     }
 }
 
-impl Drop for LzmaAllocator {
-    fn drop(&mut self) {
-        // The boxed allocator anchor and shared Arc will be dropped automatically,
-        // which is safe since we control the lifetime
-    }
-}
-
 /// C-compatible allocation wrapper for liblzma.
 extern "C" fn c_alloc_wrapper(opaque: *mut c_void, nmemb: usize, size: usize) -> *mut c_void {
     if opaque.is_null() {

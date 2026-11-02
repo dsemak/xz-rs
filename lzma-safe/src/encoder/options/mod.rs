@@ -6,13 +6,12 @@ mod lzma1;
 mod present;
 
 pub use check::IntegrityCheck;
-pub(crate) use filter::prepare_filters;
 pub use filter::{
     encoder_filters_help, encoder_filters_string, mt_block_size, parse_filter_chain,
-    prepare_lzma1_filters, raw_decoder_memusage, raw_encoder_memusage, BcjOptions, DeltaOptions,
-    FilterChainError, FilterConfig, FilterOptions, FilterType, LzmaOptions, OwnedFilterOptions,
-    RawFilters,
+    raw_decoder_memusage, raw_encoder_memusage, BcjOptions, DeltaOptions, FilterChainError,
+    FilterConfig, FilterOptions, FilterType, LzmaOptions,
 };
+pub(crate) use filter::{prepare_filters, prepare_lzma1_filters, RawFilters};
 pub use lzma1::{Lzma1Options, MatchFinder, Mode};
 pub use present::Compression;
 
