@@ -6,6 +6,8 @@
 //! figures include. Without it the encoder needs less memory than upstream's
 //! and xz picks a different number of threads at the memory limit.
 
+#![cfg(all(target_vendor = "apple", target_pointer_width = "64"))]
+
 use lzma_safe::encoder::options::{Compression, IntegrityCheck};
 use lzma_safe::encoder::Options;
 use lzma_safe::Version;
@@ -14,7 +16,6 @@ use lzma_safe::Version;
 /// (Homebrew), whose structures have the same layout on every 64-bit Apple
 /// target. A system liblzma of another version found by pkg-config may
 /// allocate differently, so the figures are only checked against 5.8.4.
-#[cfg(all(target_vendor = "apple", target_pointer_width = "64"))]
 #[test]
 fn mt_encoder_memusage_matches_upstream() {
     if Version::number() != 50_080_042 {
