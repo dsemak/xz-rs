@@ -26,7 +26,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::config::{DecompressionOutcome, StreamSummary};
 use crate::error::{Error, Result};
-use crate::io::read_retrying_async;
+use crate::io::{read_retrying_async, FillingReader};
 use crate::options::{CompressionOptions, DecompressionOptions};
 
 use super::decode::{passthrough_async, probe_async, DecoderSession, PrefixedAsyncReader};
@@ -156,7 +156,7 @@ fn decompression_coder(
         format?;
         decompress_stream(
             &mut session,
-            input,
+            &mut FillingReader::new(input),
             output,
             &options,
             &mut StreamSummary::default(),

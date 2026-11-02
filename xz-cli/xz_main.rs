@@ -1,6 +1,5 @@
 //! Program of `xz` and of the programs that are `xz` under another name, like `unxz`.
 
-use std::path::Path;
 use std::process;
 
 use crate::config::{CliConfig, OperationMode};
@@ -10,13 +9,12 @@ use crate::error::{
 };
 use crate::io::write_stdout;
 use crate::operations::check_compression_settings;
-use crate::process::{run_cli_printing, ListedFiles};
+use crate::process::run_cli_printing;
 use crate::signals::{
     create_abort_pipe, exit_if_signaled, install_progress_signal_handlers, install_signal_handlers,
     install_stop_handler, restore_default_sigpipe,
 };
 use crate::terminal::check_compressed_output;
-use crate::utils::argfiles::{NameList, Names};
 use crate::utils::nonprint::init_locale;
 use crate::utils::numeric::use_c_numeric_locale;
 use crate::utils::progname::progname;
@@ -83,10 +81,6 @@ pub fn xz_main(invocation: Invocation) {
         process::exit(1);
     }
 
-    // Like upstream, an error in reading the list is reported after the files named on the
-    // command line and the names read before it are processed.
-    let listed = file_list.map(read_name_list);
-
     // Like upstream, signals that abort the operation and `SIGTSTP` are not handled in --list
     // mode, which creates no files, so a closed pipe on stdout terminates xz.
     if config.mode == OperationMode::List {
@@ -98,8 +92,10 @@ pub fn xz_main(invocation: Invocation) {
         exit_without_signal_handlers(program, config.quiet);
     }
 
-    // Like upstream, the diagnostics are printed while the files are processed.
-    let report = run_cli_printing(&files, listed, &config, program);
+    // Like upstream, the diagnostics are printed while the files are processed, and the names
+    // in the list are read one at a time once the files named before them are processed, so
+    // that an error in reading the list is reported after them.
+    let report = run_cli_printing(&files, file_list, &config, program);
     // If a signal aborted the operation, terminate with it now that the output file has been
     // removed and the diagnostics have been printed.
     exit_if_signaled();
@@ -160,12 +156,4 @@ fn exit_with_error(config: &CliConfig, diagnostic: &Diagnostic) -> ! {
         eprintln!("{msg}");
     }
     process::exit(1);
-}
-
-/// Reads the names in the list of input file names `name_list` given with `--files` or
-/// `--files0`.
-fn read_name_list(name_list: NameList) -> ListedFiles {
-    let path = name_list.path().map(Path::to_path_buf);
-    let Names { names, error } = name_list.read();
-    ListedFiles { names, path, error }
 }

@@ -4,7 +4,7 @@ use std::io::{Chain, Cursor, Read, Write};
 
 use crate::config::{DecompressionOutcome, StreamSummary};
 use crate::error::{Error, Result};
-use crate::io::read_retrying;
+use crate::io::{read_retrying, FillingReader};
 use crate::options::{CompressionOptions, DecompressionOptions};
 
 use super::decode::{passthrough_sync, DecoderSession, DecompressionProbe, ReadMode, RunAction};
@@ -272,7 +272,7 @@ pub struct PreparedDecompression<R> {
     options: DecompressionOptions,
     probe: DecompressionProbe,
     /// The input, including the bytes read to detect its format.
-    reader: Chain<Cursor<Vec<u8>>, R>,
+    reader: FillingReader<Chain<Cursor<Vec<u8>>, R>>,
     /// The decoder session, or `None` if the input is passed through unchanged.
     session: Option<DecoderSession>,
 }
@@ -296,7 +296,7 @@ pub fn prepare_decompress<R: Read>(
     options: &DecompressionOptions,
 ) -> Result<PreparedDecompression<R>> {
     let probe = DecompressionProbe::read_sync(&mut reader, options)?;
-    let mut reader = Cursor::new(probe.prefix().to_vec()).chain(reader);
+    let mut reader = FillingReader::new(Cursor::new(probe.prefix().to_vec()).chain(reader));
 
     let session = if probe.is_passthrough() {
         None
@@ -356,7 +356,7 @@ impl<R: Read> PreparedDecompression<R> {
                 &self.options,
                 progress,
             ),
-            None => passthrough_sync(&[], &mut self.reader, &mut writer, progress),
+            None => passthrough_sync(&mut self.reader, &mut writer, progress),
         };
         match result {
             Ok(summary) => Ok(self.probe.build_outcome(summary)),
@@ -378,18 +378,11 @@ impl<R: Read> PreparedDecompression<R> {
 /// Returns the I/O errors of `reader` and the errors of creating the decoder.
 fn read_first_chunk<R: Read>(
     session: &mut DecoderSession,
-    reader: &mut R,
+    reader: &mut FillingReader<R>,
     options: &DecompressionOptions,
 ) -> Result<()> {
     let buffer = session.read_buffer_mut(options, ReadMode::Replace)?;
-    let mut filled = 0;
-    while filled < buffer.len() {
-        let read = read_retrying(reader, &mut buffer[filled..]).map_err(Error::Read)?;
-        if read == 0 {
-            break;
-        }
-        filled += read;
-    }
+    let filled = reader.fill(buffer).map_err(Error::Read)?;
     session.commit_read(options, ReadMode::Replace, filled)
 }
 
@@ -397,12 +390,16 @@ fn read_first_chunk<R: Read>(
 /// the decoded output to `writer` and keeping `progress` up to date with the progress of
 /// `session` (see [`DecoderSession::progress`] and [`ProgressSink`]).
 ///
+/// Like upstream `xz`, each read fills the input buffer of `session` unless the input ends
+/// first, and the output is written in chunks that fill the output buffer of `session`,
+/// except for the last one and the one before an error (see [`DecoderSession::run`]).
+///
 /// # Errors
 ///
 /// Returns the decoder errors and the I/O errors of `reader` and `writer`.
 pub(super) fn decompress_stream<R, W, P>(
     session: &mut DecoderSession,
-    mut reader: R,
+    reader: &mut FillingReader<R>,
     mut writer: W,
     options: &DecompressionOptions,
     progress: &mut P,
@@ -436,7 +433,7 @@ where
             RunAction::Read(mode) => {
                 let read = {
                     let buffer = session.read_buffer_mut(options, mode)?;
-                    read_retrying(&mut reader, buffer).map_err(Error::Read)?
+                    reader.fill(buffer).map_err(Error::Read)?
                 };
                 session.commit_read(options, mode, read)?;
             }
@@ -1223,6 +1220,72 @@ mod tests {
         let options = DecompressionOptions::default();
         let _ = decompress(reader, &mut decompressed, &options).unwrap();
         assert!(decompressed == SAMPLE);
+    }
+
+    /// Writer that records the length of each write.
+    #[derive(Default)]
+    struct WriteRecorder(Vec<usize>);
+
+    impl Write for WriteRecorder {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0.push(buf.len());
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Test that, like upstream, the output is written in chunks that fill the output buffer
+    /// except for the last one, however the reads of the input are split, also across
+    /// concatenated Streams.
+    #[test]
+    fn sync_decompression_writes_full_output_buffers() {
+        const BUFFER_SIZE: usize = 4096;
+
+        let text = pseudo_random_text(50_000);
+        for (mode, format) in MODES {
+            let lzma1 = (format == EncodeFormat::Raw)
+                .then(|| Lzma1Options::from_preset(Compression::Level6).unwrap());
+            let options = CompressionOptions::default()
+                .with_format(format)
+                .with_lzma1_options(lzma1);
+            let mut compressed = Vec::new();
+            compress(text.as_slice(), &mut compressed, &options).unwrap();
+            let mut expected = text.clone();
+            if format == EncodeFormat::Xz {
+                compressed.extend_from_within(..);
+                expected.extend_from_within(..);
+            }
+
+            let size = NonZeroUsize::new(BUFFER_SIZE).unwrap();
+            let options = sample_decompression_options(mode)
+                .with_input_buffer_size(size)
+                .with_output_buffer_size(size);
+            let mut writes = WriteRecorder::default();
+            decompress(SlowReader::new(&compressed, 7), &mut writes, &options).unwrap();
+
+            let (last, full) = writes.0.split_last().unwrap();
+            assert!(full.iter().all(|&len| len == BUFFER_SIZE), "{mode:?}");
+            assert!(*last > 0 && *last <= BUFFER_SIZE, "{mode:?}");
+            assert_eq!(writes.0.iter().sum::<usize>(), expected.len(), "{mode:?}");
+        }
+    }
+
+    /// Test that, like upstream, input passed through unchanged is written in chunks that
+    /// fill the I/O buffer except for the last one, starting with the bytes read to detect
+    /// its format, however the reads of the input are split.
+    #[test]
+    fn sync_passthrough_writes_full_io_buffers() {
+        let input = pseudo_random_text(20_000);
+        let options = DecompressionOptions::default()
+            .with_unknown_input_policy(UnknownInputPolicy::Passthrough);
+        let mut writes = WriteRecorder::default();
+
+        decompress(SlowReader::new(&input, 7), &mut writes, &options).unwrap();
+
+        assert_eq!(writes.0, [8192, 8192, 20_000 - 2 * 8192]);
     }
 
     /// Test summary statistics accuracy

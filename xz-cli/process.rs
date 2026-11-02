@@ -25,6 +25,7 @@ use crate::operations::{
 };
 use crate::signals::{self, AbortOnSignal, BlockedSignals};
 use crate::terminal::check_stdin_processing;
+use crate::utils::argfiles::NameList;
 
 /// Returns `true` if the input path is stdin.
 fn is_stdin_path(input_path: &Path) -> bool {
@@ -75,19 +76,31 @@ impl<'a> Input<'a> {
     }
 }
 
-/// Input file names read from a list given with `--files` or `--files0`.
-#[derive(Debug)]
-pub struct ListedFiles {
-    /// The names in the list, in order. Unlike on the command line, `-` is a file name like
-    /// any other.
-    pub names: Vec<PathBuf>,
-    /// The path of the list, or `None` if it is read from stdin, which then cannot be
-    /// processed as an input.
-    pub path: Option<PathBuf>,
-    /// The error that ended the list before its end, if any, which is reported about the
-    /// list. Like upstream, which reads one name at a time, it is reported after the names
-    /// before it have been processed, unless processing ended early.
-    pub error: Option<Error>,
+/// Calls `process` with each of `inputs` and then with each input named in `list`, if any,
+/// until it returns [`ControlFlow::Break`].
+///
+/// Like upstream, which reads one name at a time, each name is read from the list only once
+/// the inputs before it have been processed.
+///
+/// # Returns
+///
+/// [`ControlFlow::Break`] if `process` has returned it, and otherwise the error that ended
+/// the list before its end, if any, which is to be reported about the list.
+fn for_each_input(
+    inputs: &[Input<'_>],
+    list: Option<&mut NameList>,
+    mut process: impl FnMut(Input<'_>) -> ControlFlow<()>,
+) -> ControlFlow<(), Option<Error>> {
+    for &input in inputs {
+        process(input)?;
+    }
+    for name in list.into_iter().flatten() {
+        match name {
+            Ok(name) => process(Input::listed(&name))?,
+            Err(err) => return ControlFlow::Continue(Some(err)),
+        }
+    }
+    ControlFlow::Continue(None)
 }
 
 /// Processes a single file according to the CLI configuration.
@@ -552,12 +565,11 @@ fn run_operation(
 ///
 /// # Parameters
 ///
-/// * `inputs` - Inputs to list, where stdin is refused (see [`refuse_stdin`])
-/// * `files_total` - Number of files to list, or `None` if some are named in a list given
-///   with `--files` or `--files0`, in which case upstream doesn't count them in advance
-/// * `names_from_stdin` - Whether the names of input files are read from stdin
-/// * `list_error` - The error that ended the list of input file names early, if any, with
-///   the path of the list or `None` for stdin, which is reported after the inputs are listed
+/// * `inputs` - Inputs to list before those named in `list`, where stdin is refused (see
+///   [`refuse_stdin`])
+/// * `list` - List of further input file names given with `--files` or `--files0`, if any,
+///   in which case upstream doesn't count the files in advance. An error that ends it early
+///   is reported about the list after the inputs before it are listed.
 /// * `config` - CLI configuration
 /// * `program` - Program name for error messages
 /// * `report` - Empty report receiving the diagnostics
@@ -571,9 +583,7 @@ fn run_operation(
 /// other error has been reported.
 fn process_list_files(
     inputs: &[Input<'_>],
-    files_total: Option<usize>,
-    names_from_stdin: bool,
-    list_error: Option<(Error, Option<&Path>)>,
+    mut list: Option<&mut NameList>,
     config: &CliConfig,
     program: &str,
     mut report: Report,
@@ -583,6 +593,9 @@ fn process_list_files(
         return report;
     }
 
+    let names_from_stdin = list.as_ref().is_some_and(|list| list.path().is_none());
+    // Like upstream, the files are not counted in advance if a list is given.
+    let files_total = list.is_none().then_some(inputs.len());
     let mut lister = Lister::new(list_output(), config, files_total);
     let mut stdout_error = None;
     let mut record = |err: DiagnosticCause, file: Option<&Path>| {
@@ -593,8 +606,7 @@ fn process_list_files(
         }
     };
 
-    let mut aborted = false;
-    for input in inputs {
+    let flow = for_each_input(inputs, list.as_deref_mut(), |input| {
         if let Err(err) = lister.start_file(input.file()) {
             record(err, input.file());
         }
@@ -612,21 +624,26 @@ fn process_list_files(
         if let Err(err) = result {
             // Like upstream, totals too large to be shown are a fatal error that ends the
             // listing at once.
-            aborted = matches!(err, DiagnosticCause::Error(Error::ListTotalsTooLarge));
+            let fatal = matches!(err, DiagnosticCause::Error(Error::ListTotalsTooLarge));
             record(err, input.file());
-            if aborted {
-                break;
+            if fatal {
+                return ControlFlow::Break(());
             }
         }
-    }
+        ControlFlow::Continue(())
+    });
 
-    let end = if aborted {
-        lister.abort()
-    } else {
-        if let Some((err, list_path)) = list_error {
-            record(DiagnosticCause::Error(err), list_path);
+    let end = match flow {
+        ControlFlow::Break(()) => lister.abort(),
+        ControlFlow::Continue(list_error) => {
+            if let Some(err) = list_error {
+                record(
+                    DiagnosticCause::Error(err),
+                    list.as_deref().and_then(NameList::path),
+                );
+            }
+            lister.finish()
         }
-        lister.finish()
     };
     if let Err(err) = end {
         record(err, None);
@@ -647,14 +664,12 @@ fn process_list_files(
 ///
 /// # Parameters
 ///
-/// * `inputs` - Inputs to process
-/// * `files_total` - Number of files to process, or `None` if some are named in a list given
-///   with `--files` or `--files0`, which the progress indicator of `--verbose` shows
-/// * `names_from_stdin` - Whether the names of input files are read from stdin, which is then
-///   refused as an input (see [`refuse_stdin`])
-/// * `list_error` - The error that ended the list of input file names early, if any, with
-///   the path of the list or `None` for stdin, which is reported after the inputs are
-///   processed unless processing ends early
+/// * `inputs` - Inputs to process before those named in `list`
+/// * `list` - List of further input file names given with `--files` or `--files0`, if any.
+///   Like upstream, the files are then not counted in advance for the progress indicator of
+///   `--verbose`, and if the list is read from stdin, stdin is refused as an input (see
+///   [`refuse_stdin`]). An error that ends the list early is reported about it after the
+///   inputs before it are processed.
 /// * `config` - CLI configuration
 /// * `program` - Program name for error messages
 /// * `stdout` - Writer of what is written to standard output, or `None` to write it there
@@ -663,35 +678,32 @@ fn process_list_files(
 /// # Returns
 ///
 /// Returns the [`Report`] of processing the files.
-// The parameters are those of `process_list_files()` and the writer of standard output.
-#[allow(clippy::too_many_arguments)]
 fn process_files(
     inputs: &[Input<'_>],
-    files_total: Option<usize>,
-    names_from_stdin: bool,
-    list_error: Option<(Error, Option<&Path>)>,
+    mut list: Option<&mut NameList>,
     config: &CliConfig,
     program: &str,
     mut stdout: Option<&mut (dyn io::Write + '_)>,
     mut report: Report,
 ) -> Report {
+    let names_from_stdin = list.as_ref().is_some_and(|list| list.path().is_none());
+    // Like upstream, the files are not counted in advance if a list is given.
+    let files_total = list.is_none().then_some(inputs.len());
     let mut indicator = ProgressIndicator::new(config, files_total);
-    for &input in inputs {
+    let flow = for_each_input(inputs, list.as_deref_mut(), |input| {
         if signals::user_abort() {
-            return report;
+            return ControlFlow::Break(());
         }
         if input.is_stdin && names_from_stdin {
             let cause = refuse_stdin(config, Error::StdinUsedForFileList);
             report.record(cause, program, None);
-            continue;
+            return ControlFlow::Continue(());
         }
         let stdout = stdout.as_deref_mut();
-        let flow = process_and_record(input, config, program, stdout, &mut indicator, &mut report);
-        if flow.is_break() {
-            return report;
-        }
-    }
-    if let Some((err, list_path)) = list_error {
+        process_and_record(input, config, program, stdout, &mut indicator, &mut report)
+    });
+    if let ControlFlow::Continue(Some(err)) = flow {
+        let list_path = list.as_deref().and_then(NameList::path);
         report.record(DiagnosticCause::Error(err), program, list_path);
     }
     report
@@ -819,18 +831,20 @@ pub fn run_cli(files: &[PathBuf], config: &CliConfig, program: &str) -> Report {
 }
 
 /// Runs a CLI command like [`run_cli`] over the input files named on the command line and
-/// then over those named in `listed`, if any.
+/// then over those named in `list`, if any, which is read one name at a time as the files are
+/// processed.
 ///
 /// Like upstream `xz`, stdin is processed for each `-` named on the command line, or if no
 /// input files are named on the command line and no list is given. It is refused as an input
-/// if the list is read from it.
+/// if the list is read from it. Unlike on the command line, a name `-` in the list is a file
+/// name like any other.
 pub fn run_cli_with_listed_files(
     files: &[PathBuf],
-    listed: Option<ListedFiles>,
+    list: Option<NameList>,
     config: &CliConfig,
     program: &str,
 ) -> Report {
-    run_cli_into(files, listed, config, program, None, Report::default())
+    run_cli_into(files, list, config, program, None, Report::default())
 }
 
 /// Runs a CLI command like [`run_cli`], but writes what would be written to standard output
@@ -861,12 +875,12 @@ pub fn run_cli_with_stdout(
 /// (see [`Report::printing_to_stderr`]).
 pub(crate) fn run_cli_printing(
     files: &[PathBuf],
-    listed: Option<ListedFiles>,
+    list: Option<NameList>,
     config: &CliConfig,
     program: &str,
 ) -> Report {
     let report = Report::printing_to_stderr(config.quiet);
-    run_cli_into(files, listed, config, program, None, report)
+    run_cli_into(files, list, config, program, None, report)
 }
 
 /// Performs [`run_cli_with_listed_files`], recording the diagnostics in `report` and writing
@@ -874,48 +888,22 @@ pub(crate) fn run_cli_printing(
 /// [`run_cli_with_stdout`]).
 fn run_cli_into(
     files: &[PathBuf],
-    listed: Option<ListedFiles>,
+    mut list: Option<NameList>,
     config: &CliConfig,
     program: &str,
     stdout: Option<&mut (dyn io::Write + '_)>,
     report: Report,
 ) -> Report {
-    let has_list = listed.is_some();
-    let (names, list_path, list_error) = match listed {
-        Some(ListedFiles { names, path, error }) => (names, path, error),
-        None => (Vec::new(), None, None),
-    };
-    let names_from_stdin = has_list && list_path.is_none();
-    let list_error = list_error.map(|err| (err, list_path.as_deref()));
     let mut inputs: Vec<Input<'_>> = files.iter().map(|file| Input::operand(file)).collect();
-    inputs.extend(names.iter().map(|name| Input::listed(name)));
-    if !has_list && files.is_empty() {
+    if list.is_none() && files.is_empty() {
         inputs.push(Input::stdin());
     }
 
-    // Like upstream, the files are not counted in advance if a list is given.
-    let files_total = (!has_list).then_some(inputs.len());
+    let list = list.as_mut();
     let mut report = if config.mode == OperationMode::List {
-        process_list_files(
-            &inputs,
-            files_total,
-            names_from_stdin,
-            list_error,
-            config,
-            program,
-            report,
-        )
+        process_list_files(&inputs, list, config, program, report)
     } else {
-        process_files(
-            &inputs,
-            files_total,
-            names_from_stdin,
-            list_error,
-            config,
-            program,
-            stdout,
-            report,
-        )
+        process_files(&inputs, list, config, program, stdout, report)
     };
 
     // Like upstream, `--no-warn` keeps warnings from affecting the exit status, but they are

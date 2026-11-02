@@ -540,6 +540,50 @@ fn signal_aborts_blocked_io() {
     }
 }
 
+/// Like upstream, which reads one name at a time from the list given with `--files`, each
+/// file is processed as soon as its name has been read, before the list ends, and a signal
+/// interrupts waiting for the next name.
+#[test]
+fn files_list_is_processed_as_names_arrive() {
+    let dir = tempfile::tempdir().unwrap();
+    for name in ["a", "b"] {
+        std::fs::write(dir.path().join(name), name).unwrap();
+    }
+
+    let mut command = ChildGuard::command(
+        "xz",
+        &[Path::new("-kv"), Path::new("-T1"), Path::new("--files")],
+        &[],
+        libc::SIGTERM,
+        libc::SIG_DFL,
+    );
+    command.current_dir(dir.path()).stdin(Stdio::piped());
+    let mut child = ChildGuard::spawn(&mut command);
+    let mut stdin = child.0.stdin.take().unwrap();
+    let stderr = CollectedStderr::start(&mut child);
+
+    // The statistics of `--verbose` follow the processing of each file.
+    for (name, statistics) in [("a", 1), ("b", 2)] {
+        stdin.write_all(format!("{name}\n").as_bytes()).unwrap();
+        wait_until(&format!("{name} to be compressed"), || {
+            stderr.contents().lines().count() == statistics
+        });
+    }
+    child.kill(libc::SIGTERM, false);
+
+    let status = child.wait_for_exit();
+    drop(stdin);
+    let stderr = stderr.finish();
+    assert_eq!(status.signal(), Some(libc::SIGTERM), "{status:?}: {stderr}");
+    let lines: Vec<&str> = stderr.lines().collect();
+    assert!(
+        matches!(lines[..], [a, b] if a.starts_with("a: ") && b.starts_with("b: ")),
+        "{stderr}"
+    );
+    assert!(dir.path().join("a.xz").exists());
+    assert!(dir.path().join("b.xz").exists());
+}
+
 /// The signals that request the progress like in upstream xz.
 fn progress_signals() -> Vec<libc::c_int> {
     #[allow(unused_mut)]

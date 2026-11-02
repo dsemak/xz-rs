@@ -17,6 +17,43 @@ pub(crate) fn read_retrying<R: Read + ?Sized>(reader: &mut R, buf: &mut [u8]) ->
     }
 }
 
+/// Reader that fills each buffer completely unless the input ends first, like upstream
+/// `xz` reads its input with `io_read()`, and that isn't read any further once the input
+/// has ended.
+pub(crate) struct FillingReader<R> {
+    /// The input
+    inner: R,
+    /// Whether the input has ended
+    eof: bool,
+}
+
+impl<R: Read> FillingReader<R> {
+    /// Creates a reader of the input of `inner`.
+    pub(crate) fn new(inner: R) -> Self {
+        Self { inner, eof: false }
+    }
+
+    /// Reads from the input into `buf` until it is full or the input has ended, retrying
+    /// reads that fail with [`io::ErrorKind::Interrupted`] (see [`read_retrying`]), and
+    /// returns the number of bytes read, which is less than the length of `buf` only once
+    /// the input has ended.
+    ///
+    /// # Errors
+    ///
+    /// Returns any error of the input other than [`io::ErrorKind::Interrupted`]. Like
+    /// upstream, the bytes read into `buf` before the error are then discarded.
+    pub(crate) fn fill(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let mut filled = 0;
+        while !self.eof && filled < buf.len() {
+            match read_retrying(&mut self.inner, &mut buf[filled..])? {
+                0 => self.eof = true,
+                read => filled += read,
+            }
+        }
+        Ok(filled)
+    }
+}
+
 /// Reads from `reader` into `buf`, retrying reads that fail with
 /// [`io::ErrorKind::Interrupted`] like [`read_retrying`] does for synchronous readers.
 ///
@@ -40,9 +77,9 @@ where
 pub(crate) mod tests {
     use std::io::{self, Read};
 
-    use super::read_retrying;
     #[cfg(feature = "async")]
     use super::read_retrying_async;
+    use super::{read_retrying, FillingReader};
 
     /// A reader whose every read is preceded by one that fails with
     /// [`io::ErrorKind::Interrupted`], like a read interrupted by a signal.
@@ -112,6 +149,49 @@ pub(crate) mod tests {
         let mut buf = [0_u8; 8];
 
         let err = read_retrying(&mut BrokenReader, &mut buf).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+    }
+
+    /// Reader that returns one byte per read, and once its data has been read, the end of
+    /// the input and then more data.
+    struct ByteReader<'a> {
+        data: &'a [u8],
+        more: &'a [u8],
+    }
+
+    impl Read for ByteReader<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let Some((&byte, rest)) = self.data.split_first() else {
+                self.data = std::mem::take(&mut self.more);
+                return Ok(0);
+            };
+            buf[0] = byte;
+            self.data = rest;
+            Ok(1)
+        }
+    }
+
+    /// Test that, like upstream, short reads are repeated until the buffer is full or the
+    /// input has ended, and that the input isn't read any further once it has ended.
+    #[test]
+    fn filling_reader_fills_buffers_until_end_of_input() {
+        let mut reader = FillingReader::new(ByteReader {
+            data: b"abcde",
+            more: b"fgh",
+        });
+        let mut buf = [0_u8; 3];
+
+        assert_eq!(reader.fill(&mut buf).unwrap(), 3);
+        assert_eq!(&buf, b"abc");
+        assert_eq!(reader.fill(&mut buf).unwrap(), 2);
+        assert_eq!(&buf[..2], b"de");
+        assert_eq!(reader.fill(&mut buf).unwrap(), 0);
+
+        let mut reader = FillingReader::new(InterruptingReader::new(b"abc"));
+        assert_eq!(reader.fill(&mut buf).unwrap(), 3);
+        assert_eq!(&buf, b"abc");
+
+        let err = FillingReader::new(BrokenReader).fill(&mut buf).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
     }
 

@@ -331,8 +331,8 @@ async fn run_with_file_size_limit(
 // Like upstream, the statistics shown before and after an error writing the output count the
 // output until the write that failed and the input processed to produce it, not output that
 // a buffer would have held when it was lost. Writing fails once the output reaches the file
-// size limit. Like upstream, the encoder writes its output in chunks of 8 KiB and the decoder
-// the output of each of its steps, whether to a file or to standard output.
+// size limit. Like upstream, the encoder and the decoder write their output in chunks of
+// 8 KiB, whether to a file or to standard output.
 #[cfg(unix)]
 add_test!(
     verbose_statistics_after_write_error_count_output_written,
@@ -387,6 +387,40 @@ add_test!(
                 assert!(!fixture.file_exists("text"), "{program} {options:?}");
                 assert!(!fixture.file_exists("random.xz"), "{program} {options:?}");
             }
+        }
+    }
+);
+
+// Like upstream, the decoder writes its output only once it fills a buffer of 8 KiB, rather
+// than after each step of the decoder, so that the output it has produced when writing fails
+// is the output written before and the 8 KiB that failed to be written. The file size limit
+// is a multiple of 8 KiB, so that the write that fails is the first one past it.
+#[cfg(unix)]
+add_test!(
+    verbose_statistics_after_write_error_count_full_output_buffers,
+    async {
+        let mut fixture = Fixture::with_file("text", b"");
+        let data: String = (0..400_000_u64)
+            .map(|i| format!("{} ", (i * i + 7 * i) % 100_003))
+            .collect();
+        let input = fixture.path("text");
+        std::fs::write(&input, data).unwrap();
+        let output = fixture.run_cargo("xz", &["-zc", "-T1", &input]).await;
+        assert_eq!(output.status.code(), Some(0));
+        std::fs::write(fixture.path("text.xz"), output.stdout_raw).unwrap();
+
+        let xz = BinaryType::cargo("xz").get_path();
+        let upstream = find_upstream_binary("xz");
+        let statistics = "text.xz: 99.8 %, 210.2 KiB / 1008.0 KiB = 0.208";
+        let expected = (
+            Some(1),
+            format!("{statistics}\n(stdout): Write error: File too large\n{statistics}"),
+        );
+        for program in std::iter::once(&xz).chain(upstream.as_ref()) {
+            let options = ["-dcv", "-T1"];
+            let result =
+                run_with_file_size_limit(program, &fixture, &options, "text.xz", 1000 * 1024).await;
+            assert_eq!(result, expected, "{program}");
         }
     }
 );

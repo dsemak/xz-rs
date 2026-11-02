@@ -14,9 +14,9 @@ use crate::header::{
     is_decode_format_for_mode, read_decode_format_probe_prefix, InputFormat,
     DECODE_FORMAT_PROBE_SIZE, LZIP_HEADER_MAGIC,
 };
-use crate::io::read_retrying;
 #[cfg(feature = "async")]
 use crate::io::read_retrying_async;
+use crate::io::FillingReader;
 use crate::options::{AbortCheck, BuiltDecoder, DecompressionOptions, UnsupportedCheckHandler};
 
 use super::ProgressSink;
@@ -147,27 +147,19 @@ impl DecompressionProbe {
     }
 }
 
-/// Copy already-read prefix and the remaining reader contents to the output unchanged,
-/// keeping `progress` up to date with the number of bytes copied so far, where copying each
-/// chunk is a step (see [`ProgressSink`]).
+/// Copy the reader contents to the output unchanged, keeping `progress` up to date with the
+/// number of bytes copied so far, where copying each chunk is a step (see [`ProgressSink`]).
+///
+/// Like upstream `xz`, each chunk fills the I/O buffer unless the input ends first.
 pub fn passthrough_sync<R: Read, W: io::Write, P: ProgressSink + ?Sized>(
-    prefix: &[u8],
-    reader: &mut R,
+    reader: &mut FillingReader<R>,
     writer: &mut W,
     progress: &mut P,
 ) -> Result<StreamSummary> {
     let mut copied = 0_u64;
-
-    if !prefix.is_empty() {
-        writer.write_all(prefix).map_err(Error::Write)?;
-        copied += prefix.len() as u64;
-        progress.record(StreamSummary::new(copied, copied));
-        progress.step();
-    }
-
     let mut buffer = [0_u8; IO_BUFFER_SIZE];
     loop {
-        let read = read_retrying(reader, &mut buffer).map_err(Error::Read)?;
+        let read = reader.fill(&mut buffer).map_err(Error::Read)?;
         if read == 0 {
             break;
         }
@@ -309,6 +301,9 @@ pub struct DecoderSession {
     consumed: usize,
     total_in: u64,
     total_out: u64,
+    /// Bytes of output at the start of the output buffer that the decoder has produced but
+    /// [`Self::run`] hasn't returned yet, because the buffer isn't full.
+    buffered: usize,
     /// Bytes of output returned by the last call of [`Self::run`] that haven't been
     /// recorded with [`Self::record_output`] yet.
     unwritten: usize,
@@ -342,6 +337,7 @@ impl DecoderSession {
             consumed: 0,
             total_in: 0,
             total_out: 0,
+            buffered: 0,
             unwritten: 0,
             format: InputFormat::of_input(options.mode(), &[]),
             bootstrapped: false,
@@ -353,7 +349,12 @@ impl DecoderSession {
         })
     }
 
-    /// Advances the decoder until it produces output, needs more input, or finishes.
+    /// Advances the decoder until it has filled the output buffer, needs more input, or
+    /// finishes.
+    ///
+    /// Like upstream `xz`, the output is returned only once it fills the output buffer, at
+    /// the end of decoding, or before an error: the output of the steps that don't fill the
+    /// buffer is kept in it, and the next steps append to it.
     ///
     /// Once the input has ended (see [`Self::commit_read`]), each call makes a single
     /// [`Action::Finish`] step instead and may return [`RunAction::Continue`] without output.
@@ -373,7 +374,10 @@ impl DecoderSession {
     ///
     /// Like upstream `xz`, a step that fails after producing output (e.g. the data before
     /// corrupt input, or a complete stream followed by invalid data) returns that output
-    /// first, and the error is returned by the next call.
+    /// first, and the error is returned by the next call. The same goes for the output of
+    /// the previous stream or member if the decoder of a concatenated one cannot be created.
+    /// The output kept in the buffer is discarded if the abort check asks to stop, like
+    /// upstream discards it after a signal.
     ///
     /// The abort check of the options is called before each step of the decoder, also when
     /// a call without progress is retried, so that waiting for the multithreaded decoder
@@ -402,9 +406,15 @@ impl DecoderSession {
         loop {
             if self.stream_ended {
                 match self.stream_end_action(options) {
-                    StreamEndAction::NextMember => self.rebuild_for_next_member(options)?,
-                    StreamEndAction::Stop => return Ok(self.stop(0, options)),
-                    StreamEndAction::TrailingData => return Err(trailing_data_error()),
+                    StreamEndAction::NextMember => {
+                        if let Err(err) = self.rebuild_for_next_member(options) {
+                            return self.fail_after_output(err);
+                        }
+                    }
+                    StreamEndAction::Stop => return Ok(self.stop(options)),
+                    StreamEndAction::TrailingData => {
+                        return self.fail_after_output(trailing_data_error())
+                    }
                     StreamEndAction::NeedInput => {
                         self.prepare_append_window();
                         return Ok(RunOutcome::new(0, RunAction::Read(ReadMode::Append)));
@@ -437,7 +447,8 @@ impl DecoderSession {
                 unreachable!("decoder session always retains a decoder")
             };
             let input = &self.input[consumed..pending_len];
-            let progress = match decoder.process(input, &mut self.output, Action::Run) {
+            let output = &mut self.output[self.buffered..];
+            let progress = match decoder.process(input, output, Action::Run) {
                 Ok(progress) => progress,
                 // liblzma reports `LZMA_BUF_ERROR` only for a call without progress.
                 Err(Failure {
@@ -453,33 +464,31 @@ impl DecoderSession {
 
             self.consumed += used;
             self.total_in += used as u64;
+            self.buffered += written;
 
-            let is_finished = match self.decoder.as_ref() {
+            self.stream_ended = match self.decoder.as_ref() {
                 Some(decoder) => decoder.is_finished(),
                 None => unreachable!("decoder session always retains a decoder"),
             };
-            if is_finished {
-                self.stream_ended = true;
-                if written > 0 {
-                    return Ok(RunOutcome::new(written, RunAction::Continue));
-                }
-                continue;
-            }
-
-            if written > 0 {
-                return Ok(RunOutcome::new(written, RunAction::Continue));
+            // The decoder is never called with a full output buffer, which it would take as
+            // a call without progress.
+            if self.buffered == self.output.len() {
+                return Ok(RunOutcome::new(self.take_output(), RunAction::Continue));
             }
         }
     }
 
     /// Returns the mutable slice that should be filled by the next read.
+    ///
+    /// Like upstream `xz`, the input replacing the consumed input is read into a buffer of
+    /// the input buffer size of the options, even if the buffer has grown to append input.
     pub fn read_buffer_mut(
         &mut self,
         options: &DecompressionOptions,
         mode: ReadMode,
     ) -> Result<&mut [u8]> {
         match mode {
-            ReadMode::Replace => Ok(&mut self.input),
+            ReadMode::Replace => Ok(&mut self.input[..options.input_capacity()]),
             ReadMode::Append => {
                 self.ensure_append_capacity(options)?;
                 Ok(&mut self.input[self.pending_len..])
@@ -569,13 +578,14 @@ impl DecoderSession {
     /// Returns the input the decoder has processed and the output it has produced so far,
     /// like upstream `xz` shows in its progress indicator with `lzma_get_progress()`.
     ///
-    /// Unlike [`Self::summary`], this counts the output returned by the last call of
-    /// [`Self::run`] that hasn't been recorded with [`Self::record_output`] yet, e.g. because
-    /// writing it has failed, and with the multi-threaded decoder, the input and output of
-    /// its threads, which decode the input after it has been consumed and whose output is
-    /// returned after it has been produced.
+    /// Unlike [`Self::summary`], this counts the output that [`Self::run`] hasn't returned
+    /// yet, the output returned by its last call that hasn't been recorded with
+    /// [`Self::record_output`] yet, e.g. because writing it has failed, and with the
+    /// multi-threaded decoder, the input and output of its threads, which decode the input
+    /// after it has been consumed and whose output is returned after it has been produced.
     pub fn progress(&mut self) -> StreamSummary {
-        self.decoder_position(self.total_in, self.total_out + self.unwritten as u64)
+        let produced = self.unwritten + self.buffered;
+        self.decoder_position(self.total_in, self.total_out + produced as u64)
     }
 
     /// Returns the position of the decoder like [`Self::progress`] once `total_in` bytes have
@@ -600,9 +610,10 @@ impl DecoderSession {
     fn record_progress(&mut self, progress: Progress) -> (usize, usize) {
         if let Status::UnsupportedCheck { check_id } = progress.status {
             if let Some(handler) = self.unsupported_check_handler.clone() {
+                let produced = self.buffered + progress.bytes_written;
                 let position = self.decoder_position(
                     self.total_in + progress.bytes_read as u64,
-                    self.total_out + progress.bytes_written as u64,
+                    self.total_out + produced as u64,
                 );
                 handler.report(check_id, position);
             }
@@ -621,37 +632,54 @@ impl DecoderSession {
     /// handled like in [`Self::run`]: it either ends decoding or is fed to a new decoder for
     /// the next concatenated stream or member.
     fn finish(&mut self, options: &DecompressionOptions) -> Result<RunOutcome> {
-        let mut written = 0;
         if !self.stream_ended {
             self.check_abort()?;
             let Some(decoder) = self.decoder.as_mut() else {
                 unreachable!("decoder session always retains a decoder")
             };
             let input = &self.input[self.consumed..self.pending_len];
-            let progress = match decoder.process(input, &mut self.output, Action::Finish) {
+            let output = &mut self.output[self.buffered..];
+            let progress = match decoder.process(input, output, Action::Finish) {
                 Ok(progress) => progress,
                 Err(failure) => return self.fail_step(failure),
             };
-            let (used, step_written) = self.record_progress(progress);
+            let (used, written) = self.record_progress(progress);
             self.consumed += used;
             self.total_in += used as u64;
-            written = step_written;
+            self.buffered += written;
 
             if progress.status != Status::StreamEnd {
-                return Ok(RunOutcome::new(written, RunAction::Continue));
+                return Ok(self.continue_with_full_output());
             }
             self.stream_ended = true;
         }
 
         match self.stream_end_action(options) {
-            StreamEndAction::NextMember => {
-                self.rebuild_for_next_member(options)?;
-                Ok(RunOutcome::new(written, RunAction::Continue))
-            }
-            StreamEndAction::TrailingData => self.fail_after_output(written, trailing_data_error()),
+            StreamEndAction::NextMember => match self.rebuild_for_next_member(options) {
+                Ok(()) => Ok(self.continue_with_full_output()),
+                Err(err) => self.fail_after_output(err),
+            },
+            StreamEndAction::TrailingData => self.fail_after_output(trailing_data_error()),
             // More input is never needed once the input has ended.
-            StreamEndAction::Stop | StreamEndAction::NeedInput => Ok(self.stop(written, options)),
+            StreamEndAction::Stop | StreamEndAction::NeedInput => Ok(self.stop(options)),
         }
+    }
+
+    /// Returns the output that the decoder has produced but [`Self::run`] hasn't returned
+    /// yet, which is then no longer kept.
+    fn take_output(&mut self) -> usize {
+        std::mem::take(&mut self.buffered)
+    }
+
+    /// Goes on decoding after a step, returning the output kept in the output buffer if it
+    /// has filled it (see [`Self::run`]).
+    fn continue_with_full_output(&mut self) -> RunOutcome {
+        let written = if self.buffered == self.output.len() {
+            self.take_output()
+        } else {
+            0
+        };
+        RunOutcome::new(written, RunAction::Continue)
     }
 
     /// Fails with [`Error::Aborted`] if the abort check of the options asks to stop.
@@ -675,14 +703,17 @@ impl DecoderSession {
         let err = decoder.error(failure.error);
         self.consumed += failure.bytes_read;
         self.total_in += failure.bytes_read as u64;
-        self.fail_after_output(failure.bytes_written, err)
+        self.buffered += failure.bytes_written;
+        self.fail_after_output(err)
     }
 
-    /// Fails with `err` after a step that has produced `written` bytes of output.
+    /// Fails with `err` after the output that the decoder has produced but [`Self::run`]
+    /// hasn't returned yet.
     ///
     /// If there is such output, it is returned first, and `err` is returned by the next
     /// call of [`Self::run`].
-    fn fail_after_output(&mut self, written: usize, err: Error) -> Result<RunOutcome> {
+    fn fail_after_output(&mut self, err: Error) -> Result<RunOutcome> {
+        let written = self.take_output();
         if written == 0 {
             return Err(err);
         }
@@ -732,11 +763,12 @@ impl DecoderSession {
         }
     }
 
-    /// Ends decoding, discarding any input that is still pending.
+    /// Ends decoding, returning the output that [`Self::run`] hasn't returned yet and
+    /// discarding any input that is still pending.
     ///
     /// Like liblzma's lzip decoder in concatenated mode, which consumes the bytes after the
     /// last member as long as they match the magic bytes, those bytes count as consumed.
-    fn stop(&mut self, written: usize, options: &DecompressionOptions) -> RunOutcome {
+    fn stop(&mut self, options: &DecompressionOptions) -> RunOutcome {
         if self.format == InputFormat::Lzip && options.flags().is_concatenated() {
             let trailing = &self.input[self.consumed..self.pending_len];
             let magic_bytes = trailing
@@ -748,7 +780,7 @@ impl DecoderSession {
         }
         self.pending_len = 0;
         self.consumed = 0;
-        RunOutcome::new(written, RunAction::Finished)
+        RunOutcome::new(self.take_output(), RunAction::Finished)
     }
 
     /// Creates the decoder of the format of the input for the first stream or member once
