@@ -74,20 +74,38 @@ impl ChildGuard {
 
     /// Waits for the child to exit and returns its exit status and standard error.
     fn wait(&mut self) -> (ExitStatus, String) {
+        let status = self.wait_for_exit();
+        (status, self.stderr())
+    }
+
+    /// Waits for the child to exit and returns its exit status, without waiting for its
+    /// standard error to be closed by the processes that it may have left running.
+    fn wait_for_exit(&mut self) -> ExitStatus {
         let deadline = Instant::now() + TIMEOUT;
-        let status = loop {
+        loop {
             if let Some(status) = self.0.try_wait().unwrap() {
-                break status;
+                return status;
             }
             assert!(Instant::now() < deadline, "the child did not exit");
             std::thread::sleep(Duration::from_millis(10));
-        };
+        }
+    }
 
+    /// Returns the standard error of the child once it has been closed, if it is piped and
+    /// has not been read yet.
+    fn stderr(&mut self) -> String {
         let mut stderr = String::new();
         if let Some(mut pipe) = self.0.stderr.take() {
             pipe.read_to_string(&mut stderr).unwrap();
         }
-        (status, stderr)
+        stderr
+    }
+
+    /// Returns `true` if a process of the process group that the child leads is running.
+    fn group_exists(&self) -> bool {
+        let pgid = libc::pid_t::try_from(self.0.id()).unwrap();
+        // SAFETY: kill() has no memory safety requirements.
+        unsafe { libc::kill(-pgid, 0) == 0 }
     }
 }
 
@@ -761,18 +779,22 @@ fn xzdec_leaves_stdin_and_stdout_blocking_when_terminated_by_signal() {
 ///
 /// The tools are run with `sh` as diff, cmp or pager, so that the first decompressed file, a
 /// script, is run by `sh` while the tool waits for it and its temporary files, if any, exist.
-/// The script creates `marker` once it runs and then waits until `gate` has been removed,
+/// With `sh` as grep, the pattern is the uncompressed script.
+/// The script writes its process ID to `marker` once it runs (see
+/// [`HelperFixture::script_exists`]) and then waits until `gate` has been removed,
 /// which the tests do only after sending the signal. Using `sh` avoids executing a script
 /// that the test has just written, which may fail with ETXTBSY.
 struct HelperFixture {
     _dir: tempfile::TempDir,
     /// Compressed script
     script: PathBuf,
+    /// The script uncompressed
+    plain_script: PathBuf,
     /// Another compressed file
     other: PathBuf,
     /// Directory for the temporary files of the tools
     tmp: PathBuf,
-    /// File that the script creates
+    /// File to which the script writes its process ID
     marker: PathBuf,
     /// File whose removal ends the script
     gate: PathBuf,
@@ -782,28 +804,41 @@ impl HelperFixture {
     fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let script = dir.path().join("script.xz");
+        let plain_script = dir.path().join("script");
         let other = dir.path().join("other.xz");
         let tmp = dir.path().join("tmp");
         let marker = dir.path().join("marker");
         let gate = dir.path().join("gate");
         // The script ends after about a minute anyway, in case the test fails without
         // removing the gate.
-        write_xz(
-            &script,
-            b": > \"$MARKER\"\n\
+        // The marker is renamed into place so that it never shows without the process ID.
+        let source = b"echo $$ > \"$MARKER.new\" && mv \"$MARKER.new\" \"$MARKER\"\n\
               i=0\n\
-              while [ -e \"$GATE\" ] && [ \"$i\" -lt 600 ]; do sleep 0.1; i=$((i + 1)); done\n",
-        );
+              while [ -e \"$GATE\" ] && [ \"$i\" -lt 600 ]; do sleep 0.1; i=$((i + 1)); done\n";
+        write_xz(&script, source);
+        std::fs::write(&plain_script, source).unwrap();
         write_xz(&other, b"other\n");
         std::fs::create_dir(&tmp).unwrap();
         Self {
             _dir: dir,
             script,
+            plain_script,
             other,
             tmp,
             marker,
             gate,
         }
+    }
+
+    /// Returns whether the process of the script that has written the marker still exists.
+    fn script_exists(&self) -> bool {
+        let pid: libc::pid_t = std::fs::read_to_string(&self.marker)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        // SAFETY: kill() has no memory safety requirements.
+        unsafe { libc::kill(pid, 0) == 0 }
     }
 
     /// Returns a command that runs the helper tool `name` with `args`, with `sh` as the
@@ -830,111 +865,147 @@ impl HelperFixture {
         command.process_group(0);
         command
     }
-
-    /// Runs the helper tool `name` like [`HelperFixture::command`] and sends `sig` to it, or
-    /// to its process group (including `sh`) if `group` is set, once the script runs.
-    ///
-    /// Returns the exit status and standard error of the tool.
-    fn run_and_kill(
-        &self,
-        name: &str,
-        args: &[&Path],
-        program_var: &str,
-        sig: libc::c_int,
-        group: bool,
-    ) -> (ExitStatus, String) {
-        let mut child = ChildGuard::spawn(&mut self.command(name, args, program_var, sig));
-        wait_until("the script to run", || self.marker.exists());
-        child.kill(sig, group);
-        std::fs::remove_file(&self.gate).unwrap();
-        child.wait()
-    }
 }
 
-/// A signal makes xzdiff and xzcmp exit with status 2 once the child has exited, like the
-/// trap that upstream xzdiff sets where it decompresses into temporary files.
+/// Like upstream, which traps no signals where it compares through `/dev/fd`, a signal
+/// terminates xzdiff and xzcmp at once, also while they decompress standard input for diff or
+/// cmp and no data arrives. Like upstream, diff or cmp and the decompressors keep running
+/// unless the signal is sent to the process group too.
 #[test]
-fn signal_makes_xzdiff_and_xzcmp_exit_with_status_2() {
+fn signal_terminates_xzdiff_and_xzcmp_at_once() {
     let fixture = HelperFixture::new();
 
     for (name, program_var) in [("xzdiff", "DIFF"), ("xzcmp", "CMP")] {
-        for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
-            for group in [false, true] {
-                let (status, stderr) = fixture.run_and_kill(
-                    name,
-                    &[&fixture.script, &fixture.other],
-                    program_var,
-                    sig,
-                    group,
-                );
-                let what = format!("{name}, signal {sig}, group {group}");
-                assert_eq!(status.code(), Some(2), "{what}: {status:?}: {stderr}");
-                assert_eq!(stderr, "", "{what}");
+        for second in [fixture.other.as_path(), Path::new("-")] {
+            for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP, libc::SIGPIPE] {
+                for group in [false, true] {
+                    let what = format!("{name} {second:?}, signal {sig}, group {group}");
+                    // Standard input is kept open without data until the tool has exited, so
+                    // that the decompressor of `-` is blocked reading it.
+                    let mut command =
+                        fixture.command(name, &[&fixture.script, second], program_var, sig);
+                    command.stdin(Stdio::piped());
+                    let mut child = ChildGuard::spawn(&mut command);
+                    let stdin = child.0.stdin.take();
+                    wait_until("the script to run", || fixture.marker.exists());
+                    child.kill(sig, group);
+
+                    // The script runs until the gate is removed, unless the signal terminated
+                    // it, and its process keeps standard error open.
+                    let status = child.wait_for_exit();
+                    let script_running = fixture.script_exists();
+                    std::fs::remove_file(&fixture.gate).unwrap();
+                    drop(stdin);
+                    assert_eq!(status.signal(), Some(sig), "{what}: {status:?}");
+                    assert_eq!(child.stderr(), "", "{what}");
+                    if !group {
+                        assert!(script_running, "{what}: the script was terminated");
+                    }
+                }
             }
         }
     }
 }
 
-/// A signal makes xzdiff and xzcmp exit with status 2 also while they decompress standard
-/// input for the child and no data arrives, without waiting for the end of the input.
+/// Like upstream, which traps `SIGINT`, `SIGQUIT`, `SIGTRAP`, signal 10, `SIGPIPE` and
+/// `SIGTERM` and handles them once the pager has exited, such a signal makes xzmore exit
+/// without showing further files, with status 1 since standard input is not a terminal whose
+/// settings `stty` restores, whether the signal terminated the pager or not. Other signals,
+/// such as `SIGHUP` and `SIGUSR2`, terminate it at once. This holds also when xzmore shows standard input.
 #[test]
-fn signal_while_decompressing_makes_xzdiff_and_xzcmp_exit_with_status_2() {
+fn signal_makes_xzmore_exit_once_the_pager_has_exited() {
     let fixture = HelperFixture::new();
+    let output = fixture.tmp.join("output");
+    let script = std::fs::read(&fixture.script).unwrap();
 
-    for (name, program_var) in [("xzdiff", "DIFF"), ("xzcmp", "CMP")] {
-        for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
-            for group in [false, true] {
-                let what = format!("{name}, signal {sig}, group {group}");
-                // The second file is standard input, which is kept open without data until
-                // the tool has exited, so that the thread that decompresses it is blocked
-                // reading it when the signal is sent.
-                let mut command =
-                    fixture.command(name, &[&fixture.script, Path::new("-")], program_var, sig);
-                command.stdin(Stdio::piped());
+    // The signals are given with whether they terminate xzmore at once and whether they are
+    // sent to the process group too. `SIGQUIT` and `SIGTRAP` aren't sent to the process
+    // group, where they would make the pager dump core.
+    let cases = [
+        (libc::SIGINT, false, &[false, true][..]),
+        (libc::SIGQUIT, false, &[false]),
+        (libc::SIGTRAP, false, &[false]),
+        (libc::SIGTERM, false, &[false, true]),
+        (libc::SIGPIPE, false, &[false, true]),
+        (libc::SIGHUP, true, &[false, true]),
+        (libc::SIGUSR2, true, &[false, true]),
+    ];
+    for from_stdin in [false, true] {
+        for (sig, immediate, groups) in cases {
+            for &group in groups {
+                let what = format!("stdin {from_stdin}, signal {sig}, group {group}");
+                let files: &[&Path] = if from_stdin {
+                    &[]
+                } else {
+                    &[&fixture.script, &fixture.other]
+                };
+                let mut command = fixture.command("xzmore", files, "PAGER", sig);
+                command.stdout(File::create(&output).unwrap());
+                if from_stdin {
+                    command.stdin(Stdio::piped());
+                }
                 let mut child = ChildGuard::spawn(&mut command);
-                let stdin = child.0.stdin.take();
-                wait_until("the script to run", || fixture.marker.exists());
+                if let Some(mut stdin) = child.0.stdin.take() {
+                    stdin.write_all(&script).unwrap();
+                }
+                wait_until("the pager to run", || fixture.marker.exists());
                 child.kill(sig, group);
-                std::fs::remove_file(&fixture.gate).unwrap();
 
-                let (status, stderr) = child.wait();
-                drop(stdin);
-                assert_eq!(status.code(), Some(2), "{what}: {status:?}: {stderr}");
-                assert_eq!(stderr, "", "{what}");
+                if immediate {
+                    let status = child.wait_for_exit();
+                    std::fs::remove_file(&fixture.gate).unwrap();
+                    assert_eq!(status.signal(), Some(sig), "{what}: {status:?}");
+                } else {
+                    std::fs::remove_file(&fixture.gate).unwrap();
+                    let status = child.wait_for_exit();
+                    assert_eq!(status.code(), Some(1), "{what}: {status:?}");
+                }
+                assert_eq!(child.stderr(), "", "{what}");
+                let shown = std::fs::read_to_string(&output).unwrap();
+                assert!(!shown.contains("other"), "{what}: {shown}");
+                std::fs::remove_file(&output).unwrap();
+                assert_eq!(entry_count(&fixture.tmp), 0, "{what}");
             }
         }
     }
 }
 
-/// While the pager runs, a signal terminates xzmore once the pager has exited, without
-/// leaving temporary files. SIGINT is left to the pager like upstream, where xzmore handles
-/// signals once the pager has exited: it terminates xzmore only if it terminates the pager
-/// too.
+/// Like the shell running the upstream script, a signal sent to xzgrep terminates it at once,
+/// `SIGPIPE` too, while grep keeps running.
 #[test]
-fn signal_terminates_xzmore_once_the_pager_has_exited() {
+fn signal_terminates_xzgrep_at_once() {
     let fixture = HelperFixture::new();
 
-    for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
-        for group in [false, true] {
-            let (status, stderr) =
-                fixture.run_and_kill("xzmore", &[&fixture.script], "PAGER", sig, group);
-            let what = format!("signal {sig}, group {group}");
-            if sig == libc::SIGINT && !group {
-                assert_eq!(status.code(), Some(0), "{what}: {status:?}: {stderr}");
-            } else {
-                assert_eq!(status.signal(), Some(sig), "{what}: {status:?}");
-            }
-            assert_eq!(stderr, "", "{what}");
-            assert_eq!(entry_count(&fixture.tmp), 0, "{what}");
-        }
+    for sig in [libc::SIGPIPE, libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+        let what = format!("signal {sig}");
+        // Standard input is kept open without data until xzgrep has exited.
+        let mut command = fixture.command(
+            "xzgrep",
+            &[&fixture.plain_script, Path::new("-")],
+            "GREP",
+            sig,
+        );
+        command.stdin(Stdio::piped());
+        let mut child = ChildGuard::spawn(&mut command);
+        let stdin = child.0.stdin.take();
+        wait_until("grep to run", || fixture.marker.exists());
+        child.kill(sig, false);
+
+        let status = child.wait_for_exit();
+        let grep_running = child.group_exists();
+        std::fs::remove_file(&fixture.gate).unwrap();
+        drop(stdin);
+        assert_eq!(status.signal(), Some(sig), "{what}: {status:?}");
+        assert_eq!(child.stderr(), "", "{what}");
+        assert!(grep_running, "{what}: grep was terminated");
     }
 }
 
-/// A signal makes xzdiff and xzcmp exit with status 2 also while an operand is a FIFO
-/// without a writer, whether it is decompressed or read by diff or cmp, and diff or cmp
-/// doesn't keep running. Upstream is terminated by the signal in these cases.
+/// Like upstream, whose `true <"$file"` waits for a writer, xzdiff and xzcmp wait for a writer
+/// of a FIFO operand before they start diff or cmp or decompress anything, whether the FIFO
+/// is decompressed or not, and a signal terminates them meanwhile.
 #[test]
-fn signal_while_opening_fifo_makes_xzdiff_and_xzcmp_exit_with_status_2() {
+fn signal_while_opening_fifo_terminates_xzdiff_and_xzcmp() {
     let dir = tempfile::tempdir().unwrap();
     let plain = dir.path().join("plain");
     let compressed = dir.path().join("compressed.xz");
@@ -970,17 +1041,15 @@ fn signal_while_opening_fifo_makes_xzdiff_and_xzcmp_exit_with_status_2() {
                 command.process_group(0);
                 let mut child = ChildGuard::spawn(&mut command);
                 // Nothing shows when the FIFO is being opened, so give the tool time to get
-                // there; the signal handlers are installed first.
+                // there. The assertions hold whenever the signal arrives; the delay only makes
+                // it likely that the signal interrupts the blocked open().
                 std::thread::sleep(Duration::from_millis(500));
                 child.kill(sig, false);
 
                 let (status, stderr) = child.wait();
-                assert_eq!(status.code(), Some(2), "{what}: {status:?}: {stderr}");
+                assert_eq!(status.signal(), Some(sig), "{what}: {status:?}: {stderr}");
                 assert_eq!(stderr, "", "{what}");
-                let pgid = libc::pid_t::try_from(child.0.id()).unwrap();
-                // SAFETY: kill() has no memory safety requirements.
-                let group_exists = unsafe { libc::kill(-pgid, 0) } == 0;
-                assert!(!group_exists, "{what}: a child process is still running");
+                assert!(!child.group_exists(), "{what}: a child process was started");
             }
         }
     }
@@ -1334,12 +1403,37 @@ fn closed_stdout_of_xzmore_usage_on_terminal() {
     }
 }
 
+/// Like upstream, whose `printf` fails since `SIGPIPE` is trapped or ignored, xzmore reports
+/// writing the header of a file to a closed pipe. The trapped `SIGPIPE` then makes it exit
+/// with status 1 without showing the file, while it shows all the files if the parent has
+/// left `SIGPIPE` ignored.
+#[test]
+fn closed_stdout_of_xzmore_header() {
+    let fixture = BrokenPipeFixture::new();
+    let pager = Path::new("cat >/dev/null");
+
+    for (action, code, errors) in [(libc::SIG_DFL, 1, 1), (libc::SIG_IGN, 0, 2)] {
+        let args = [Path::new("a.xz"), Path::new("b.xz")];
+        let mut command =
+            ChildGuard::command("xzmore", &args, &[("PAGER", pager)], libc::SIGPIPE, action);
+        command
+            .current_dir(fixture.dir.path())
+            .stdout(closed_pipe());
+        let (status, stderr) = ChildGuard::spawn(&mut command).wait();
+        assert_eq!(status.code(), Some(code), "{action}: {status:?}: {stderr}");
+        assert_eq!(
+            stderr,
+            "xzmore: printf: write error: Broken pipe\n".repeat(errors),
+            "{action}"
+        );
+    }
+}
+
 /// Like the upstream scripts, the programs that xzgrep, xzdiff, xzcmp, xzless and xzmore run
 /// keep `SIGPIPE` ignored if the parent has left it ignored, and otherwise get its default
 /// action. Like upstream, which executes `less` in its place, xzless is terminated by the
-/// signal that terminated `less`, and so is xzmore by the signal that terminated the pager,
-/// while it otherwise exits successfully whatever the exit status of the pager, like
-/// upstream.
+/// signal that terminated `less`, while xzmore exits successfully whatever the exit status of
+/// the pager, also if a signal terminated it, like upstream.
 #[test]
 fn wrapper_children_inherit_sigpipe_action() {
     let dir = tempfile::tempdir().unwrap();
@@ -1385,8 +1479,10 @@ fn wrapper_children_inherit_sigpipe_action() {
             if action == libc::SIG_IGN {
                 let code = if name == "xzmore" { 0 } else { 3 };
                 assert_eq!(status.code(), Some(code), "{what}: {status:?}: {stderr}");
-            } else if name == "xzless" || name == "xzmore" {
+            } else if name == "xzless" {
                 assert_eq!(status.signal(), Some(libc::SIGPIPE), "{what}: {status:?}");
+            } else if name == "xzmore" {
+                assert_eq!(status.code(), Some(0), "{what}: {status:?}: {stderr}");
             } else {
                 assert_eq!(
                     status.code(),

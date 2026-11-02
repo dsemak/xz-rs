@@ -48,9 +48,9 @@ pub use process::{
     process_file, run_cli, run_cli_with_listed_files, run_cli_with_stdout, ListedFiles,
 };
 pub use signals::{
-    caught_signal, exit_if_signaled, exit_if_terminated_by_signal, inherit_ignored_sigpipe,
-    install_signal_handlers, restore_default_sigpipe, script_write_error_status, shell_exit_status,
-    AbortOnSignal,
+    caught_signal, exit_if_signaled, inherit_ignored_sigpipe, install_signal_handlers,
+    restore_default_sigpipe, script_write_error_status, shell_exit_status, terminate_on_sigpipe,
+    trap_signals, write_as_subshell, AbortOnSignal,
 };
 pub use terminal::check_compressed_output;
 pub use utils::argfiles;

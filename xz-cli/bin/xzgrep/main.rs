@@ -11,7 +11,8 @@ use std::process::{self, Child, ChildStdout, Command, Stdio};
 
 use xz_cli::{
     inherit_ignored_sigpipe, restore_default_sigpipe, script_spawn_failed,
-    script_write_error_status, script_write_stdout, shell_exit_status, xz_command, BufferedStdout,
+    script_write_error_status, script_write_failed, script_write_stdout, shell_exit_status,
+    terminate_on_sigpipe, write_as_subshell, write_stdout, xz_command, BufferedStdout,
     IoErrorNoCode, ScriptCommand,
 };
 
@@ -50,6 +51,16 @@ pub(crate) fn main() {
     }
     if parsed.show_version {
         process::exit(print_version(&parsed));
+    }
+
+    // Like the shell running the upstream script, be terminated by `SIGPIPE`, while the output
+    // that upstream writes in subshells and with `sed` is written with write_as_subshell().
+    if terminate_on_sigpipe().is_err() {
+        eprintln!(
+            "{}: Cannot establish signal handlers",
+            parsed.program_path.to_string_lossy()
+        );
+        process::exit(2);
     }
 
     process::exit(run(&parsed));
@@ -299,14 +310,17 @@ fn prepare_child(command: &mut Command) {
 }
 
 /// Writes the name of `file` followed by a newline to stdout, unbuffered, so that the output
-/// stays ordered with that of `grep`. A failure is reported with `program_path` like the
-/// shell does.
+/// stays ordered with that of `grep`, like `printf` in the subshell of upstream (see
+/// [`write_as_subshell`]). A failure is reported with `program_path` like the shell does.
 ///
-/// Returns the exit status of [`script_write_stdout`].
+/// Returns the exit status of [`script_write_failed`], or `0` on success.
 fn write_file_name(program_path: &OsStr, file: &Path) -> i32 {
     let mut line = file.as_os_str().as_encoded_bytes().to_vec();
     line.push(b'\n');
-    script_write_stdout(program_path, &line)
+    match write_as_subshell(|| write_stdout(&line)) {
+        Ok(()) => 0,
+        Err(err) => script_write_failed(program_path, "printf", err),
+    }
 }
 
 /// Runs `decompressor` with its output piped into `grep`.
@@ -371,7 +385,8 @@ fn run_pipeline(
 }
 
 /// Copies the output of `grep` to stdout with `prefix` before each line, like the `sed
-/// "s|^|$i|"` of upstream, which prefixes an incomplete last line too.
+/// "s|^|$i|"` of upstream, which prefixes an incomplete last line too. Like `sed`, which is a
+/// child process, it writes with [`write_as_subshell`].
 ///
 /// Like `sed`, the output is buffered like the `stdout` of the C library (see
 /// [`BufferedStdout`]), and what is still buffered is written once all of it has been read.
@@ -389,14 +404,15 @@ fn copy_with_prefix(output: ChildStdout, prefix: &[u8]) -> i32 {
             Ok(_) => {}
             Err(_) => return 2,
         }
-        if let Err(err) = stdout
-            .write_all(prefix)
-            .and_then(|()| stdout.write_all(&line))
-        {
+        if let Err(err) = write_as_subshell(|| {
+            stdout
+                .write_all(prefix)
+                .and_then(|()| stdout.write_all(&line))
+        }) {
             return script_write_error_status(&err);
         }
     }
-    match stdout.finish() {
+    match write_as_subshell(|| stdout.finish()) {
         Ok(()) => 0,
         Err(err) => script_write_error_status(&err),
     }
@@ -456,8 +472,9 @@ fn grep_supports_label(program_path: &OsStr, grep: &ScriptCommand) -> bool {
 
     let output = command.spawn().and_then(|mut child| {
         if let Some(mut stdin) = child.stdin.take() {
-            // grep may exit without reading its input, so a failed write is not an error.
-            let _ = stdin.write_all(b"x\n");
+            // grep may exit without reading its input, so a failed write is not an error. Like
+            // `echo` in the pipeline of upstream, it writes as a subshell.
+            let _ = write_as_subshell(|| stdin.write_all(b"x\n"));
         }
         child.wait_with_output()
     });

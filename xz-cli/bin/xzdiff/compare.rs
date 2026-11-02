@@ -168,9 +168,7 @@ pub fn run(
 
 /// Checks that `file` can be opened for reading, like `<"$file"` in upstream does.
 ///
-/// On Unix, `file` is opened without blocking, so that a FIFO without a writer doesn't keep
-/// a signal from stopping the process: like [`OpenOptions::open`], a blocking open
-/// would be restarted after the signal handler returns. `O_NOCTTY` keeps a terminal from
+/// Like there, opening a FIFO waits for a writer. On Unix, `O_NOCTTY` keeps a terminal from
 /// becoming the controlling terminal.
 fn check_readable(file: &Path) -> io::Result<()> {
     let mut options = OpenOptions::new();
@@ -179,7 +177,7 @@ fn check_readable(file: &Path) -> io::Result<()> {
     {
         use std::os::unix::fs::OpenOptionsExt;
 
-        options.custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY);
+        options.custom_flags(libc::O_NOCTTY);
     }
     options.open(file).map(drop)
 }
@@ -300,9 +298,6 @@ impl<'a> Invocation<'a> {
 /// Runs the comparison program as described by `invocation`, decompressing the files that
 /// it reads from pipes at the same time.
 ///
-/// Once a signal has been caught, the comparison program and the decompressors are stopped
-/// (see [`abandon`]).
-///
 /// Returns the exit status of the comparison program like a shell reports it, or `2` if
 /// decompression failed.
 fn execute(
@@ -323,19 +318,6 @@ fn execute(
 
     let mut feeders = Vec::with_capacity(2);
     let mut child = start(program_name, command, invocation, &mut feeders);
-
-    #[cfg(unix)]
-    {
-        if let Ok(child) = &child {
-            wait_for_exit(child);
-        }
-        for feeder in &feeders {
-            feeder.wait_for_exit();
-        }
-        if let Some(sig) = xz_cli::caught_signal() {
-            abandon(sig, child.as_ref().ok(), &feeders);
-        }
-    }
 
     let status = match &mut child {
         Ok(child) => wait(program_name, child),
@@ -404,46 +386,6 @@ fn start(
     #[cfg(unix)]
     drop(first_file_fd);
     child
-}
-
-/// Waits until `child` has exited, without reaping it, or until a signal has been caught.
-///
-/// A signal that is caught right before the wait starts doesn't end it.
-#[cfg(unix)]
-fn wait_for_exit(child: &Child) {
-    let pid = libc::id_t::from(child.id());
-    while xz_cli::caught_signal().is_none() {
-        // SAFETY: an all-zero siginfo_t is a valid value to be overwritten.
-        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-        // SAFETY: `info` is a valid siginfo_t to store the result in. WNOWAIT leaves the child
-        // to be reaped by `Child::wait()`.
-        let waited =
-            unsafe { libc::waitid(libc::P_PID, pid, &mut info, libc::WEXITED | libc::WNOWAIT) }
-                == 0;
-        // The signal handlers don't use SA_RESTART, so a caught signal interrupts the wait.
-        if waited || io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
-            return;
-        }
-    }
-}
-
-/// Stops comparing once the signal `sig` has been caught: like the signal does when it is
-/// sent to the process group of the upstream script (e.g. by Ctrl-C), it terminates the
-/// comparison program `child` and the decompressors.
-#[cfg(unix)]
-fn abandon(sig: i32, child: Option<&Child>, feeders: &[Feeder]) {
-    let decompressors = feeders.iter().filter_map(|feeder| match feeder {
-        Feeder::Child(child) => Some(child),
-        Feeder::Failed(_) => None,
-    });
-    for child in child.into_iter().chain(decompressors) {
-        if let Ok(pid) = libc::pid_t::try_from(child.id()) {
-            // SAFETY: kill() has no memory safety requirements. The child hasn't been reaped
-            // yet, so its process ID cannot have been reused: `SIGCHLD` isn't ignored (see
-            // [`restore_default_sigchld`]), so the kernel doesn't reap it automatically.
-            unsafe { libc::kill(pid, sig) };
-        }
-    }
 }
 
 /// Makes the child process of `command` read from `fd` as [`FIRST_FILE_FD`].
@@ -721,16 +663,6 @@ enum Feeder {
 }
 
 impl Feeder {
-    /// Waits until decompression has finished, without collecting its exit status, or until
-    /// a signal has been caught.
-    #[cfg(unix)]
-    fn wait_for_exit(&self) {
-        match self {
-            Feeder::Child(child) => wait_for_exit(child),
-            Feeder::Failed(_) => {}
-        }
-    }
-
     /// Waits for decompression to finish and returns its exit status like a shell reports
     /// it.
     fn wait(self, program_name: &str) -> i32 {

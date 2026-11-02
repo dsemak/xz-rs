@@ -9,9 +9,7 @@ use std::env;
 use std::ffi::OsString;
 use std::process;
 
-use xz_cli::{
-    caught_signal, install_signal_handlers, restore_default_sigpipe, script_write_stdout,
-};
+use xz_cli::{restore_default_sigpipe, script_write_stdout};
 
 mod compare;
 mod opts;
@@ -23,11 +21,11 @@ pub(crate) fn main() {
     let args: Vec<OsString> = env::args_os().skip(1).collect();
     let parsed = opts::parse_args(&argv0, &args);
 
-    if parsed.show_help || parsed.show_version {
-        // Like the shell running the upstream script, which sets its traps only when it
-        // compares files, be terminated by `SIGPIPE` if standard output is a closed pipe.
-        restore_default_sigpipe();
-    }
+    // Like the shell running the upstream script, be terminated by the signals that it doesn't
+    // trap, also by `SIGPIPE`. Upstream traps signals only where it decompresses into
+    // temporary files because `/dev/fd` cannot be used, which is never the case here on Unix.
+    // Like those of upstream, diff or cmp and the decompressors are left running then.
+    restore_default_sigpipe();
     if parsed.show_help {
         process::exit(print_usage(&parsed));
     }
@@ -35,25 +33,8 @@ pub(crate) fn main() {
         process::exit(print_version(&parsed));
     }
 
-    if install_signal_handlers().is_err() {
-        eprintln!(
-            "{}: Cannot establish signal handlers",
-            parsed.program_path.to_string_lossy()
-        );
-        process::exit(2);
-    }
     compare::restore_default_sigchld();
-
-    let code = run(&parsed);
-
-    // A signal makes it exit with status 2 once diff or cmp has exited. Upstream sets a trap
-    // that does this only where it decompresses into temporary files (without /dev/fd), and
-    // is terminated by the signal otherwise; the status is kept the same everywhere.
-    if caught_signal().is_some() {
-        process::exit(2);
-    }
-
-    process::exit(code);
+    process::exit(run(&parsed));
 }
 
 /// Execute the `xzdiff` or `xzcmp` command.

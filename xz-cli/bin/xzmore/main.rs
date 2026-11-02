@@ -15,10 +15,9 @@ use std::path::{Path, PathBuf};
 use std::process::{self, Command, Stdio};
 
 use xz_cli::{
-    caught_signal, exit_if_signaled, exit_if_terminated_by_signal, inherit_ignored_sigpipe,
-    install_signal_handlers, print_script_write_error, restore_default_sigpipe,
-    script_write_failed, script_write_stdout, shell_exit_status, write_stdout, xz_command,
-    AbortOnSignal, IoErrorNoCode,
+    caught_signal, inherit_ignored_sigpipe, print_script_write_error, restore_default_sigpipe,
+    script_write_stdout, shell_exit_status, trap_signals, write_stdout, xz_command, AbortOnSignal,
+    IoErrorNoCode,
 };
 
 /// The name in the version line, which like upstream doesn't depend on the name the program
@@ -30,6 +29,10 @@ const PROGRAM_NAME: &str = "xzmore";
 const SHELL: &str = "sh";
 #[cfg(windows)]
 const SHELL: &str = "cmd";
+
+/// The signals that upstream traps with `trap ... 0 2 3 5 10 13 15`, by number like there:
+/// `SIGINT`, `SIGQUIT`, `SIGTRAP`, `SIGBUS` (`SIGUSR1` on Linux), `SIGPIPE` and `SIGTERM`.
+const TRAPPED_SIGNALS: [libc::c_int; 6] = [2, 3, 5, 10, 13, 15];
 
 mod opts;
 
@@ -65,24 +68,25 @@ pub(crate) fn main() {
         process::exit(1);
     }
 
-    if install_signal_handlers().is_err() {
+    // Like upstream, which saves the settings with `stty -g` here and restores them when it
+    // exits because of a trapped signal.
+    let terminal = TerminalSettings::save();
+    if trap_signals(&TRAPPED_SIGNALS).is_err() {
         eprintln!("{path}: Cannot establish signal handlers");
         process::exit(2);
     }
 
-    match run(&parsed) {
-        Ok(code) => {
-            // Like upstream, which handles a signal only once the pager has exited, a SIGINT
-            // is left to the pager (less ignores it): it ends this process only if it
-            // terminated the pager too, and otherwise no further files are shown. A signal
-            // that is caught otherwise terminates this process now.
-            if caught_signal() != Some(libc::SIGINT) {
-                exit_if_signaled();
-            }
-            process::exit(code);
-        }
+    let result = run(&parsed);
+    // Like upstream, which handles a trapped signal once the pager has exited, no further
+    // files have been shown then. Its trap exits with the status of `stty`, which restores
+    // the terminal settings, and fails if standard input is not a terminal. Other signals
+    // terminate this process at once, like the shell.
+    if caught_signal().is_some() {
+        process::exit(if terminal.restore() { 0 } else { 1 });
+    }
+    match result {
+        Ok(code) => process::exit(code),
         Err(err) => {
-            exit_if_signaled();
             eprintln!("{path}: {err}");
             process::exit(2);
         }
@@ -93,8 +97,7 @@ pub(crate) fn main() {
 ///
 /// # Returns
 ///
-/// Returns the exit code to use. This process is terminated by the signal that terminated a
-/// pager.
+/// Returns the exit code to use, which is not used if a signal has been caught.
 fn run(parsed: &opts::ParsedArgs) -> Result<i32, String> {
     if parsed.files.is_empty() {
         return page(parsed, None);
@@ -114,7 +117,7 @@ fn run(parsed: &opts::ParsedArgs) -> Result<i32, String> {
 /// # Returns
 ///
 /// Returns the exit code `0` like upstream, whose exit status depends neither on the files nor
-/// on the pagers.
+/// on the pagers. Returns early once a signal has been caught.
 fn page_files(parsed: &opts::ParsedArgs, files: &[PathBuf]) -> Result<i32, String> {
     let path = parsed.program_path.to_string_lossy();
     let ask = io::stdout().is_terminal();
@@ -130,7 +133,7 @@ fn page_files(parsed: &opts::ParsedArgs, files: &[PathBuf]) -> Result<i32, Strin
         let answer = if first {
             None
         } else {
-            ask_next_file(&parsed.program_path, file)?
+            ask_next_file(&parsed.program_path, file)
         };
         if caught_signal().is_some() {
             return Ok(0);
@@ -143,7 +146,10 @@ fn page_files(parsed: &opts::ParsedArgs, files: &[PathBuf]) -> Result<i32, Strin
                     &parsed.program_path,
                     "printf",
                     &framed(b"------> ", file, b" <------\n"),
-                )?;
+                );
+                if caught_signal().is_some() {
+                    return Ok(0);
+                }
                 if let Err(err) = page(parsed, Some(file)) {
                     eprintln!("{path}: {err}");
                 }
@@ -176,8 +182,8 @@ fn page_files(parsed: &opts::ParsedArgs, files: &[PathBuf]) -> Result<i32, Strin
 ///
 /// # Returns
 ///
-/// Returns the exit code of the pager like the shell reports it. This process is terminated
-/// by the signal that terminated the pager.
+/// Returns the exit code of the pager like the shell reports it, also if it was terminated
+/// by a signal, since upstream doesn't run it in its place.
 fn page(parsed: &opts::ParsedArgs, file: Option<&Path>) -> Result<i32, String> {
     let path = parsed.program_path.to_string_lossy();
     let mut xz = xz_command();
@@ -218,9 +224,6 @@ fn page(parsed: &opts::ParsedArgs, file: Option<&Path>) -> Result<i32, String> {
     }
 
     let status = status.map_err(|err| format!("{SHELL}: {}", IoErrorNoCode::new(err)))?;
-    // A shell that doesn't exec the last command of PAGER may report a signal that terminated
-    // the pager as an exit code; caught_signal() still stops further files then.
-    exit_if_terminated_by_signal(status);
     Ok(shell_exit_status(status).unwrap_or(2))
 }
 
@@ -246,28 +249,31 @@ fn shell_command(command: &OsStr, script_path: &OsStr) -> Command {
 ///
 /// The prompt is written to standard output, and a single byte is read from standard input,
 /// which is put into non-canonical mode without echo meanwhile if it is a terminal. Like
-/// upstream, which exits once the pager has exited if a signal was caught, the line is not
-/// ended if a signal was caught while waiting for the answer. Write errors are reported with
+/// upstream, which exits once the command that is running has finished if a signal was
+/// caught, nothing more is done once a signal has been caught. Write errors are reported with
 /// `program_path` (see [`write_shell_output`]).
 ///
 /// # Returns
 ///
 /// Returns the byte that was read, or `None` if none could be read, e.g. at end of input or
 /// because a signal was caught.
-fn ask_next_file(program_path: &OsStr, file: &Path) -> Result<Option<u8>, String> {
+fn ask_next_file(program_path: &OsStr, file: &Path) -> Option<u8> {
     write_shell_output(
         program_path,
         "printf",
         &framed(b"--More--(Next file: ", file, b")"),
-    )?;
+    );
+    if caught_signal().is_some() {
+        return None;
+    }
     let answer = {
         let _mode = KeypressMode::new();
         read_byte_from_stdin()
     };
     if caught_signal().is_none() {
-        write_shell_output(program_path, "echo", b" \n")?;
+        write_shell_output(program_path, "echo", b" \n");
     }
-    Ok(answer)
+    answer
 }
 
 /// Reads a single byte from standard input like `dd bs=1 count=1` in upstream.
@@ -304,20 +310,54 @@ fn framed(prefix: &[u8], file: &Path, suffix: &[u8]) -> Vec<u8> {
 /// the shell builtin `command` (`printf` or `echo`) of the upstream script.
 ///
 /// Like the shell, a failure is reported with `program_path` as `$0` (see
-/// [`script_write_failed`]), and the files are still shown.
-///
-/// # Errors
-///
-/// Returns the error if writing failed because a signal was caught, after which upstream
-/// exits.
-fn write_shell_output(program_path: &OsStr, command: &str, bytes: &[u8]) -> Result<(), String> {
-    match write_stdout(bytes) {
-        Ok(()) => Ok(()),
-        Err(err) if caught_signal().is_some() => Err(IoErrorNoCode::new(err).to_string()),
-        Err(err) => {
-            script_write_failed(program_path, command, err);
-            Ok(())
+/// [`print_script_write_error`]). Since `SIGPIPE` is trapped or ignored, this includes
+/// writing to a closed pipe, after which upstream exits if it trapped the signal.
+fn write_shell_output(program_path: &OsStr, command: &str, bytes: &[u8]) {
+    if let Err(err) = write_stdout(bytes) {
+        print_script_write_error(program_path, command, err);
+    }
+}
+
+/// The settings of the terminal on standard input, saved to be restored like with `stty -g`
+/// in upstream.
+struct TerminalSettings {
+    /// The saved settings, if standard input is a terminal
+    #[cfg(unix)]
+    saved: Option<libc::termios>,
+}
+
+impl TerminalSettings {
+    /// Saves the settings of the terminal on standard input, if it is one.
+    fn save() -> Self {
+        #[cfg(unix)]
+        {
+            let mut saved = std::mem::MaybeUninit::<libc::termios>::uninit();
+            // SAFETY: `saved` is a valid termios to store the attributes in.
+            let got = unsafe { libc::tcgetattr(libc::STDIN_FILENO, saved.as_mut_ptr()) } == 0;
+            Self {
+                // SAFETY: tcgetattr() initialized the attributes if it succeeded.
+                saved: got.then(|| unsafe { saved.assume_init() }),
+            }
         }
+        #[cfg(not(unix))]
+        Self {}
+    }
+
+    /// Restores the saved settings at once, like `stty` in the trap of upstream.
+    ///
+    /// Returns `true` on success, and `false` if standard input is not a terminal or the
+    /// settings cannot be restored, like the exit status of `stty`. Always returns `false`
+    /// on non-Unix platforms.
+    fn restore(&self) -> bool {
+        #[cfg(unix)]
+        {
+            self.saved.as_ref().is_some_and(|saved| {
+                // SAFETY: `saved` holds the valid attributes returned by tcgetattr().
+                unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, saved) == 0 }
+            })
+        }
+        #[cfg(not(unix))]
+        false
     }
 }
 

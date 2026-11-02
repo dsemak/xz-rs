@@ -25,6 +25,11 @@
 //! with a broken pipe error instead. Programs that don't handle signals, like upstream `xzdec`
 //! and `xz --list`, restore its default action with [`restore_default_sigpipe`].
 //!
+//! The wrappers of the upstream scripts get the actions that the shell running the script
+//! would have: [`trap_signals`] mirrors `trap`, and [`terminate_on_sigpipe`] keeps a wrapper
+//! that writes like the subshells and child processes of its script (see
+//! [`write_as_subshell`]) from being terminated by the `SIGPIPE` that this raises.
+//!
 //! On non-Unix platforms no handlers are installed and nothing is ever caught.
 
 use std::io;
@@ -59,6 +64,15 @@ static STOPPED_MILLIS: AtomicU64 = AtomicU64::new(0);
 /// Whether reading, writing or opening a file, or compressing or decompressing, has been given
 /// up because a signal was caught.
 static IO_ABORTED: AtomicBool = AtomicBool::new(false);
+
+/// Whether [`write_as_subshell`] is writing.
+#[cfg(unix)]
+static WRITING_AS_SUBSHELL: AtomicBool = AtomicBool::new(false);
+
+/// Whether the handler of [`terminate_on_sigpipe`] has received `SIGPIPE` while
+/// [`write_as_subshell`] was writing.
+#[cfg(unix)]
+static SIGPIPE_WHILE_WRITING: AtomicBool = AtomicBool::new(false);
 
 /// Whether the signal handlers have been installed.
 #[cfg(unix)]
@@ -158,6 +172,27 @@ extern "C" fn handle_signal(sig: libc::c_int) {
     }
 }
 
+/// Terminates the process with `SIGPIPE` unless [`write_as_subshell`] is writing, in which
+/// case the signal is recorded in [`SIGPIPE_WHILE_WRITING`].
+///
+/// Loading and storing lock-free atomics, `signal()` and `raise()` are async-signal-safe.
+/// `SIGPIPE` is blocked while the handler runs, so the raised signal is delivered once the
+/// handler returns, with its default action.
+#[cfg(unix)]
+extern "C" fn handle_sigpipe(_sig: libc::c_int) {
+    if WRITING_AS_SUBSHELL.load(Ordering::SeqCst) {
+        SIGPIPE_WHILE_WRITING.store(true, Ordering::SeqCst);
+        return;
+    }
+
+    // SAFETY: SIG_DFL is a valid action for SIGPIPE. raise() has no memory safety
+    // requirements.
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+        libc::raise(libc::SIGPIPE);
+    }
+}
+
 /// Records that the progress has been requested.
 ///
 /// Storing to a lock-free atomic is async-signal-safe.
@@ -235,11 +270,27 @@ fn set_handler(
     handler: extern "C" fn(libc::c_int),
     mask: libc::sigset_t,
 ) -> io::Result<()> {
+    set_handler_with_flags(sig, handler, mask, 0)
+}
+
+/// Makes `handler` handle `sig` with the `sigaction()` flags `flags`, blocking the signals of
+/// `mask` while it runs.
+///
+/// # Errors
+///
+/// Returns the error of `sigaction()`.
+#[cfg(unix)]
+fn set_handler_with_flags(
+    sig: libc::c_int,
+    handler: extern "C" fn(libc::c_int),
+    mask: libc::sigset_t,
+    flags: libc::c_int,
+) -> io::Result<()> {
     // SAFETY: an all-zero sigaction is a valid value, whose fields are set below.
     let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
     action.sa_sigaction = handler as libc::sighandler_t;
     action.sa_mask = mask;
-    action.sa_flags = 0;
+    action.sa_flags = flags;
 
     // SAFETY: `action` is a valid sigaction. The callers' handlers are async-signal-safe.
     if unsafe { libc::sigaction(sig, &action, std::ptr::null_mut()) } != 0 {
@@ -328,6 +379,104 @@ pub fn install_signal_handlers() -> io::Result<()> {
     }
 
     Ok(())
+}
+
+/// Installs handlers that make `signals` be caught (see [`caught_signal`]) instead of
+/// terminating the process, like `trap ACTION SIGNALS` in the shell running an upstream script.
+///
+/// Like the shell, which cannot trap a signal that was ignored when it was started, signals
+/// that the parent process has left ignored stay ignored. `SA_RESTART` is not used, so that a
+/// blocking read through [`AbortOnSignal`] is interrupted. Child processes get the default
+/// action for these signals. Unlike [`install_signal_handlers`], this doesn't change how files
+/// are read and written.
+///
+/// `SIGBUS` and `SIGTRAP` are also raised by faults, which raise them again once the handler
+/// has returned. They are therefore caught only once, after which their default action
+/// terminates the process.
+///
+/// Does nothing on non-Unix platforms.
+///
+/// # Errors
+///
+/// Returns an error if a signal handler cannot be established.
+pub fn trap_signals(signals: &[libc::c_int]) -> io::Result<()> {
+    #[cfg(unix)]
+    for &sig in signals {
+        if !is_ignored(sig) {
+            let flags = if sig == libc::SIGBUS || sig == libc::SIGTRAP {
+                libc::SA_RESETHAND
+            } else {
+                0
+            };
+            set_handler_with_flags(sig, handle_signal, hooked_signal_set(), flags)?;
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = signals;
+
+    Ok(())
+}
+
+/// Makes `SIGPIPE` terminate the process, like it terminates the shell running an upstream
+/// script, unless the parent process has left it ignored, while writing in
+/// [`write_as_subshell`] fails with a broken pipe error instead.
+///
+/// This is for wrappers whose upstream script writes to pipes only in subshells or child
+/// processes, which `SIGPIPE` terminates instead of the shell, so that only a `SIGPIPE` sent
+/// to the process terminates it.
+///
+/// Does nothing on non-Unix platforms.
+///
+/// # Errors
+///
+/// Returns an error if the signal handler cannot be established.
+pub fn terminate_on_sigpipe() -> io::Result<()> {
+    #[cfg(unix)]
+    if !is_ignored(libc::SIGPIPE) {
+        // Restart interrupted calls, since the handler returns only within write_as_subshell().
+        set_handler_with_flags(
+            libc::SIGPIPE,
+            handle_sigpipe,
+            hooked_signal_set(),
+            libc::SA_RESTART,
+        )?;
+    }
+
+    Ok(())
+}
+
+/// Runs `write`, which writes like a subshell or a child process of an upstream script, such
+/// as `printf` in a subshell or `sed`, which `SIGPIPE` terminates instead of the shell.
+///
+/// With the handler of [`terminate_on_sigpipe`], writing to a closed pipe meanwhile makes
+/// `write` fail with a broken pipe error, which the caller handles like the shell handles the
+/// exit status of that command (see [`script_write_error_status`]). If `SIGPIPE` was received
+/// although `write` didn't fail like that, it was sent to the process, which is then
+/// terminated by it. A `SIGPIPE` sent to the process while `write` itself fails with a broken
+/// pipe error cannot be told apart from the one caused by that write, so it is handled as
+/// that failure.
+///
+/// `write` must not run in more than one thread at a time.
+///
+/// # Errors
+///
+/// Returns the error of `write`.
+pub fn write_as_subshell<T>(write: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
+    #[cfg(unix)]
+    {
+        WRITING_AS_SUBSHELL.store(true, Ordering::SeqCst);
+        let result = write();
+        WRITING_AS_SUBSHELL.store(false, Ordering::SeqCst);
+
+        let received = SIGPIPE_WHILE_WRITING.swap(false, Ordering::SeqCst);
+        let broken_pipe = matches!(&result, Err(err) if err.kind() == io::ErrorKind::BrokenPipe);
+        if received && !broken_pipe {
+            raise_with_default_action(libc::SIGPIPE);
+        }
+        result
+    }
+    #[cfg(not(unix))]
+    write()
 }
 
 /// Installs handlers that make `SIGALRM`, `SIGINFO` (on the platforms that have it) and
@@ -782,26 +931,6 @@ pub fn exit_if_signaled() {
         // reached only if raising the signal failed. Don't exit successfully anyway.
         std::process::exit(1);
     }
-}
-
-/// Terminates the process with the signal that terminated a child process, if it was
-/// terminated by one.
-///
-/// This is for wrappers that run a program like upstream does with `exec`, so that the parent
-/// sees the same exit status as if this process had been replaced by the child. Returns if
-/// the child exited normally, or if the default action of its signal doesn't terminate this
-/// process.
-pub fn exit_if_terminated_by_signal(status: std::process::ExitStatus) {
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::ExitStatusExt;
-
-        if let Some(sig) = status.signal() {
-            raise_with_default_action(sig);
-        }
-    }
-    #[cfg(not(unix))]
-    let _ = status;
 }
 
 /// Restores the default action of `sig` and raises it.
