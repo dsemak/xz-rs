@@ -118,3 +118,47 @@ add_test!(dash_with_other_files_reads_stdin, async {
     assert_eq!(out.status.code(), Some(0), "{}", out.stderr);
     assert_eq!(out.stdout, "stdin\nfoo\n");
 });
+
+// Like the shell running the upstream script, `less` that cannot be run is reported with
+// `argv[0]` as it is given, like `$0`, both when its version is read with `less -V` and when
+// it is run with `exec`, which exits with 127 if `less` isn't found in `PATH` and with 126 if
+// it cannot be executed.
+#[cfg(unix)]
+add_test!(
+    less_that_cannot_be_run_is_reported_with_script_path,
+    async {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (mut fixture, _) = bad_files_fixture().await;
+        let a_xz = fixture.compressed_path("a.txt");
+        let empty = fixture.path("empty");
+        std::fs::create_dir(&empty).unwrap();
+        let noexec = fixture.path("noexec");
+        std::fs::create_dir(&noexec).unwrap();
+        let less = format!("{noexec}/less");
+        std::fs::write(&less, b"").unwrap();
+        std::fs::set_permissions(&less, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        for argv0 in ["/usr/bin/xzless", "./xzless"] {
+            let out = fixture
+                .run_cargo_as("xzless", argv0, &[&a_xz], &[("PATH", &empty)])
+                .await;
+            assert_eq!(out.status.code(), Some(127), "{argv0}: {}", out.stderr);
+            assert_eq!(
+                out.stderr,
+                format!("{argv0}: less: command not found\n{argv0}: exec: less: not found\n")
+            );
+
+            let out = fixture
+                .run_cargo_as("xzless", argv0, &[&a_xz], &[("PATH", &noexec)])
+                .await;
+            assert_eq!(out.status.code(), Some(126), "{argv0}: {}", out.stderr);
+            assert_eq!(
+                out.stderr,
+                format!(
+                    "{argv0}: less: Permission denied\n{argv0}: exec: less: Permission denied\n"
+                )
+            );
+        }
+    }
+);

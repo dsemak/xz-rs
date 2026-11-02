@@ -210,7 +210,7 @@ mod fake_less {
     }
 
     // Like the shell that runs upstream, a `less` that cannot be found is reported with the
-    // name the program was invoked as, and the exit status is 127.
+    // name the program was invoked as, by `less -V` and by `exec`, and the exit status is 127.
     #[test]
     fn missing_less_is_reported() {
         let dir = tempfile::tempdir().unwrap();
@@ -225,7 +225,7 @@ mod fake_less {
             assert_eq!(output.status.code(), Some(127), "{program}");
             assert_eq!(
                 String::from_utf8_lossy(&output.stderr),
-                format!("{program}: less: No such file or directory\n")
+                format!("{program}: less: command not found\n{program}: exec: less: not found\n")
             );
         }
     }

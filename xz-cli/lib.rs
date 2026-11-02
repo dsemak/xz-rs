@@ -54,7 +54,7 @@ pub use terminal::check_compressed_output;
 pub use utils::argfiles;
 pub use utils::nonprint::init_locale;
 pub use utils::progname::{progname, script_name, script_path};
-pub use utils::script_command::{script_spawn_failed, ScriptCommand};
+pub use utils::script_command::{script_exec_failed, script_spawn_failed, ScriptCommand};
 pub use utils::std_streams::exit_success;
 pub use utils::xz_program::{xz_command, xz_program};
 pub use xz_args::Invocation;

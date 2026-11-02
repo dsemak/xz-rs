@@ -1,5 +1,6 @@
 //! Commands that the wrapper scripts run and that the user may replace.
 
+use std::borrow::Cow;
 use std::ffi::{OsStr, OsString};
 use std::io;
 use std::process::Command;
@@ -93,17 +94,46 @@ fn shell_command(value: &OsStr, _script_path: &OsStr) -> Command {
 /// Returns the exit status that the shell uses for such a command: `127` if the program was
 /// not found and `126` otherwise.
 pub fn script_spawn_failed(script_path: &OsStr, program: &OsStr, err: io::Error) -> i32 {
-    let script_path = script_path.to_string_lossy();
-    let program_text = program.to_string_lossy();
+    let not_found_text =
+        (!program.as_encoded_bytes().contains(&b'/')).then_some("command not found");
+    report_run_failure(script_path, "", program, err, not_found_text)
+}
+
+/// Reports that `program`, which the upstream script at `script_path` (`$0`) runs with the
+/// shell's `exec` builtin, could not be run because of `err`, like `exec` does, without the
+/// line number that the shell puts after `$0`: `$0: exec: PROGRAM: not found` if the program
+/// was not found in `PATH`, as in both bash and dash, and `$0: exec: PROGRAM: ERROR`
+/// otherwise, as in dash, where bash instead names the path of the program that it found in
+/// `PATH`, which isn't known here.
+///
+/// Returns the exit status that the shell uses then: `127` if the program was not found and
+/// `126` otherwise.
+pub fn script_exec_failed(script_path: &OsStr, program: &OsStr, err: io::Error) -> i32 {
+    report_run_failure(script_path, "exec: ", program, err, Some("not found"))
+}
+
+/// Prints `$0: CONTEXTPROGRAM: TEXT` for a `program` that could not be run because of `err`,
+/// where `TEXT` is `not_found_text` if the program was not found and that is given, and the
+/// text of `err` otherwise.
+///
+/// Returns `127` if the program was not found and `126` otherwise.
+fn report_run_failure(
+    script_path: &OsStr,
+    context: &str,
+    program: &OsStr,
+    err: io::Error,
+    not_found_text: Option<&str>,
+) -> i32 {
     let not_found = err.kind() == io::ErrorKind::NotFound;
-    if not_found && !program.as_encoded_bytes().contains(&b'/') {
-        print_message(&format!("{script_path}: {program_text}: command not found"));
-    } else {
-        print_message(&format!(
-            "{script_path}: {program_text}: {}",
-            IoErrorNoCode::new(err)
-        ));
-    }
+    let text = match not_found_text.filter(|_| not_found) {
+        Some(text) => Cow::Borrowed(text),
+        None => Cow::Owned(IoErrorNoCode::new(err).to_string()),
+    };
+    print_message(&format!(
+        "{}: {context}{}: {text}",
+        script_path.to_string_lossy(),
+        program.to_string_lossy()
+    ));
     if not_found {
         127
     } else {
@@ -163,5 +193,22 @@ mod tests {
             .unwrap();
         assert!(output.status.success());
         assert_eq!(output.stdout, b"/usr/bin/xzgrep|a|");
+    }
+
+    /// Like the shell, a program that cannot be run gives `127` if it was not found and `126`
+    /// otherwise, whether it was run as a command or with `exec`.
+    #[test]
+    fn run_failure_status_follows_the_shell() {
+        let script = OsStr::new("xzless");
+        for program in ["less", "/usr/bin/less"] {
+            let program = OsStr::new(program);
+            for (kind, status) in [
+                (io::ErrorKind::NotFound, 127),
+                (io::ErrorKind::PermissionDenied, 126),
+            ] {
+                assert_eq!(script_spawn_failed(script, program, kind.into()), status);
+                assert_eq!(script_exec_failed(script, program, kind.into()), status);
+            }
+        }
     }
 }

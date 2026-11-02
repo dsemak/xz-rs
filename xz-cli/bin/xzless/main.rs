@@ -11,8 +11,8 @@ use std::path::{Path, PathBuf};
 use std::process::{self, Command, Stdio};
 
 use xz_cli::{
-    inherit_ignored_sigpipe, restore_default_sigpipe, script_write_stdout, xz_program,
-    IoErrorNoCode,
+    inherit_ignored_sigpipe, restore_default_sigpipe, script_exec_failed, script_spawn_failed,
+    script_write_stdout, xz_program,
 };
 
 /// The name in the version line, which like upstream doesn't depend on the name the program
@@ -50,7 +50,7 @@ pub(crate) fn main() {
         process::exit(print_version(&parsed.program_path));
     }
 
-    let version = less_version();
+    let version = less_version(&parsed.program_path);
     let mut less = Command::new(LESS);
     if env::var_os("LESSMETACHARS").is_none() {
         less.env("LESSMETACHARS", LESS_METACHARS);
@@ -62,25 +62,32 @@ pub(crate) fn main() {
     less.args(&args);
     inherit_ignored_sigpipe(&mut less);
 
-    // Like the shell that runs the upstream script, exit with 127 if `less` was not found
-    // and with 126 if it could not be run otherwise.
+    // Like the shell that runs the upstream script, report that `less` could not be run like
+    // `exec` does, and exit with 127 if it was not found and with 126 otherwise.
     let err = exec(less);
-    let status = if err.kind() == io::ErrorKind::NotFound {
-        127
-    } else {
-        126
-    };
-    eprintln!("{name}: {LESS}: {}", IoErrorNoCode::new(err));
-    process::exit(status);
+    process::exit(script_exec_failed(
+        &parsed.program_path,
+        OsStr::new(LESS),
+        err,
+    ));
 }
 
 /// Returns the major version of `less`, like upstream reads it from `less -V`, or `None` if it
 /// cannot be determined.
-fn less_version() -> Option<u32> {
+///
+/// Like the shell running the upstream script, reports with `program_path` (`$0`) if `less`
+/// cannot be run, in bash's words like the other wrappers.
+fn less_version(program_path: &OsStr) -> Option<u32> {
     let mut less = Command::new(LESS);
     less.arg("-V").stderr(Stdio::inherit());
     inherit_ignored_sigpipe(&mut less);
-    let output = less.output().ok()?;
+    let output = match less.output() {
+        Ok(output) => output,
+        Err(err) => {
+            script_spawn_failed(program_path, OsStr::new(LESS), err);
+            return None;
+        }
+    };
     let stdout = String::from_utf8_lossy(&output.stdout);
     let version = stdout.lines().next()?.split_whitespace().nth(1)?;
     version.split('.').next()?.parse().ok()
