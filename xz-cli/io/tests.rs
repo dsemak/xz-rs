@@ -13,8 +13,8 @@ use crate::error::{DiagnosticCause, Error};
 
 #[cfg(unix)]
 use super::output_mode;
-use super::SparseFileWriter;
 use super::{copy_attributes, open_input_file, open_output, open_output_file};
+use super::{SeekError, SparseFileWriter};
 
 fn temp_file(name: &str) -> io::Result<(TempDir, PathBuf)> {
     let dir = tempfile::tempdir()?;
@@ -257,6 +257,44 @@ fn sparse_writer_writes_at_file_position() {
 
     let expected = [&b"prefix"[..], &data].concat();
     assert_eq!(std::fs::read(&path).unwrap(), expected);
+}
+
+/// A writer that accepts all data but cannot seek.
+struct Unseekable;
+
+impl Write for Unseekable {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Seek for Unseekable {
+    fn seek(&mut self, _pos: SeekFrom) -> io::Result<u64> {
+        Err(io::Error::new(io::ErrorKind::InvalidInput, "Illegal seek"))
+    }
+}
+
+/// Seeking over a hole fails with a [`SeekError`], so that it can be reported like upstream
+/// does, both before data that follows the hole and at the end of the output.
+#[test]
+fn sparse_writer_reports_failed_seek() {
+    let check = |err: io::Error| {
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        let seek = err.downcast::<SeekError>().unwrap();
+        assert_eq!(seek.into_inner().to_string(), "Illegal seek");
+    };
+
+    let mut w = SparseFileWriter::new(Unseekable);
+    w.write_all(&zeros(2 * 8192)).unwrap();
+    check(w.write_all(b"A").unwrap_err());
+
+    let mut w = SparseFileWriter::new(Unseekable);
+    w.write_all(&zeros(2 * 8192)).unwrap();
+    check(w.flush().unwrap_err());
 }
 
 /// Like upstream, an empty input file name is refused in every mode, and with `--force`, before

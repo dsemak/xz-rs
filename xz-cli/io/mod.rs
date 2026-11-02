@@ -21,7 +21,7 @@ mod sparse_writer;
 
 pub use buffered_stdout::BufferedStdout;
 pub(crate) use output_file::{FileIdentity, OutputFile};
-pub(crate) use sparse_writer::SparseFileWriter;
+pub(crate) use sparse_writer::{SeekError, SparseFileWriter};
 
 #[cfg(test)]
 mod tests;

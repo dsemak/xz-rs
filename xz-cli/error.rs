@@ -562,6 +562,17 @@ pub enum Error {
         source: IoErrorNoCode,
     },
 
+    /// Seeking over a hole failed while writing sparse output to a file or, if `path` is
+    /// `None`, to stdout, which is reported about `(stdout)` like upstream `xz` does
+    #[error("Seeking failed when trying to create a sparse file: {source}")]
+    SeekSparseOutput {
+        /// Path to the output file, or `None` for stdout
+        path: Option<PathBuf>,
+        /// Underlying I/O error
+        #[source]
+        source: IoErrorNoCode,
+    },
+
     /// The output file could not be synchronized to permanent storage
     #[error("Synchronizing the file failed: {source}")]
     SyncOutput {
@@ -952,7 +963,8 @@ impl Error {
     /// Returns the output file (or, for [`Error::OpenOutputDirectory`], its directory) this
     /// error is about, if it concerns the output rather than the input.
     ///
-    /// Like upstream, [`Error::WriteCodedOutput`] is about `(stdout)`.
+    /// Like upstream, [`Error::WriteCodedOutput`] and [`Error::SeekSparseOutput`] without a
+    /// path are about `(stdout)`.
     pub fn output_path(&self) -> Option<&Path> {
         match self {
             Error::CreateOutput { path, .. }
@@ -965,6 +977,9 @@ impl Error {
             | Error::SyncOutputDirectory { path, .. }
             | Error::CloseOutput { path, .. } => Some(path),
             Error::WriteCodedOutput { .. } => Some(Path::new("(stdout)")),
+            Error::SeekSparseOutput { path, .. } => {
+                Some(path.as_deref().unwrap_or(Path::new("(stdout)")))
+            }
             _ => None,
         }
     }

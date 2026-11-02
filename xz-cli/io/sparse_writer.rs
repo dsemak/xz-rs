@@ -1,5 +1,6 @@
 //! Sparse output writer implementation.
 
+use std::fmt;
 use std::fs::File;
 use std::io;
 use std::io::{Seek, SeekFrom, Write};
@@ -23,6 +24,48 @@ const MAX_PENDING_HOLE: u64 = 1 << (u64::BITS - 2);
 /// Zeros that are written as they are.
 const ZEROS: [u8; BLOCK_SIZE] = [0; BLOCK_SIZE];
 
+/// The error of a [`SparseFileWriter`] whose seek over a hole has failed, which upstream
+/// `xz` reports as "Seeking failed when trying to create a sparse file" instead of as a write
+/// error.
+///
+/// The writer returns it wrapped into an [`io::Error`] of the same kind as the error from
+/// seeking, from which [`io::Error::downcast`] takes it back.
+#[derive(Debug)]
+pub(crate) struct SeekError(io::Error);
+
+impl SeekError {
+    /// Wraps `source`, the error from seeking, into an [`io::Error`].
+    pub(crate) fn wrap(source: io::Error) -> io::Error {
+        io::Error::new(source.kind(), Self(source))
+    }
+
+    /// Returns the error from seeking if `err` is a [`SeekError`].
+    pub(crate) fn inner_of(err: &io::Error) -> Option<&io::Error> {
+        err.get_ref()
+            .and_then(|inner| inner.downcast_ref::<Self>())
+            .map(|seek| &seek.0)
+    }
+
+    /// Returns the error from seeking.
+    pub(crate) fn into_inner(self) -> io::Error {
+        self.0
+    }
+}
+
+impl fmt::Display for SeekError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+/// The error is transparent: it is displayed as the error from seeking, so its source is
+/// that error's source, which keeps a reporter that walks the chain from repeating the text.
+impl std::error::Error for SeekError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.0.source()
+    }
+}
+
 /// A writer that creates sparse files by turning blocks of zeros into holes.
 ///
 /// This mimics upstream `xz`, which does this when decompressing to a regular file: the
@@ -35,7 +78,8 @@ const ZEROS: [u8; BLOCK_SIZE] = [0; BLOCK_SIZE];
 /// at its end that may still become a hole. Once all data has been
 /// written, [`Write::flush`] must be called to write out the zeros that are still pending,
 /// which makes the output as long as the data written to it (see also
-/// [`Self::write_incomplete_block`]).
+/// [`Self::write_incomplete_block`]). If seeking over a hole fails, the error returned is a
+/// [`SeekError`].
 pub(crate) struct SparseFileWriter<W = File> {
     inner: W,
     /// The number of bytes written to this writer
@@ -118,11 +162,20 @@ impl<W: Write + Seek> SparseFileWriter<W> {
     }
 
     /// Seeks forward over a hole of `len` bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`SeekError`] if seeking fails.
     fn skip(&mut self, len: u64) -> io::Result<()> {
         if len > 0 {
             // The hole is at most a block larger than `MAX_PENDING_HOLE`, so it fits in `i64`.
-            let offset = i64::try_from(len).map_err(io::Error::other)?;
-            self.inner.seek(SeekFrom::Current(offset))?;
+            // If it didn't, seeking would fail like `lseek()` with `EOVERFLOW` in upstream.
+            let offset = i64::try_from(len)
+                .map_err(io::Error::other)
+                .map_err(SeekError::wrap)?;
+            self.inner
+                .seek(SeekFrom::Current(offset))
+                .map_err(SeekError::wrap)?;
         }
         Ok(())
     }
@@ -180,8 +233,9 @@ impl<W: Write + Seek> Write for SparseFileWriter<W> {
         if self.pending_zeros > 0 {
             let in_block = self.pending_zeros_in_block();
             if in_block == 0 {
-                self.skip(self.pending_zeros - 1)?;
+                let hole = self.pending_zeros - 1;
                 self.pending_zeros = 0;
+                self.skip(hole)?;
                 self.inner.write_all(&ZEROS[..1])?;
             } else {
                 self.write_pending_zeros(in_block)?;

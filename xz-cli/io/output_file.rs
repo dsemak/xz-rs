@@ -10,7 +10,7 @@ use crate::error::{
     DiagnosticCause, Error, FileFailure, IoErrorNoCode, Result, Warning, WarningSink,
 };
 
-use super::{copy_attributes, open_output_file, SparseFileWriter};
+use super::{copy_attributes, open_output_file, SeekError, SparseFileWriter};
 
 /// An output file that is being written.
 ///
@@ -117,7 +117,7 @@ impl OutputFile {
     ///
     /// Mirrors `io_close()` from upstream xz for an unsuccessful operation. If writing to
     /// this file failed, the operation failed because of that, so like upstream a write error
-    /// about the output file is reported instead of `error`.
+    /// about the output file (see [`output_error`]) is reported instead of `error`.
     ///
     /// # Parameters
     ///
@@ -140,10 +140,7 @@ impl OutputFile {
         drop(directory);
 
         let error = match write_error {
-            Some(source) => DiagnosticCause::from(Error::WriteOutputFile {
-                path: created.path.clone(),
-                source: IoErrorNoCode::new(source),
-            }),
+            Some(source) => DiagnosticCause::from(output_error(&created.path, source)),
             None => error,
         };
 
@@ -171,7 +168,13 @@ impl OutputFile {
     /// but only for reading, so that writing to it fails.
     #[cfg(test)]
     pub(crate) fn open_read_only_for_test(path: &Path) -> Self {
-        let file = File::open(path).unwrap();
+        Self::sparse_for_test(path, File::open(path).unwrap())
+    }
+
+    /// Writes sparse output to `file` as if it were the file `path` that
+    /// [`OutputFile::create`] has created.
+    #[cfg(test)]
+    pub(crate) fn sparse_for_test(path: &Path, file: File) -> Self {
         Self {
             created: CreatedFile::new(path, FileIdentity::of(&file), false),
             writer: OutputFileWriter::Sparse(SparseFileWriter::new(file)),
@@ -211,6 +214,9 @@ impl Write for OutputFile {
 
 /// Returns an equivalent of `err`, which cannot be cloned but is also returned to the caller.
 fn copy_io_error(err: &io::Error) -> io::Error {
+    if let Some(source) = SeekError::inner_of(err) {
+        return SeekError::wrap(copy_io_error(source));
+    }
     match err.raw_os_error() {
         Some(code) => io::Error::from_raw_os_error(code),
         None => io::Error::new(err.kind(), err.to_string()),
@@ -227,16 +233,10 @@ fn finish_file(
     input_metadata: &Metadata,
     warnings: &mut dyn WarningSink,
 ) -> Result<()> {
-    // Seeking over a hole at the end of a sparse file can fail here too. Unlike upstream,
-    // which reports a failed seek as "Seeking failed when trying to create a sparse file",
-    // every failure is reported as a write error, since the sparse writer doesn't tell
-    // which step failed.
-    let file = writer.into_file().map_err(|source| {
-        DiagnosticCause::from(Error::WriteOutputFile {
-            path: path.to_path_buf(),
-            source: IoErrorNoCode::new(source),
-        })
-    })?;
+    // Seeking over a hole at the end of sparse output can fail here too.
+    let file = writer
+        .into_file()
+        .map_err(|source| DiagnosticCause::from(output_error(path, source)))?;
 
     for warning in copy_attributes(input_metadata, &file, path) {
         warnings.warn(warning);
@@ -247,6 +247,24 @@ fn finish_file(
     }
 
     close_output(file, path)
+}
+
+/// Returns the error to report about the output file `path` after writing to it has failed
+/// with `err`.
+///
+/// Like upstream, a failed seek over a hole of sparse output (see [`SeekError`]) is reported
+/// differently from a failed write.
+fn output_error(path: &Path, err: io::Error) -> Error {
+    match err.downcast::<SeekError>() {
+        Ok(seek) => Error::SeekSparseOutput {
+            path: Some(path.to_path_buf()),
+            source: IoErrorNoCode::new(seek.into_inner()),
+        },
+        Err(source) => Error::WriteOutputFile {
+            path: path.to_path_buf(),
+            source: IoErrorNoCode::new(source),
+        },
+    }
 }
 
 /// The output file that was created, which is removed when this is dropped unless it is
@@ -742,6 +760,60 @@ mod tests {
         }
         assert!(failure.warnings.is_empty(), "{:?}", failure.warnings);
         assert!(!path.exists());
+    }
+
+    /// Like upstream, a failed seek over a hole of sparse output is reported as such about the
+    /// output file, both when it fails before data that follows the hole, which makes the
+    /// operation fail, and when it fails at the end of the output.
+    #[cfg(unix)]
+    #[test]
+    fn failed_seek_in_sparse_output_is_reported() {
+        use std::os::fd::OwnedFd;
+
+        let dir = tempfile::tempdir().unwrap();
+        let metadata = input_metadata(dir.path(), "input", b"data");
+        let path = dir.path().join("out");
+        // Seeking fails because the output is a pipe, whose read end is kept open so that
+        // only seeking can fail.
+        let unseekable_output = || {
+            let (reader, writer) = std::io::pipe().unwrap();
+            let output = OutputFile::sparse_for_test(&path, OwnedFd::from(writer).into());
+            (reader, output)
+        };
+        let check = |error: DiagnosticCause| {
+            assert!(
+                matches!(
+                    error.as_error(),
+                    Some(Error::SeekSparseOutput { path: Some(error_path), .. })
+                        if error_path == &path
+                ),
+                "unexpected error: {error:?}"
+            );
+            let diagnostic = Diagnostic::new(error, "xz", Some(Path::new("input")));
+            assert_eq!(
+                diagnostic.to_string(),
+                format!(
+                    "xz: {}: Seeking failed when trying to create a sparse file: Illegal seek",
+                    path.display()
+                )
+            );
+        };
+
+        let (_reader, mut output) = unseekable_output();
+        output.write_all(&[0; 2 * 8192]).unwrap();
+        assert!(output.write_all(b"A").is_err());
+        let failure = output.abort(DiagnosticCause::from(Error::Decompression {
+            message: "Compressed data is corrupt".into(),
+        }));
+        check(failure.error);
+
+        let (_reader, mut output) = unseekable_output();
+        output.write_all(&[0; 2 * 8192]).unwrap();
+        let failure = match output.finish(&metadata, &mut Vec::new()) {
+            Ok(()) => panic!("finishing the output succeeded"),
+            Err(failure) => failure,
+        };
+        check(failure.error);
     }
 
     /// An output file that is dropped without being finished or aborted, e.g. when unwinding

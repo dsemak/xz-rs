@@ -27,7 +27,7 @@ use crate::error::{
     memory_needed_message, DiagnosticCause, Error, IoErrorNoCode, Result, Warning, WarningSink,
 };
 use crate::format::list::{list_output, Lister};
-use crate::io::print_message;
+use crate::io::{print_message, SeekError};
 use crate::signals;
 use crate::utils::bytes::round_up_to_mib;
 use crate::utils::numeric::format_int;
@@ -60,8 +60,9 @@ fn xz_message_from_core_error(err: &CoreError) -> String {
 ///
 /// Like upstream, failing to read the input is a read error about the input. Failing to write
 /// the output is a write error about standard output, which a broken pipe is kept as too, so
-/// that it can be handled like upstream `xz` and `xzdec` do. When the output is written to a
-/// file, [`crate::io::OutputFile::abort`] reports a write error about that file instead.
+/// that it can be handled like upstream `xz` and `xzdec` do, unless seeking over a hole of
+/// sparse output has failed (see [`SeekError`]). When the output is written to a file,
+/// [`crate::io::OutputFile::abort`] reports an error about that file instead.
 ///
 /// Errors about the memory usage limit keep the required memory and the limit, which
 /// upstream reports on a second line (see [`Error::detail`]). Failing to change the filter
@@ -72,9 +73,15 @@ fn diagnostic_from_core_error(err: CoreError, to_error: fn(String) -> Error) -> 
         CoreError::Read(source) => DiagnosticCause::from(Error::ReadInput {
             source: IoErrorNoCode::new(source),
         }),
-        CoreError::Write(source) => DiagnosticCause::from(Error::WriteCodedOutput {
-            source: IoErrorNoCode::new(source),
-        }),
+        CoreError::Write(source) => match source.downcast::<SeekError>() {
+            Ok(seek) => DiagnosticCause::from(Error::SeekSparseOutput {
+                path: None,
+                source: IoErrorNoCode::new(seek.into_inner()),
+            }),
+            Err(source) => DiagnosticCause::from(Error::WriteCodedOutput {
+                source: IoErrorNoCode::new(source),
+            }),
+        },
         CoreError::MemlimitTooLow {
             required, limit, ..
         } => DiagnosticCause::from(Error::MemlimitTooLow { required, limit }),
@@ -1144,9 +1151,33 @@ mod tests {
     use std::num::NonZeroU64;
 
     use xz_core::options::{default_mt_memlimit, FilterType, MemlimitAdjustment};
+    use xz_core::Error as CoreError;
 
-    use super::{decompression_memlimits, memlimit_adjustment_message};
+    use super::{decompression_memlimits, diagnostic_from_core_error, memlimit_adjustment_message};
     use crate::config::CliConfig;
+    use crate::error::{Diagnostic, Error};
+    use crate::io::SeekError;
+
+    /// Like upstream, failing to write the output to stdout is a write error about `(stdout)`,
+    /// unless seeking over a hole of sparse output has failed, which is reported as such.
+    #[test]
+    fn stdout_write_errors_are_like_upstream() {
+        let source = || std::io::Error::other("Input/output error");
+        let cases = [
+            (source(), "Write error: Input/output error"),
+            (
+                SeekError::wrap(source()),
+                "Seeking failed when trying to create a sparse file: Input/output error",
+            ),
+        ];
+        for (err, message) in cases {
+            let cause = diagnostic_from_core_error(CoreError::Write(err), |message| {
+                Error::Decompression { message }
+            });
+            let diagnostic = Diagnostic::new(cause, "xz", Some(std::path::Path::new("input")));
+            assert_eq!(diagnostic.to_string(), format!("xz: (stdout): {message}"));
+        }
+    }
 
     /// Like upstream, one thread (`-T1`, `-T+1`) makes the soft limit of decompression the
     /// lowest one so that `.xz` input is decoded in the calling thread, while more threads
