@@ -9,11 +9,13 @@
 //! to standard output directly too, so that failing to write it to closed standard output
 //! is reported and changes their exit status like upstream.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::Stdio;
+use std::sync::{Mutex, PoisonError};
 
 use crate::add_test;
 use crate::common::{
@@ -500,9 +502,76 @@ fn strip_shell_line_numbers(stderr: &str) -> String {
         .join("\n")
 }
 
-// Test that the wrappers report failing to write their own output to closed stdout like the
-// shell running the upstream script, apart from the line number that bash adds, and with the
-// exit status of upstream.
+/// Whether the interpreters probed by [`runs_under_bash`] are bash, by `#!` line.
+static BASH_INTERPRETERS: Mutex<BTreeMap<String, bool>> = Mutex::new(BTreeMap::new());
+
+/// Returns whether the upstream script at `path` is run by bash, according to the
+/// interpreter and arguments named on its `#!` line, such as `/bin/sh` or `/usr/bin/env sh`.
+///
+/// Each interpreter is probed once. Returns `false` if the script cannot be read or its
+/// interpreter cannot be run.
+fn runs_under_bash(path: &str) -> bool {
+    let Ok(script) = fs::read_to_string(path) else {
+        return false;
+    };
+    let Some(interpreter) = script
+        .lines()
+        .next()
+        .and_then(|line| line.strip_prefix("#!"))
+    else {
+        return false;
+    };
+    let mut cache = BASH_INTERPRETERS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    *cache.entry(interpreter.to_string()).or_insert_with(|| {
+        let mut words = interpreter.split_whitespace();
+        let Some(shell) = words.next() else {
+            return false;
+        };
+        // Only bash sets `BASH_VERSION`, unless it is inherited from the environment.
+        std::process::Command::new(shell)
+            .args(words)
+            .args(["-c", "printf %s \"$BASH_VERSION\""])
+            .env_remove("BASH_VERSION")
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .is_ok_and(|output| output.status.success() && !output.stdout.is_empty())
+    })
+}
+
+/// Asserts that `ours` failed to write to closed stdout like `upstream`, which ran the
+/// upstream script `upstream_path` of `program`.
+///
+/// The exit status must be the same. The message is that of the shell running the upstream
+/// script, so it is compared only if that shell is bash, apart from the line number that
+/// bash adds. Other shells word it in their own way, e.g. dash, which is `/bin/sh` on Debian
+/// and Ubuntu, reports `$0: 129: printf: printf: I/O error`.
+fn assert_like_upstream_shell(
+    ours: &Outcome,
+    upstream: &Outcome,
+    program: &str,
+    upstream_path: &str,
+    what: &str,
+) {
+    if runs_under_bash(upstream_path) {
+        let programs = [program, upstream_path];
+        assert_eq!(
+            (strip_program_names(&ours.stderr, &programs), ours.status),
+            (
+                strip_shell_line_numbers(&strip_program_names(&upstream.stderr, &programs)),
+                upstream.status
+            ),
+            "{what} differs from upstream"
+        );
+    } else {
+        assert_eq!(ours.status, upstream.status, "{what} differs from upstream");
+    }
+}
+
+// Test that the wrappers report failing to write their own output to closed stdout like bash
+// running the upstream script, and with the exit status of upstream.
 add_test!(wrappers_fail_to_write_closed_stdout, async {
     let dir = tempfile::tempdir().unwrap();
     setup(dir.path());
@@ -527,15 +596,7 @@ add_test!(wrappers_fail_to_write_closed_stdout, async {
 
             if let Some(upstream_path) = find_upstream_binary(program) {
                 let upstream = run(BinaryType::system(program)).await;
-                let programs = [program, upstream_path.as_str()];
-                assert_eq!(
-                    (strip_program_names(&ours.stderr, &programs), ours.status),
-                    (
-                        strip_shell_line_numbers(&strip_program_names(&upstream.stderr, &programs)),
-                        upstream.status
-                    ),
-                    "{what} differs from upstream"
-                );
+                assert_like_upstream_shell(&ours, &upstream, program, &upstream_path, &what);
             }
         }
     }
@@ -557,15 +618,7 @@ add_test!(wrappers_fail_to_write_closed_stdout, async {
     );
     if let Some(upstream_path) = find_upstream_binary("xzmore") {
         let upstream = run(BinaryType::system("xzmore")).await;
-        let programs = ["xzmore", upstream_path.as_str()];
-        assert_eq!(
-            (strip_program_names(&ours.stderr, &programs), ours.status),
-            (
-                strip_shell_line_numbers(&strip_program_names(&upstream.stderr, &programs)),
-                upstream.status
-            ),
-            "xzmore b.xz differs from upstream"
-        );
+        assert_like_upstream_shell(&ours, &upstream, "xzmore", &upstream_path, "xzmore b.xz");
     }
 
     let grep = dir.path().join(GREP_WITHOUT_LABEL);
