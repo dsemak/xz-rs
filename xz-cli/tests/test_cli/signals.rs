@@ -1036,7 +1036,7 @@ fn signal_terminates_xzgrep_at_once() {
         child.kill(sig, false);
 
         let status = child.wait_for_exit();
-        let grep_running = child.group_exists();
+        let grep_running = fixture.script_exists();
         std::fs::remove_file(&fixture.gate).unwrap();
         drop(stdin);
         assert_eq!(status.signal(), Some(sig), "{what}: {status:?}");
