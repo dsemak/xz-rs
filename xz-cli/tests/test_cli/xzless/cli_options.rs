@@ -2,21 +2,32 @@ use super::{run_lzless, run_xzless};
 use crate::add_test;
 use crate::common::Fixture;
 
-// Test that `--help` exits successfully and prints usage text.
+// Test that `--help` exits successfully and prints usage text, which unlike that of upstream
+// doesn't end with where to report bugs.
 add_test!(help_option_prints_usage, async {
     let mut fixture = Fixture::with_file("dummy.txt", b"pupupu");
 
     let out = fixture.run_cargo("xzless", &["--help"]).await;
     assert!(out.status.success());
-    assert!(out.stdout.contains("Usage:"));
+    assert!(out.stdout.starts_with("Usage: xzless "), "{}", out.stdout);
+    assert!(
+        out.stdout
+            .ends_with("\n\nOPTIONs are the same as for 'less'.\n\n"),
+        "{}",
+        out.stdout
+    );
 });
 
-// Test that `--version` exits successfully.
+// Test that `--version` exits successfully and, unlike upstream, names this implementation.
 add_test!(version_option_succeeds, async {
     let mut fixture = Fixture::with_file("dummy.txt", b"yayayay");
 
     let out = fixture.run_cargo("xzless", &["--version"]).await;
     assert!(out.status.success());
+    assert_eq!(
+        out.stdout,
+        format!("xzless (xz-rs) {}\n", env!("CARGO_PKG_VERSION"))
+    );
 });
 
 // Like upstream, which runs `less "$@"`, options can take their value from the next argument,

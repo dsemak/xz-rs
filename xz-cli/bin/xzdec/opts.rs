@@ -104,7 +104,8 @@ impl XzDecOpts {
 }
 
 /// Returns the text of `--help` of `tool` named `program`, like that of upstream without the
-/// addresses for reporting bugs and of the home page of XZ Utils, which `xz --help` omits too.
+/// addresses for reporting bugs and of the home page of XZ Utils, which are left out
+/// deliberately, as `xz --help` leaves them out.
 fn help(tool: &Tool, program: &str) -> String {
     format!(
         "Usage: {program} [OPTION]... [FILE]...\n\
@@ -124,7 +125,8 @@ fn help(tool: &Tool, program: &str) -> String {
 }
 
 /// Returns the text of `--version` of `tool`: the versions of this implementation and of
-/// liblzma, like `xz --version`.
+/// liblzma, like `xz --version`. The first line deliberately differs from upstream, which
+/// prints `(XZ Utils) 5.8.4` after the name.
 fn version(tool: &Tool) -> String {
     format!(
         "{} (xz-rs) {}\nliblzma {LiblzmaVersion}\n",

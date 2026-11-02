@@ -3,21 +3,34 @@ use crate::common::Fixture;
 
 use super::sample_fixture;
 
-// Test that `--help` exits successfully and prints usage text.
+// Test that `--help` exits successfully and prints usage text, which unlike that of upstream
+// doesn't end with where to report bugs.
 add_test!(help_option_prints_usage, async {
     let mut fixture = Fixture::with_file("dummy.txt", b"dummy");
 
-    let out = fixture.run_cargo("xzgrep", &["--help"]).await;
+    let out = fixture
+        .run_cargo_with_env("xzgrep", &["--help"], &[("GREP", "")])
+        .await;
     assert!(out.status.success());
-    assert!(out.stdout.contains("Usage:"));
+    assert!(out.stdout.starts_with("Usage: xzgrep "), "{}", out.stdout);
+    assert!(
+        out.stdout
+            .ends_with("\n\nOPTIONs are the same as for 'grep'.\n\n"),
+        "{}",
+        out.stdout
+    );
 });
 
-// Test that `--version` exits successfully.
+// Test that `--version` exits successfully and, unlike upstream, names this implementation.
 add_test!(version_option_succeeds, async {
     let mut fixture = Fixture::with_file("dummy.txt", b"dummy");
 
     let out = fixture.run_cargo("xzgrep", &["--version"]).await;
     assert!(out.status.success());
+    assert_eq!(
+        out.stdout,
+        format!("xzgrep (xz-rs) {}\n", env!("CARGO_PKG_VERSION"))
+    );
 });
 
 // Options that take a separate argument must be forwarded to grep together with it instead

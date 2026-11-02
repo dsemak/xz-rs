@@ -754,7 +754,12 @@ const MASK_CASES: &[MaskCase] = &[
 
 /// Returns the name of a UTF-8 locale that exists, if any.
 fn utf8_locale() -> Option<&'static str> {
-    [c"C.UTF-8", c"en_US.UTF-8"].into_iter().find_map(|name| {
+    existing_locale(&[c"C.UTF-8", c"en_US.UTF-8"])
+}
+
+/// Returns the first of the locales `names` that exists, if any.
+fn existing_locale(names: &[&'static std::ffi::CStr]) -> Option<&'static str> {
+    names.iter().find_map(|name| {
         // SAFETY: the name is a valid C string, and the locale is freed only if it exists.
         let locale =
             unsafe { libc::newlocale(libc::LC_CTYPE_MASK, name.as_ptr(), std::ptr::null_mut()) };
@@ -792,6 +797,32 @@ async fn run_masked(case: &MaskCase, binary: &BinaryType, locale: &str) -> Outco
         status: output.status.code(),
     }
 }
+
+// Test that in a locale whose character set is neither ASCII nor UTF-8, such as ISO-8859-1,
+// every byte that isn't a printable ASCII character is masked like in the C locale, so that
+// the messages stay valid UTF-8. This deliberately differs from upstream, which prints the
+// bytes that are printable characters in that character set as they are. The test is skipped
+// if no such locale is installed, but a unit test of `nonprint` pins the masking anyway.
+add_test!(non_utf8_locale_is_masked_like_c_locale, async {
+    let Some(locale) = existing_locale(&[
+        c"en_US.ISO8859-1",
+        c"en_US.ISO-8859-1",
+        c"en_US.iso88591",
+        c"de_DE.ISO8859-1",
+    ]) else {
+        return;
+    };
+    for case in MASK_CASES {
+        let ours = run_masked(case, &BinaryType::cargo(case.program), locale).await;
+        assert_eq!(
+            (ours.stderr.as_str(), ours.status),
+            (case.c_stderr, Some(case.status)),
+            "{} {:?} in {locale}",
+            case.program,
+            case.args
+        );
+    }
+});
 
 // Test that non-printable characters in names and option values are masked in diagnostics
 // like upstream does in the C locale, where so are all bytes of non-ASCII characters, and in

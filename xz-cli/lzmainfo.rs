@@ -136,7 +136,8 @@ fn parse_args(args: Vec<OsString>, stop_at_operand: bool) -> Result<Command, get
 }
 
 /// Returns the text of `--help` of the program `program`, like that of upstream without the
-/// addresses for reporting bugs and of the home page of XZ Utils, which `xz --help` omits too.
+/// addresses for reporting bugs and of the home page of XZ Utils, which are left out
+/// deliberately, as `xz --help` leaves them out.
 fn help(program: &str) -> String {
     format!(
         "Usage: {program} [--help] [--version] [FILE]...\n\
@@ -145,7 +146,8 @@ fn help(program: &str) -> String {
     )
 }
 
-/// Returns the text of `--version`.
+/// Returns the text of `--version`, which like `xz --version` deliberately names this
+/// implementation and its version number, where upstream prints `lzmainfo (XZ Utils) 5.8.4`.
 fn version() -> String {
     format!("{PROGRAM_NAME} (xz-rs) {}\n", env!("CARGO_PKG_VERSION"))
 }

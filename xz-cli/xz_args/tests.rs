@@ -796,6 +796,29 @@ fn texts_are_printed_at_their_option() {
     );
 }
 
+/// Test that, unlike those of upstream, the help and the long help end before where to report
+/// bugs and the home page of XZ Utils, and that the version names this implementation.
+#[test]
+fn help_and_version_differ_from_upstream() {
+    use Invocation::{Lzcat, Lzma, Unlzma, Unxz, Xz, Xzcat};
+
+    let end = "\n\nWith no FILE, or when FILE is -, read standard input.\n";
+    for invocation in [Xz, Unxz, Xzcat, Lzma, Unlzma, Lzcat] {
+        for option in ["--help", "--long-help"] {
+            let help = printed(invocation, &[option]);
+            assert!(help.ends_with(end), "{invocation:?} {option}: {help}");
+        }
+    }
+    assert_eq!(
+        printed(Xz, &["--version"]),
+        format!(
+            "xz (xz-rs) {}\nliblzma {}\n",
+            env!("CARGO_PKG_VERSION"),
+            xz_core::LiblzmaVersion
+        )
+    );
+}
+
 /// Test that `--filters-help` is shown without the introduction if `--robot` is given
 /// before it, and that errors in the options before it are reported instead, but not those
 /// after it.

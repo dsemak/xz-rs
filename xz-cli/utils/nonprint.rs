@@ -9,8 +9,11 @@
 //!   character.
 //! - In the C and POSIX locales, whose character set is ASCII, each byte that isn't a
 //!   printable ASCII character is masked, so that every byte of a multibyte character is.
-//!   So is every byte above 0x7F in the other, rare character sets, of which upstream prints
-//!   the printable characters as they are, so that the messages stay valid UTF-8.
+//! - In the other, rare character sets, such as ISO-8859-1, every byte above 0x7F is masked
+//!   too, like in the C locale. Upstream prints the bytes that are printable characters in
+//!   such a character set as they are, so that it prints the UTF-8 bytes C3 A9 as C3 and `?`
+//!   in ISO-8859-1. This is deliberately not reproduced, so that the messages stay valid
+//!   UTF-8.
 //!
 //! On Windows, where names are WTF-8, the three bytes of an unpaired surrogate are masked
 //! each, and control characters are those that aren't printable.
@@ -100,7 +103,13 @@ fn locale_charset() -> Charset {
     // SAFETY: nl_langinfo() returns a valid C string, which is copied before the locale can
     // change again.
     let codeset = unsafe { std::ffi::CStr::from_ptr(libc::nl_langinfo(libc::CODESET)) };
-    let codeset = codeset.to_bytes();
+    codeset_charset(codeset.to_bytes())
+}
+
+/// Returns the character set in which to mask for the name `codeset` of the character set of
+/// the locale: UTF-8 for UTF-8, and ASCII, like in the C locale, for every other one.
+#[cfg(unix)]
+fn codeset_charset(codeset: &[u8]) -> Charset {
     if codeset.eq_ignore_ascii_case(b"UTF-8") || codeset.eq_ignore_ascii_case(b"UTF8") {
         Charset::Utf8
     } else {
@@ -309,6 +318,21 @@ mod tests {
         assert_eq!(mask_ascii("a b~\t\u{7f}\n"), "a b~???");
         assert_eq!(mask_ascii("h\u{e9}llo"), "h??llo");
         assert_eq!(mask_ascii("\u{200b}"), "???");
+    }
+
+    /// Test that a character set other than UTF-8, such as ISO-8859-1, is masked like
+    /// ASCII, unlike with upstream, so that the bytes above 0x7F are masked and the messages
+    /// stay valid UTF-8.
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_codeset_is_masked_like_ascii() {
+        for codeset in [&b"UTF-8"[..], b"utf8"] {
+            assert_eq!(codeset_charset(codeset), Charset::Utf8);
+        }
+        for codeset in [&b"US-ASCII"[..], b"ISO8859-1", b"ISO-8859-15", b"CP1252"] {
+            assert_eq!(codeset_charset(codeset), Charset::Ascii);
+        }
+        assert_eq!(mask_in(Charset::Ascii, b"h\xe9llo"), "h?llo");
     }
 
     /// Test that the bytes of a name that isn't valid UTF-8 are masked as they are.

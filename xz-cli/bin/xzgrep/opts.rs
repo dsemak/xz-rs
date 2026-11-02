@@ -3,6 +3,12 @@
 //! Mirrors the option parsing of the upstream `xzgrep` script: options are forwarded to
 //! `grep` together with their arguments, clustered short options are split where needed, and
 //! the first operand is the pattern unless `-e`, `-f` or an equivalent long option was given.
+//!
+//! Options after the operands are options too, as when dash runs the upstream script (as on
+//! Debian and Ubuntu), unless `POSIXLY_CORRECT` is set, which ends the options at the first
+//! operand. bash, which runs the script on macOS and Fedora, sets that variable in its POSIX
+//! mode, so there `xzgrep PATTERN FILE -n` searches a file named `-n`. The behaviour of dash
+//! is kept deliberately, like that of GNU `grep`, and `POSIXLY_CORRECT` gives that of bash.
 
 use std::collections::VecDeque;
 use std::env;
@@ -89,7 +95,11 @@ pub struct ParsedArgs {
 /// # Errors
 ///
 /// Returns the message to print if an option is not supported, if an option lacks its
-/// argument, or if the pattern is missing.
+/// argument, or if the pattern is missing. For the last two, upstream exits through
+/// `${1?message}`, which the shell prints after the path of the script and the number of the
+/// line of that message, such as `/usr/bin/xzgrep: line 162: 1: Missing pattern; ...` with
+/// bash. Instead, the message is printed after the program name alone, which is kept
+/// deliberately (see `main()` for the exit status).
 pub fn parse_args(
     argv0: &OsStr,
     args: &[OsString],

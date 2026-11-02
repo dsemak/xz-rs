@@ -410,7 +410,9 @@ impl Drop for KeypressMode {
     }
 }
 
-/// Returns the usage text.
+/// Returns the usage text: that of upstream without its last line, `Report bugs to
+/// <xz@tukaani.org>.`, and the blank line before it, which are left out deliberately, like the
+/// addresses that `xz --help` leaves out.
 fn usage(parsed: &opts::ParsedArgs) -> String {
     let name = parsed.program_name.to_string_lossy();
     format!(
@@ -427,6 +429,9 @@ fn print_usage(parsed: &opts::ParsedArgs) -> i32 {
 }
 
 /// Print version text to stdout.
+///
+/// Like `xz --version`, the version deliberately names this implementation and its version
+/// number, where upstream prints `(XZ Utils) 5.8.4` after the name.
 ///
 /// Returns the exit status of [`script_write_stdout`].
 fn print_version(parsed: &opts::ParsedArgs) -> i32 {

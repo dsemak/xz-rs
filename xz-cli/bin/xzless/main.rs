@@ -200,6 +200,10 @@ fn exec(mut less: Command) -> io::Error {
 /// Print usage text to stdout, with `name` as the name of the program and `program_path` in
 /// the message if it fails.
 ///
+/// Unlike that of upstream, the usage doesn't end with the line `Report bugs to
+/// <xz@tukaani.org>.`, which is left out deliberately, like the addresses that `xz --help`
+/// leaves out.
+///
 /// Returns the exit status of [`script_write_stdout`].
 fn print_usage(program_path: &OsStr, name: &str) -> i32 {
     let usage = format!(
@@ -212,6 +216,9 @@ OPTIONs are the same as for '{LESS}'.\n\n",
 }
 
 /// Print version text to stdout, with `program_path` in the message if it fails.
+///
+/// Like `xz --version`, the version deliberately names this implementation and its version
+/// number, where upstream prints `(XZ Utils) 5.8.4` after the name.
 ///
 /// Returns the exit status of [`script_write_stdout`].
 fn print_version(program_path: &OsStr) -> i32 {

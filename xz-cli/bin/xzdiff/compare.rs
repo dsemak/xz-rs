@@ -7,6 +7,11 @@
 //! standard input. Which files are compressed is decided from their names alone. Like
 //! upstream, the decompressors are separate processes, `xz` (see [`xz_command`]) for the
 //! formats that it supports.
+//!
+//! When both files are compressed and the second one is `-`, it stands for the decompressed
+//! standard input, like with `- FILE` and with `diff` and `cmp`. This deliberately doesn't
+//! reproduce a bug of upstream, which runs the decompressor of the second file with
+//! `</dev/null`, so that `xzdiff FILE -` and `xzcmp FILE -` compare to empty input.
 
 use std::ffi::{OsStr, OsString};
 #[cfg(not(unix))]
@@ -133,9 +138,8 @@ pub fn run(
                 {
                     Invocation::piped([STDIN_OPERAND.into(), STDIN_OPERAND.into()], feed1)
                 }
-                // Unlike upstream, which runs the decompressor of the second file with
-                // `</dev/null`, `FILE -` compares to the decompressed standard input, like
-                // `- FILE` and `diff` do, instead of to empty input.
+                // Unlike upstream, `FILE -` compares to the decompressed standard input (see
+                // the module documentation).
                 (Some(feed1), Some(feed2)) => {
                     return compare_both_decompressed(
                         names,

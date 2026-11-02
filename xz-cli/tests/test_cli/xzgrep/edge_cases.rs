@@ -3,13 +3,26 @@ use crate::common::Fixture;
 
 use super::sample_fixture;
 
-// Missing pattern should yield exit code 2.
+// Like when dash runs upstream, a missing pattern or option argument yields exit code 2, and
+// unlike with either shell, the message has no line number.
 add_test!(missing_pattern_yields_exit_2, async {
     let mut fixture = Fixture::with_file("file.txt", b"hello\n");
 
     let out = fixture.run_cargo("xzgrep", &["-n"]).await;
-    assert!(out.status.code() == Some(2));
-    assert!(out.stderr.contains("Missing pattern"));
+    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(
+        out.stderr,
+        "xzgrep: Missing pattern; try 'xzgrep --help' for help\n"
+    );
+
+    for option in ["-e", "--regexp", "-A"] {
+        let out = fixture.run_cargo("xzgrep", &["-n", option]).await;
+        assert_eq!(out.status.code(), Some(2), "{option}");
+        assert_eq!(
+            out.stderr,
+            format!("xzgrep: {option} option requires an argument\n")
+        );
+    }
 });
 
 // Missing compressed file should yield exit code 2.

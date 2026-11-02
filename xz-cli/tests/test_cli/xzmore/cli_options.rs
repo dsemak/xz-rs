@@ -1,7 +1,8 @@
 use crate::add_test;
 use crate::common::Fixture;
 
-// Test that `--help` exits successfully and prints usage text.
+// Test that `--help` exits successfully and prints usage text, which unlike that of upstream
+// doesn't end with where to report bugs.
 add_test!(help_option_prints_usage, async {
     let mut fixture = Fixture::with_file("dummy.txt", b"pupupu");
 
@@ -9,10 +10,15 @@ add_test!(help_option_prints_usage, async {
         .run_cargo_with_env("xzmore", &["--help"], &[("PAGER", "cat")])
         .await;
     assert!(out.status.success());
-    assert!(out.stdout.contains("Usage:"));
+    assert!(out.stdout.starts_with("Usage: xzmore "), "{}", out.stdout);
+    assert!(
+        out.stdout.ends_with("contents of xz compressed FILEs.\n"),
+        "{}",
+        out.stdout
+    );
 });
 
-// Test that `--version` exits successfully.
+// Test that `--version` exits successfully and, unlike upstream, names this implementation.
 add_test!(version_option_succeeds, async {
     let mut fixture = Fixture::with_file("dummy.txt", b"yayayay");
 
@@ -20,6 +26,10 @@ add_test!(version_option_succeeds, async {
         .run_cargo_with_env("xzmore", &["--version"], &[("PAGER", "cat")])
         .await;
     assert!(out.status.success());
+    assert_eq!(
+        out.stdout,
+        format!("xzmore (xz-rs) {}\n", env!("CARGO_PKG_VERSION"))
+    );
 });
 
 // Test that `lzmore`, which upstream installs as a link to xzmore, is installed and is

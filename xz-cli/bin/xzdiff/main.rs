@@ -69,6 +69,9 @@ fn run(parsed: &opts::ParsedArgs) -> i32 {
 
 /// Print usage text to stdout.
 ///
+/// The line `Report bugs to <xz@tukaani.org>.` that ends the usage of upstream is left
+/// out deliberately, like the addresses that `xz --help` leaves out.
+///
 /// Returns the exit status of [`script_write_stdout`].
 fn print_usage(parsed: &opts::ParsedArgs) -> i32 {
     let name = parsed.program_name.to_string_lossy();
@@ -86,6 +89,9 @@ OPTIONs are the same as for '{compare_display}'.\n\n",
 }
 
 /// Print version text to stdout.
+///
+/// Like `xz --version`, the version deliberately names this implementation and its version
+/// number, where upstream prints `(XZ Utils) 5.8.4` after the name.
 ///
 /// Returns the exit status of [`script_write_stdout`].
 fn print_version(parsed: &opts::ParsedArgs) -> i32 {

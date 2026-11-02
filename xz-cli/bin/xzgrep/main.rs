@@ -26,6 +26,11 @@ mod opts;
 
 /// Runs `xzgrep`, which also runs as `xzegrep`, `xzfgrep`, `lzgrep`, `lzegrep` and `lzfgrep`,
 /// the names that upstream installs as links to it.
+///
+/// If an option is not supported, the exit status is 2, like with upstream. If an option
+/// lacks its argument or the pattern is missing, upstream exits through `${1?message}`, whose
+/// status depends on the shell: 1 with bash, 2 with dash. The status 2 of dash, which is that
+/// of `grep` for errors, is kept deliberately.
 pub(crate) fn main() {
     let argv0 = env::args_os().next().unwrap_or_default();
     let args: Vec<OsString> = env::args_os().skip(1).collect();
@@ -33,9 +38,6 @@ pub(crate) fn main() {
     let parsed = match opts::parse_args(&argv0, &args, &opts::Environment::from_process()) {
         Ok(parsed) => parsed,
         Err(message) => {
-            // Like upstream for an unsupported option. For a missing option argument or
-            // pattern, upstream exits through `${1?}`, whose status depends on the shell (1
-            // for bash, 2 for dash), so grep's error status 2 is used too.
             eprintln!("{message}");
             process::exit(2);
         }
@@ -126,6 +128,9 @@ fn run(parsed: &opts::ParsedArgs) -> i32 {
 
 /// Print usage text to stdout.
 ///
+/// The line `Report bugs to <xz@tukaani.org>.` that ends the usage of upstream is left
+/// out deliberately, like the addresses that `xz --help` leaves out.
+///
 /// Returns the exit status of [`script_write_stdout`].
 fn print_usage(parsed: &opts::ParsedArgs) -> i32 {
     let name = parsed.program_name.to_string_lossy();
@@ -141,6 +146,9 @@ OPTIONs are the same as for '{grep_display}'.\n\n",
 }
 
 /// Print version text to stdout.
+///
+/// Like `xz --version`, the version deliberately names this implementation and its version
+/// number, where upstream prints `(XZ Utils) 5.8.4` after the name.
 ///
 /// Returns the exit status of [`script_write_stdout`].
 fn print_version(parsed: &opts::ParsedArgs) -> i32 {

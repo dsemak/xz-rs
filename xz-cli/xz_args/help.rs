@@ -1,5 +1,10 @@
 //! Texts that the options of `xz` print before exiting: the help, the version and the
 //! memory usage limits.
+//!
+//! Deliberately unlike upstream, the help doesn't say where to report bugs or name the home
+//! page of XZ Utils, which are for XZ Utils rather than this implementation, and the version
+//! names this implementation (see [`version`]). The help and the version of `xzdec`,
+//! `lzmadec`, `lzmainfo` and the scripts differ from upstream in the same way.
 
 use xz_core::options::{default_mt_memlimit, total_ram};
 use xz_core::{cpu_threads, LiblzmaVersion};
@@ -168,6 +173,9 @@ pub(super) fn help(program: &str, long: bool) -> String {
 /// built with, which is its own version. This implementation follows the behaviour of the XZ
 /// Utils release whose headers it is built with, so it prints their version number too, which
 /// scripts that require a minimum version of `xz` compare like that of upstream.
+///
+/// Without `robot`, the first line deliberately names this implementation and its own version
+/// number, `xz (xz-rs) VERSION`, where upstream prints `xz (XZ Utils) 5.8.4`.
 pub(super) fn version(robot: bool) -> String {
     if robot {
         format!(
