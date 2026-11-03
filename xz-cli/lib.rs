@@ -10,7 +10,9 @@
 //! status 1 if that fails. See [`exit_success`].
 //!
 //! The man pages of the programs of this package are those of upstream XZ Utils 5.8.4, in
-//! `man/man1` at the root of the repository, for example `man -M man xz` from there.
+//! `man/man1` at the root of the repository. Some man(1) implementations, such as the one on
+//! macOS, do not resolve a relative `-M` path, so pass the absolute path of the `man`
+//! directory, for example `man -M "$PWD/man" xz` from the root of the repository.
 
 mod args;
 mod config;
