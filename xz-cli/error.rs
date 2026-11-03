@@ -108,9 +108,11 @@ impl ExitStatus {
 pub struct Report {
     /// Aggregated exit status.
     pub status: ExitStatus,
-    /// All per-file and invocation-level diagnostics encountered.
+    /// All per-file and invocation-level diagnostics encountered, unless the report prints
+    /// them as they are recorded (see [`Self::printing_to_stderr`]).
     pub diagnostics: Vec<Diagnostic>,
-    /// The messages of the progress indicator of `--verbose`, in order.
+    /// The messages of the progress indicator of `--verbose`, in order, unless the report
+    /// prints them as they are recorded.
     pub progress: Vec<ProgressMessage>,
     /// Quiet level with which the diagnostics and the messages of the progress indicator
     /// are printed to stderr as soon as they are recorded, if they are.
@@ -122,6 +124,11 @@ impl Report {
     /// indicator to stderr as soon as it is recorded, like upstream `xz` reports them while
     /// it processes the files, leaving out the diagnostics that the quiet level `quiet`
     /// suppresses (see [`format_diagnostic_for_stderr`]).
+    ///
+    /// Like upstream, which keeps nothing of a message once it has printed it, the report
+    /// keeps neither the diagnostics nor the messages of the progress indicator, so that the
+    /// memory it uses stays bounded however many files are processed; only
+    /// [`Self::status`] is updated.
     pub(crate) fn printing_to_stderr(quiet: u8) -> Self {
         Self {
             print_quiet: Some(quiet),
@@ -141,8 +148,8 @@ impl Report {
     /// each message while it processes a file, `progress` is called before each line, as
     /// upstream prints each additional line (see [`Error::detail`]) with a message of its
     /// own. It isn't called if the report prints the diagnostics as they are recorded and
-    /// `-q/-qq` suppresses this one; otherwise the messages it returns are kept even if
-    /// [`Self::stderr_messages`] leaves out the diagnostic.
+    /// `-q/-qq` suppresses this one. If the report keeps the diagnostics, the messages it
+    /// returns are kept even if [`Self::stderr_messages`] leaves out the diagnostic.
     pub(crate) fn record_with_progress(
         &mut self,
         cause: DiagnosticCause,
@@ -165,7 +172,9 @@ impl Report {
                 }
             }
         }
-        self.diagnostics.push(diagnostic);
+        if self.print_quiet.is_none() {
+            self.diagnostics.push(diagnostic);
+        }
     }
 
     /// Records a message of the progress indicator, which follows the diagnostics recorded
@@ -179,12 +188,13 @@ impl Report {
     fn push_progress(&mut self, lines: usize, text: String) {
         if self.print_quiet.is_some() {
             print_message(&text);
+        } else {
+            self.progress.push(ProgressMessage {
+                diagnostics: self.diagnostics.len(),
+                lines,
+                text,
+            });
         }
-        self.progress.push(ProgressMessage {
-            diagnostics: self.diagnostics.len(),
-            lines,
-            text,
-        });
     }
 
     /// Prints `line` of the progress indicator on a terminal to stderr without ending the
@@ -199,8 +209,8 @@ impl Report {
         }
     }
 
-    /// Returns the diagnostics and the messages of the progress indicator in the order in
-    /// which they are printed to stderr, formatting the diagnostics with
+    /// Returns the diagnostics and the messages of the progress indicator kept in the report
+    /// in the order in which they are printed to stderr, formatting the diagnostics with
     /// [`format_diagnostic_for_stderr`] and leaving out those that `quiet` suppresses.
     ///
     /// A diagnostic is split where messages of the progress indicator are printed between its
@@ -1296,6 +1306,47 @@ mod tests {
             report.stderr_messages(0),
             ["a: 1 B", "xz: a?b: File is empty"]
         );
+    }
+
+    /// Test that, like upstream, which keeps nothing of a message it has printed, a report
+    /// that prints the diagnostics as they are recorded keeps none of them, so that its memory
+    /// stays bounded with an endless list of files that fail, while the exit status still
+    /// reflects them.
+    #[test]
+    fn printing_report_keeps_no_diagnostics() {
+        // With `-qq`, the diagnostics are recorded without being printed by the test, which
+        // also means that the progress indicator isn't called for them.
+        let mut report = Report::printing_to_stderr(2);
+        for _ in 0..1000 {
+            report.record(
+                DiagnosticCause::from(Warning::UnsupportedCheck),
+                "xz",
+                Some(Path::new("a")),
+            );
+            report.record_with_progress(
+                DiagnosticCause::from(Error::ListFileEmpty),
+                "xz",
+                Some(Path::new("b")),
+                || Some("b: 1 B".into()),
+            );
+        }
+
+        assert!(report.diagnostics.is_empty());
+        assert_eq!(report.status.code(), 1);
+    }
+
+    /// Test that, like upstream, a report that prints the messages of the progress indicator
+    /// as they are recorded keeps none of them, so that its memory stays bounded with `-v` and
+    /// an endless list of files.
+    #[test]
+    fn printing_report_keeps_no_progress() {
+        // The message is printed, as an empty line, to the stderr of the test, which the test
+        // harness doesn't capture.
+        let mut report = Report::printing_to_stderr(0);
+        report.record_progress(String::new());
+
+        assert!(report.progress.is_empty());
+        assert_eq!(report.status.code(), 0);
     }
 
     /// Test that, like upstream on Windows, refusing to write to a device that the output
