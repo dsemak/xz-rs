@@ -200,17 +200,16 @@ fn exec(mut less: Command) -> io::Error {
 /// Print usage text to stdout, with `name` as the name of the program and `program_path` in
 /// the message if it fails.
 ///
-/// Unlike that of upstream, the usage doesn't end with the line `Report bugs to
-/// <xz@tukaani.org>.`, which is left out deliberately, like the addresses that `xz --help`
-/// leaves out.
+/// The text is that of upstream, except that the usage doesn't end with the line `Report bugs
+/// to <xz@tukaani.org>.` and the blank line before it, which are left out deliberately, like
+/// the addresses that `xz --help` leaves out.
 ///
 /// Returns the exit status of [`script_write_stdout`].
 fn print_usage(program_path: &OsStr, name: &str) -> i32 {
     let usage = format!(
         "Usage: {name} [OPTION]... [FILE]...\n\
-Display FILEs in a pager, using their uncompressed contents if they are\n\
-compressed. If no FILE is specified, read from standard input.\n\n\
-OPTIONs are the same as for '{LESS}'.\n\n",
+Like '{LESS}', but operate on the uncompressed contents of xz compressed FILEs.\n\n\
+Options are the same as for '{LESS}'.\n",
     );
     script_write_stdout(program_path, usage.as_bytes())
 }
