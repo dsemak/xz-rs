@@ -637,3 +637,50 @@ add_test!(wrappers_fail_to_write_closed_stdout, async {
         );
     }
 });
+
+// Test that xzdiff and xzcmp still compare the files with standard output closed, so that
+// `diff` or `cmp` reports failing to write the differences, instead of failing on
+// `exec 3>&1` like upstream in bash. The message is that of `diff` or `cmp`, so only its
+// error is checked.
+add_test!(wrappers_compare_with_closed_stdout, async {
+    let dir = tempfile::tempdir().unwrap();
+    setup(dir.path());
+    for program in ["xzdiff", "xzcmp"] {
+        let mut command = BinaryType::cargo(program).command();
+        command.args(["b.xz", "full.xz"]);
+        let ours = run_closed(command, &[STDOUT], dir.path()).await;
+        assert_eq!(ours.status, Some(2), "{program}: {}", ours.stderr);
+        assert!(
+            ours.stderr.ends_with("Bad file descriptor\n"),
+            "{program}: {}",
+            ours.stderr
+        );
+
+        let mut command = BinaryType::cargo(program).command();
+        command.args(["b.xz", "b.xz"]);
+        let ours = run_closed(command, &[STDOUT], dir.path()).await;
+        assert_eq!(
+            (ours.stderr.as_str(), ours.status),
+            ("", Some(0)),
+            "{program}"
+        );
+    }
+});
+
+// Test that xzgrep without files reports reading closed standard input, where the upstream
+// pipeline waits forever, so it isn't run.
+add_test!(xzgrep_reads_closed_stdin, async {
+    let dir = tempfile::tempdir().unwrap();
+    setup(dir.path());
+    let mut command = BinaryType::cargo("xzgrep").command();
+    command.arg("hello");
+    let ours = run_closed(command, &[STDIN], dir.path()).await;
+    assert_eq!(
+        (ours.stdout.as_str(), ours.stderr.as_str(), ours.status),
+        (
+            "",
+            "xz: (stdin): Read error: Bad file descriptor\n",
+            Some(2)
+        )
+    );
+});

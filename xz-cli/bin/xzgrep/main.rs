@@ -79,6 +79,13 @@ pub(crate) fn main() {
 /// - `2` or more: an error occurred with some file; it is unknown if matches were found
 /// - `128` plus the signal number: `grep` or a decompressor was terminated by a signal, so
 ///   the remaining files were not searched
+///
+/// Two cases deliberately don't follow upstream, whose behaviour there depends on the shell or
+/// isn't useful. If standard output is closed, upstream fails on `exec 3>&1` before searching,
+/// with status 1 and a message of the shell in bash. Here the files are still searched, and
+/// failing to write the output is reported like any other write error, with status 2. If
+/// standard input is closed and no file is given, the upstream pipeline waits forever, while
+/// here the decompressor reports the read error and the status is 2.
 fn run(parsed: &opts::ParsedArgs) -> i32 {
     // Like upstream, `-` may be given with other files and more than once: each one is
     // decompressed from what is left of standard input.

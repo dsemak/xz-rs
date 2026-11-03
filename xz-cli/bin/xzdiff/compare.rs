@@ -12,6 +12,11 @@
 //! standard input, like with `- FILE` and with `diff` and `cmp`. This deliberately doesn't
 //! reproduce a bug of upstream, which runs the decompressor of the second file with
 //! `</dev/null`, so that `xzdiff FILE -` and `xzcmp FILE -` compare to empty input.
+//!
+//! If standard output is closed, upstream fails on `exec 3>&1` before comparing, with status 1
+//! and a message of the shell in bash. This deliberately doesn't reproduce that behaviour,
+//! which depends on the shell: the files are still compared, and `diff` or `cmp` reports that
+//! it fails to write the differences, which makes the status 2.
 
 use std::ffi::{OsStr, OsString};
 #[cfg(not(unix))]
