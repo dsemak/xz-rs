@@ -410,14 +410,15 @@ impl Drop for KeypressMode {
     }
 }
 
-/// Returns the usage text: that of upstream without its last line, `Report bugs to
-/// <xz@tukaani.org>.`, and the blank line before it, which are left out deliberately, like the
-/// addresses that `xz --help` leaves out.
+/// Returns the usage text.
+///
+/// The line `Report bugs to <xz@tukaani.org>.` that ends the usage of upstream is left
+/// out deliberately, like the addresses that `xz --help` leaves out.
 fn usage(parsed: &opts::ParsedArgs) -> String {
     let name = parsed.program_name.to_string_lossy();
     format!(
         "Usage: {name} [OPTION]... [FILE]...\n\
-Like 'more', but operate on the uncompressed contents of xz compressed FILEs.\n",
+Like 'more', but operate on the uncompressed contents of xz compressed FILEs.\n\n",
     )
 }
 

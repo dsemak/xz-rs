@@ -1,21 +1,27 @@
 use crate::add_test;
 use crate::common::Fixture;
 
-// Test that `--help` exits successfully and prints usage text, which unlike that of upstream
-// doesn't end with where to report bugs.
+/// Returns the usage text of upstream for the program named `name`, without the line
+/// `Report bugs to <xz@tukaani.org>.`, which is left out deliberately, but with the blank line
+/// before it.
+fn usage(name: &str) -> String {
+    format!(
+        "Usage: {name} [OPTION]... [FILE]...\n\
+         Like 'more', but operate on the uncompressed contents of xz compressed FILEs.\n\
+         \n"
+    )
+}
+
+// Test that `--help` exits successfully and prints the usage text of upstream, without the
+// line saying where to report bugs.
 add_test!(help_option_prints_usage, async {
     let mut fixture = Fixture::with_file("dummy.txt", b"pupupu");
 
     let out = fixture
         .run_cargo_with_env("xzmore", &["--help"], &[("PAGER", "cat")])
         .await;
-    assert!(out.status.success());
-    assert!(out.stdout.starts_with("Usage: xzmore "), "{}", out.stdout);
-    assert!(
-        out.stdout.ends_with("contents of xz compressed FILEs.\n"),
-        "{}",
-        out.stdout
-    );
+    assert!(out.status.success(), "{}", out.stderr);
+    assert_eq!(out.stdout, usage("xzmore"));
 });
 
 // Test that `--version` exits successfully and, unlike upstream, names this implementation.
@@ -61,12 +67,7 @@ add_test!(lzmore_prints_its_own_name, async {
 
     let out = fixture.run_cargo("lzmore", &["--help"]).await;
     assert!(out.status.success(), "{}", out.stderr);
-    assert!(
-        out.stdout
-            .starts_with("Usage: lzmore [OPTION]... [FILE]...\n"),
-        "{}",
-        out.stdout
-    );
+    assert_eq!(out.stdout, usage("lzmore"));
 
     let missing = fixture.path("missing");
     let out = fixture

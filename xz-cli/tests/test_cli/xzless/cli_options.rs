@@ -3,14 +3,15 @@ use crate::add_test;
 use crate::common::Fixture;
 
 /// Returns the usage text of upstream for the program named `name`, without the line
-/// `Report bugs to <xz@tukaani.org>.` and the blank line before it, which are left out
-/// deliberately.
+/// `Report bugs to <xz@tukaani.org>.`, which is left out deliberately, but with the blank line
+/// before it.
 fn usage(name: &str) -> String {
     format!(
         "Usage: {name} [OPTION]... [FILE]...\n\
          Like 'less', but operate on the uncompressed contents of xz compressed FILEs.\n\
          \n\
-         Options are the same as for 'less'.\n"
+         Options are the same as for 'less'.\n\
+         \n"
     )
 }
 
