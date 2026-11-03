@@ -8,6 +8,9 @@
 //! `main()`: like upstream `tuklib_open_stdxxx()`, it opens `/dev/null` as each of the
 //! standard streams that is closed, in the direction opposite to its use, and exits with
 //! status 1 if that fails. See [`exit_success`].
+//!
+//! The man pages of the programs of this package are those of upstream XZ Utils 5.8.4, in
+//! `man/man1` at the root of the repository, for example `man -M man xz` from there.
 
 mod args;
 mod config;

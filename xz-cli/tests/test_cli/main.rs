@@ -7,6 +7,7 @@ mod lzcat;
 mod lzma;
 mod lzmadec;
 mod lzmainfo;
+mod man_pages;
 #[cfg(unix)]
 mod signals;
 #[cfg(unix)]

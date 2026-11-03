@@ -1,0 +1,3 @@
+# The man pages are copies of the upstream XZ Utils files and must stay byte for byte
+# identical to them, so no checkout may convert their line endings.
+/man/** -text
