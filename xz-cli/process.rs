@@ -51,9 +51,8 @@ impl<'a> Input<'a> {
         }
     }
 
-    /// Returns the input named on the command line, where `-` stands for stdin. Like
-    /// upstream, an empty file name is not stdin, but is skipped with an error when it is
-    /// processed (see [`open_source_file`]).
+    /// Returns an input named on the command line, where `-` stands for stdin. An empty name
+    /// is not stdin; it fails later in [`open_source_file`].
     fn operand(path: &'a Path) -> Self {
         Self {
             path,
@@ -61,8 +60,7 @@ impl<'a> Input<'a> {
         }
     }
 
-    /// Returns the input named in a list given with `--files` or `--files0`. Like upstream,
-    /// the name is taken literally, so `-` is a file name like any other.
+    /// Returns an input named in a `--files`/`--files0` list, where `-` is an ordinary name.
     fn listed(path: &'a Path) -> Self {
         Self {
             path,
@@ -76,16 +74,14 @@ impl<'a> Input<'a> {
     }
 }
 
-/// Calls `process` with each of `inputs` and then with each input named in `list`, if any,
-/// until it returns [`ControlFlow::Break`].
+/// Calls `process` with each of `inputs` and then with each name in `list` until it breaks.
 ///
-/// Like upstream, which reads one name at a time, each name is read from the list only once
-/// the inputs before it have been processed.
+/// Names are read lazily, one at a time, as xz does.
 ///
 /// # Returns
 ///
-/// [`ControlFlow::Break`] if `process` has returned it, and otherwise the error that ended
-/// the list before its end, if any, which is to be reported about the list.
+/// [`ControlFlow::Break`] if `process` broke; otherwise the error that cut the list short, to
+/// be reported against the list.
 fn for_each_input(
     inputs: &[Input<'_>],
     list: Option<&mut NameList>,
@@ -103,61 +99,25 @@ fn for_each_input(
     ControlFlow::Continue(None)
 }
 
-/// Processes a single file according to the CLI configuration.
+/// Processes one input (`-` is stdin) in the mode given by `config`.
 ///
-/// This is the main entry point for file processing operations. It orchestrates
-/// the complete workflow:
-///
-/// 1. Opens the input file (or stdin if the path is `-`)
-/// 2. Starts the requested operation (compress/decompress/cat/test): like upstream, this
-///    creates the encoder, or detects the format of the input and decodes its headers
-/// 3. Generates the output filename (if needed)
-/// 4. Opens the output destination (file or stdout)
-/// 5. Completes the operation
-/// 6. Copies the owner, permissions and timestamps of the input to the output file and,
-///    unless `--keep` or `--no-sync` is used, synchronizes it to permanent storage
-/// 7. Removes the input file unless `--keep` is used or the output is written to stdout
-///
-/// # Parameters
-///
-/// * `input_path` - Path to the input file, or `-` to read from stdin. Like upstream `xz`,
-///   an empty path is refused.
-/// * `config` - CLI configuration specifying operation mode, levels, and flags
-///
-/// # Operation Modes
-///
-/// - **Compress**: Reads uncompressed data and writes XZ-compressed output
-/// - **Decompress**: Reads XZ/LZMA data and writes decompressed output
-/// - **Cat**: Like decompress but always writes to stdout
-/// - **Test**: Validates compressed data integrity without producing output
+/// The operation is started first, then the output file is named and created. On success the
+/// input's attributes are copied to the output, which is synced unless `--keep` or `--no-sync`,
+/// and the input is removed unless `--keep` or output goes to stdout. Failing to remove the
+/// input is only a warning.
 ///
 /// # Returns
 ///
-/// Returns the non-fatal warnings (e.g. an unsupported integrity check or attributes that
-/// could not be copied to the output file) if the operation completed successfully.
+/// Non-fatal warnings, such as an unsupported check or attributes that could not be copied.
 ///
 /// # Errors
 ///
-/// Returns an error in these cases:
-///
-/// - Standard input is processed but compressed data would be read from or written to a
-///   terminal
-/// - Input file name is empty, or the file cannot be opened or read
-/// - Output filename generation fails (e.g., decompressing file without valid extension)
-/// - Output file creation fails (permissions, disk space, etc.)
-/// - Output file exists and `force` flag is not set
-/// - Compression/decompression operation fails
-/// - Writing, synchronizing or closing the output file fails
-///
-/// Like upstream, failing to remove the input, or not removing it because its name no longer
-/// refers to the file that was processed, is only a warning.
-///
-/// If an output file was created, it is removed when processing fails. Warnings that were
-/// produced before the error, or about removing the output file, are not returned then;
-/// [`run_cli`] reports them too.
+/// Fails if stdin would read or write compressed data from/to a terminal, the input name is
+/// empty or the input can't be read, the output can't be named, created or written, or the
+/// operation itself fails. A created output file is removed on failure; warnings produced
+/// before the error are dropped (use [`run_cli`] to get them).
 pub fn process_file(input_path: &Path, config: &CliConfig) -> Result<Vec<Warning>> {
     let input = Input::operand(input_path);
-    // Like upstream, this is checked before anything else when processing standard input.
     if input.is_stdin {
         check_stdin_processing(config)?;
     }
@@ -172,28 +132,24 @@ pub fn process_file(input_path: &Path, config: &CliConfig) -> Result<Vec<Warning
     }
 }
 
-/// Receives what upstream `xz` reports about a file while it processes it, in that order and
-/// as soon as it is produced: the warnings, and the statistics of the progress indicator of
-/// the file.
+/// Receives warnings and progress statistics about a file in the order they are produced.
 trait FileReport: WarningSink {
     /// Returns the progress indicator of the file.
     fn progress(&mut self) -> &mut FileProgress;
 
-    /// Receives the final statistics of the progress indicator once the data has been
-    /// processed successfully, which follow the warnings produced while processing it and
-    /// precede those about completing the output file.
+    /// Receives the final statistics after successful processing, between the warnings from
+    /// processing and those from completing the output file.
     fn statistics(&mut self, message: String);
 
-    /// Receives the progress shown while the data is processed (see
-    /// [`FileProgress::update`]).
+    /// Receives a progress update (see [`FileProgress::update`]).
     fn progress_update(&mut self, update: ProgressUpdate);
 }
 
-/// The warnings of [`process_file`], which doesn't show the progress indicator.
+/// Warnings collected by [`process_file`], which shows no progress.
 struct CollectedWarnings {
     /// The warnings, in the order in which they are produced.
     warnings: Vec<Warning>,
-    /// The progress indicator of the file, which is disabled.
+    /// Always disabled.
     progress: FileProgress,
 }
 
@@ -215,7 +171,7 @@ impl FileReport for CollectedWarnings {
 
 /// Records what is reported about a file in a [`Report`] as soon as it is produced.
 struct FileRecorder<'a> {
-    /// Report receiving the diagnostics and the messages of the progress indicator.
+    /// Receives diagnostics and progress messages.
     report: &'a mut Report,
     /// Program name for the diagnostics.
     program: &'a str,
@@ -260,8 +216,7 @@ impl FileReport for FileRecorder<'_> {
     }
 }
 
-/// The report of a file whose data is processed, which keeps track of its position and
-/// shows its progress while it is processed.
+/// Tracks the position of a file being coded and forwards progress to its report.
 struct TrackedFile<'a, R> {
     /// Report receiving the warnings and the progress.
     report: &'a mut R,
@@ -284,8 +239,7 @@ impl<R: FileReport> ProgressSink for TrackedFile<'_, R> {
         self.position = position;
     }
 
-    /// Like upstream `message_progress_update()`, the progress is shown after a step of the
-    /// coder when it is due (see [`FileProgress::update`]).
+    /// Shows the progress after a coder step when it is due (see [`FileProgress::update`]).
     fn step(&mut self) {
         if let Some(update) = self.report.progress().update(self.position) {
             self.report.progress_update(update);
@@ -297,17 +251,14 @@ impl<R: FileReport> ProgressSink for TrackedFile<'_, R> {
     }
 }
 
-/// Performs [`process_file`] after standard input has been checked by
-/// [`check_stdin_processing`], passing the warnings and the final statistics of the progress
-/// indicator to `report` as they are produced. The progress indicator of `report` keeps
-/// where processing that has failed has stopped (see [`FileProgress::failure_statistics`]).
-/// What is written to standard output goes to `stdout` instead if it is given (see
-/// [`run_cli_with_stdout`]).
+/// Does the work of [`process_file`] once stdin has passed [`check_stdin_processing`].
+///
+/// Warnings and statistics go to `report` as they are produced; on failure its progress
+/// indicator keeps where processing stopped. Stdout output goes to `stdout` if given.
 ///
 /// # Errors
 ///
-/// Returns the error that made processing fail, together with warnings that upstream xz
-/// reports after the error.
+/// The failure, with the warnings that are reported after the error.
 fn process_file_with_warnings(
     input: Input<'_>,
     config: &CliConfig,
@@ -319,9 +270,8 @@ fn process_file_with_warnings(
         is_stdin,
     } = input;
 
-    // `xz` refuses this configuration before processing any file, like upstream does. This
-    // only keeps library callers that don't from deriving the output name of raw data, and
-    // then reports the error for each file named.
+    // The `xz` binary rejects this before processing any file; this guards library callers
+    // that don't, so raw data never gets a derived output name.
     if !is_stdin && config.raw_format_requires_suffix() {
         return Err(FileFailure::from(DiagnosticCause::from(
             Error::RawFormatRequiresSuffix,
@@ -334,8 +284,6 @@ fn process_file_with_warnings(
         Some(open_source_file(input_path, config)?)
     };
 
-    // Only the output of compressing or decompressing a file goes to a file; everything else
-    // is written to stdout.
     let output_to_file = !is_stdin
         && !config.stdout
         && matches!(
@@ -343,9 +291,8 @@ fn process_file_with_warnings(
             OperationMode::Compress | OperationMode::Decompress
         );
 
-    // Keep the metadata the input had before it was read: its size for the progress
-    // indicator, which is unknown for stdin, and when writing to a file, the attributes to
-    // copy once the output is complete.
+    // Taken before reading: the size feeds the progress indicator and the attributes are
+    // copied to the output file at the end.
     let input_metadata = match &input_file {
         Some(input_file) => Some(input_file.metadata().map_err(|source| {
             DiagnosticCause::from(Error::OpenInput {
@@ -356,17 +303,14 @@ fn process_file_with_warnings(
     };
     let in_size = input_metadata.as_ref().map_or(0, Metadata::len);
 
-    // Like upstream, standard input is read in non-blocking mode until the file has been
-    // processed.
+    // Held until this file is done, so a blocked read can't hide a signal.
     let _stdin_mode = is_stdin.then(NonblockingMode::stdin);
     let input = input_reader(input_file, config)?;
 
-    // Like upstream, the operation is started before the output file is named and created,
-    // so that input that can't be processed is reported as such, and an existing output file
-    // is left alone even with `--force`.
+    // Start before creating the output so that unusable input is reported as such and an
+    // existing output file is left alone even with `--force`.
     let operation = start_operation(input, config, report)?;
 
-    // Name and create the output file.
     let mut output_file = match input_metadata.filter(|_| output_to_file) {
         Some(input_metadata) => {
             let path = generate_output_filename(
@@ -375,12 +319,10 @@ fn process_file_with_warnings(
                 config.suffix.as_deref(),
                 config.format,
             )?;
-            // When decompressing to a file, create sparse output like upstream by turning
-            // blocks of zeros into holes, except on Windows, where upstream doesn't.
+            // XZ Utils doesn't write sparse files on Windows.
             let sparse =
                 cfg!(not(windows)) && config.mode == OperationMode::Decompress && config.sparse;
-            // Like upstream, the output is synchronized only if the input is going to be
-            // removed.
+            // Syncing only matters when the input is about to be removed.
             let synchronous = config.synchronous && !config.keep;
             let file = OutputFile::create(&path, config, sparse, synchronous)?;
             Some((file, input_metadata))
@@ -399,16 +341,14 @@ fn process_file_with_warnings(
         // The caller decides how standard output is written, which then isn't sparse.
         (None, Some(writer)) => writer,
         (None, None) => {
-            // Like upstream, standard output is written in non-blocking mode until the file
-            // has been processed when (de)compressed data is written to it. With `--test`, it
-            // isn't written at all, and like upstream, `--list` writes it in blocking mode.
+            // Coded data goes to stdout in non-blocking mode; `--test` doesn't write it and
+            // `--list` writes it in blocking mode.
             stdout_mode = matches!(
                 config.mode,
                 OperationMode::Compress | OperationMode::Decompress | OperationMode::Cat
             )
             .then(NonblockingMode::stdout);
-            // Like upstream, decompressed data is written sparsely to standard output too if
-            // it is a regular file.
+            // Sparse stdout applies only when it is a regular file.
             if config.mode == OperationMode::Decompress && config.sparse {
                 sparse_stdout = stdout_mode.as_mut().and_then(open_sparse_stdout);
             }
@@ -426,44 +366,34 @@ fn process_file_with_warnings(
     let result = run_operation(operation, output, input_path, is_stdin, config, report);
     if result.is_err() {
         if let Some(writer) = &mut sparse_stdout {
-            // The operation has failed, which is reported instead of a failure to write the
-            // rest of the data it has produced. Upstream writes out its last incomplete block
-            // only when decoding fails, but this differs from it only in where the zeros at
-            // the end of the output are placed, since the writer doesn't hold back other data.
-            // After a failure to write, no zeros are pending, and after a signal, writing is
-            // refused, so this does nothing then.
+            // The operation's error is what gets reported, so a failure to flush the pending
+            // zeros is ignored. After a write error nothing is pending, and after a signal
+            // writing is refused, so this is a no-op in those cases.
             let _ = writer.write_incomplete_block();
         }
     }
 
-    // Like upstream, completing the output and removing the input is not interrupted by
-    // signals. A signal caught meanwhile is handled after this file.
+    // Completing the output and removing the input must not be interrupted; a signal caught
+    // meanwhile is handled after this file.
     let _blocked = BlockedSignals::new();
     complete_file(result, output_file, input_path, config, report)
 }
 
-/// Completes processing a file after the operation has finished with `result`.
+/// Finishes a file after the operation ended with `result`.
 ///
-/// Like upstream, the output file (if any) is completed (the attributes are copied and it is
-/// synchronized and closed) before the input is removed, and the input is kept if this
-/// fails. If the operation failed, the incomplete output is removed instead, unless it failed
-/// with a fatal error, after which upstream leaves it in place (see [`Error::is_fatal`]). The
-/// input is removed only if the output was written to a file, and only if its name still
-/// refers to the file that was opened.
+/// On success the output file is completed (attributes, sync, close) before the input is
+/// removed, and the input is kept if that fails. On failure the partial output is removed,
+/// except after a fatal error, where xz leaves it in place (see [`Error::is_fatal`]). The input
+/// is removed only when output went to a file and its name still refers to the opened file.
 ///
 /// # Parameters
 ///
-/// * `result` - Result of the operation
-/// * `output_file` - The output file and the metadata of the input, taken when it was
-///   opened, unless the output is written to stdout
-/// * `input_path` - Path to the input file, or empty string for stdin
-/// * `config` - CLI configuration
-/// * `warnings` - Receives warnings about attributes that could not be copied and about
-///   removing the input as they are produced
+/// * `output_file` - The output file and the input metadata taken at open time; `None` when
+///   writing to stdout
 ///
 /// # Errors
 ///
-/// Returns an error if the operation failed or if the output file cannot be completed.
+/// Returns the operation's error or the failure to complete the output file.
 fn complete_file(
     result: Result<()>,
     output_file: Option<(OutputFile, Metadata)>,
@@ -492,9 +422,7 @@ fn complete_file(
     Ok(())
 }
 
-/// The operation of `config.mode` on an input, started before its output is opened.
-///
-/// The started operations are boxed, as their buffers and coder state are large.
+/// An operation started before its output is opened. Boxed because coder state is large.
 enum Operation {
     Compress(Box<PreparedCompression<Box<dyn io::Read>>>),
     /// Decompression for `--decompress`, `--stdout` and `--test`.
@@ -502,8 +430,7 @@ enum Operation {
     List,
 }
 
-/// Starts the operation of `config.mode` on `input` for [`process_file`] without writing
-/// any output, passing warnings to `warnings`.
+/// Starts the operation of `config.mode` on `input` without writing any output.
 ///
 /// # Errors
 ///
@@ -522,10 +449,9 @@ fn start_operation(
     })
 }
 
-/// Performs the `operation` started by [`start_operation`] for [`process_file`], passing
-/// warnings and the final statistics of the progress indicator to `report`, or recording
-/// where the operation has stopped in its progress indicator if it fails. The progress
-/// indicator has been started (see [`FileProgress::start`]).
+/// Runs an operation from [`start_operation`], sending final statistics to `report`.
+///
+/// The progress indicator must already be started (see [`FileProgress::start`]).
 ///
 /// # Errors
 ///
@@ -544,7 +470,6 @@ fn run_operation(
     };
     let result = match operation {
         Operation::Compress(compression) => finish_compression(*compression, output, &mut tracked),
-        // In test mode, decompress but discard output
         Operation::Decompress(decompression) if config.mode == OperationMode::Test => {
             decompression.finish(io::sink(), &mut tracked)
         }
@@ -561,26 +486,11 @@ fn run_operation(
     result
 }
 
-/// Processes multiple files in list mode, accumulating totals and handling multi-file output.
+/// Lists `inputs` and then the files named in `list`, accumulating totals.
 ///
-/// # Parameters
-///
-/// * `inputs` - Inputs to list before those named in `list`, where stdin is refused (see
-///   [`refuse_stdin`])
-/// * `list` - List of further input file names given with `--files` or `--files0`, if any,
-///   in which case upstream doesn't count the files in advance. An error that ends it early
-///   is reported about the list after the inputs before it are listed.
-/// * `config` - CLI configuration
-/// * `program` - Program name for error messages
-/// * `report` - Empty report receiving the diagnostics
-///
-/// # Returns
-///
-/// Returns the [`Report`] of listing the files. Like upstream `xz`, which writes the list
-/// with stdio and checks for a write error only at exit (see `tuklib_exit()`), the remaining
-/// files are still listed if writing to standard output fails, e.g. with a broken pipe if
-/// `SIGPIPE` is ignored. The first such failure is reported once at the end, and only if no
-/// other error has been reported.
+/// Stdin is refused (see [`refuse_stdin`]). A failure to write to stdout doesn't stop the
+/// listing: xz writes the list through stdio and checks for errors only at exit, so the first
+/// such failure is reported once at the end, and only if nothing else was an error.
 fn process_list_files(
     inputs: &[Input<'_>],
     mut list: Option<&mut NameList>,
@@ -594,7 +504,7 @@ fn process_list_files(
     }
 
     let names_from_stdin = list.as_ref().is_some_and(|list| list.path().is_none());
-    // Like upstream, the files are not counted in advance if a list is given.
+    // Files from a list can't be counted in advance.
     let files_total = list.is_none().then_some(inputs.len());
     let mut lister = Lister::new(list_output(), config, files_total);
     let mut stdout_error = None;
@@ -622,8 +532,7 @@ fn process_list_files(
             list_file_with(input.path, config, &mut lister)
         };
         if let Err(err) = result {
-            // Like upstream, totals too large to be shown are a fatal error that ends the
-            // listing at once.
+            // Totals too large to show end the listing at once.
             let fatal = matches!(err, DiagnosticCause::Error(Error::ListTotalsTooLarge));
             record(err, input.file());
             if fatal {
@@ -658,26 +567,10 @@ fn process_list_files(
     report
 }
 
-/// Processes multiple files sequentially in non-list modes.
+/// Processes `inputs` and then the files named in `list` in a non-list mode.
 ///
-/// Like upstream, no further files are processed once a signal has been caught.
-///
-/// # Parameters
-///
-/// * `inputs` - Inputs to process before those named in `list`
-/// * `list` - List of further input file names given with `--files` or `--files0`, if any.
-///   Like upstream, the files are then not counted in advance for the progress indicator of
-///   `--verbose`, and if the list is read from stdin, stdin is refused as an input (see
-///   [`refuse_stdin`]). An error that ends the list early is reported about it after the
-///   inputs before it are processed.
-/// * `config` - CLI configuration
-/// * `program` - Program name for error messages
-/// * `stdout` - Writer of what is written to standard output, or `None` to write it there
-/// * `report` - Empty report receiving the diagnostics
-///
-/// # Returns
-///
-/// Returns the [`Report`] of processing the files.
+/// Stops once a signal has been caught. If the list is read from stdin, stdin is refused as an
+/// input (see [`refuse_stdin`]). `stdout` replaces standard output when given.
 fn process_files(
     inputs: &[Input<'_>],
     mut list: Option<&mut NameList>,
@@ -687,7 +580,6 @@ fn process_files(
     mut report: Report,
 ) -> Report {
     let names_from_stdin = list.as_ref().is_some_and(|list| list.path().is_none());
-    // Like upstream, the files are not counted in advance if a list is given.
     let files_total = list.is_none().then_some(inputs.len());
     let mut indicator = ProgressIndicator::new(config, files_total);
     let flow = for_each_input(inputs, list.as_deref_mut(), |input| {
@@ -709,37 +601,23 @@ fn process_files(
     report
 }
 
-/// Returns the error with which stdin is refused as an input.
-///
-/// Like upstream, reading compressed data from a terminal or writing it to one is refused
-/// before `error` is reported.
+/// Returns the error for refusing stdin as an input: the terminal check takes precedence over
+/// `error`.
 fn refuse_stdin(config: &CliConfig, error: Error) -> DiagnosticCause {
     check_stdin_processing(config)
         .err()
         .unwrap_or_else(|| DiagnosticCause::from(error))
 }
 
-/// Processes one file with [`process_file`] and records its diagnostics and the messages of
-/// the progress indicator about it in `report` in the order upstream `xz` reports them.
-///
-/// # Parameters
-///
-/// * `input` - Input to process
-/// * `config` - CLI configuration
-/// * `program` - Program name for error messages
-/// * `stdout` - Writer of what is written to standard output, or `None` to write it there
-/// * `indicator` - Progress indicator of `--verbose`
-/// * `report` - Report receiving the diagnostics
+/// Processes one input and records its diagnostics and progress messages in xz's order.
 ///
 /// # Returns
 ///
-/// [`ControlFlow::Break`] if a signal aborted the operation, if it failed with a fatal error
-/// (see [`Error::is_fatal`]) or if writing to stdout failed with a broken pipe that ends
-/// processing (see [`broken_pipe_ends_processing`]), in which case no further files must be
-/// processed. The error is not recorded if it is the failure to read or write caused by the
-/// signal, or a broken pipe that upstream doesn't report. Like upstream, warnings about
-/// removing the output file are still recorded after a signal, while no statistics of the
-/// progress indicator follow a fatal error.
+/// [`ControlFlow::Break`] when no further files may be processed: after a signal, a fatal
+/// error (see [`Error::is_fatal`]) or a broken pipe that ends processing (see
+/// [`broken_pipe_ends_processing`]). I/O errors caused by a signal and unreported broken pipes
+/// are not recorded. Warnings about removing the output are still recorded after a signal; no
+/// statistics follow a fatal error.
 fn process_and_record(
     input: Input<'_>,
     config: &CliConfig,
@@ -749,8 +627,7 @@ fn process_and_record(
     report: &mut Report,
 ) -> ControlFlow<()> {
     let file = input.file();
-    // Like upstream, this is checked before anything else when processing standard input,
-    // and a refused input isn't counted by the progress indicator.
+    // A refused stdin isn't counted by the progress indicator.
     if input.is_stdin {
         if let Err(err) = check_stdin_processing(config) {
             report.record(err, program, file);
@@ -772,19 +649,16 @@ fn process_and_record(
     let mut progress = recorder.progress;
     indicator.end_file(&progress);
 
-    // Like upstream, the statistics of processing that has failed come before each line of
-    // the error and after it.
+    // Statistics of failed processing are printed both before and after the error.
     if let Err(FileFailure { error, warnings }) = result {
         let broken_pipe = is_broken_pipe(&error);
         if broken_pipe && !broken_pipe_is_reported() {
-            // Like upstream on Windows, where there is no `SIGPIPE`, the exit status still
-            // indicates an error.
+            // Without `SIGPIPE` the exit status must still indicate the error.
             if cfg!(not(unix)) {
                 report.status = ExitStatus::Error;
             }
         } else if !signals::io_aborted() {
-            // Like upstream, failing because a signal aborted reading or writing is not
-            // reported, but another error that occurred meanwhile is.
+            // I/O aborted by a signal isn't reported, but other errors are.
             let fatal = error.as_error().is_some_and(Error::is_fatal);
             report.record_with_progress(error, program, file, || progress.failure_statistics());
             if fatal {
@@ -805,39 +679,26 @@ fn process_and_record(
     ControlFlow::Continue(())
 }
 
-/// Runs a CLI command over multiple input files with error context.
+/// Processes `files` in order and collects the diagnostics.
 ///
-/// This is a convenience wrapper around [`process_file`] that processes multiple
-/// files sequentially and provides enhanced error messages with program name and
-/// file context.
+/// Per-file errors don't stop processing; the exit status is aggregated as xz does.
 ///
 /// # Parameters
 ///
-/// * `files` - Slice of input file paths to process, where `-` stands for stdin. Empty slice
-///   reads from stdin.
-/// * `config` - CLI configuration specifying operation mode and options.
-/// * `program` - Program name to include in error messages (e.g., "xz", "unxz").
+/// * `files` - Input paths, where `-` is stdin; empty means stdin
+/// * `program` - Program name used in messages (e.g. `xz`, `unxz`)
 ///
 /// # Returns
 ///
-/// Returns a [`Report`] containing the aggregated exit status and all diagnostics.
-///
-/// # Errors
-///
-/// This function does not fail fast. It continues processing remaining files
-/// after per-file errors and aggregates the exit code like upstream `xz`.
+/// The aggregated exit status and all diagnostics.
 pub fn run_cli(files: &[PathBuf], config: &CliConfig, program: &str) -> Report {
     run_cli_with_listed_files(files, None, config, program)
 }
 
-/// Runs a CLI command like [`run_cli`] over the input files named on the command line and
-/// then over those named in `list`, if any, which is read one name at a time as the files are
-/// processed.
+/// Like [`run_cli`], then processes the files named in `list`, read one name at a time.
 ///
-/// Like upstream `xz`, stdin is processed for each `-` named on the command line, or if no
-/// input files are named on the command line and no list is given. It is refused as an input
-/// if the list is read from it. Unlike on the command line, a name `-` in the list is a file
-/// name like any other.
+/// Stdin is processed for each `-` on the command line, or when there are neither files nor a
+/// list, and is refused if the list itself is read from stdin. In the list, `-` is a plain name.
 pub fn run_cli_with_listed_files(
     files: &[PathBuf],
     list: Option<NameList>,
@@ -847,13 +708,11 @@ pub fn run_cli_with_listed_files(
     run_cli_into(files, list, config, program, None, Report::default())
 }
 
-/// Runs a CLI command like [`run_cli`], but writes what would be written to standard output
-/// to `stdout` instead, like `xzdec` writes its output through a buffer (see
-/// [`crate::BufferedStdout`]).
+/// Like [`run_cli`], but writes coded data to `stdout` instead of standard output, as `xzdec`
+/// does through [`crate::BufferedStdout`].
 ///
-/// Standard output is then neither put into non-blocking mode nor written sparsely, which is
-/// left to `stdout`. A failure to write to `stdout` is reported like a failure to write to
-/// standard output. The output of `--list` is still written to standard output.
+/// Non-blocking mode and sparse output are left to `stdout`, and its write errors are reported
+/// as stdout errors. `--list` still writes to standard output.
 pub fn run_cli_with_stdout(
     files: &[PathBuf],
     config: &CliConfig,
@@ -870,9 +729,8 @@ pub fn run_cli_with_stdout(
     )
 }
 
-/// Runs a CLI command like [`run_cli_with_listed_files`], printing each diagnostic and each
-/// message of the progress indicator to stderr as soon as it is produced, like upstream `xz`
-/// (see [`Report::printing_to_stderr`]).
+/// Like [`run_cli_with_listed_files`], but prints diagnostics and progress to stderr as they
+/// are produced (see [`Report::printing_to_stderr`]).
 pub(crate) fn run_cli_printing(
     files: &[PathBuf],
     list: Option<NameList>,
@@ -883,9 +741,7 @@ pub(crate) fn run_cli_printing(
     run_cli_into(files, list, config, program, None, report)
 }
 
-/// Performs [`run_cli_with_listed_files`], recording the diagnostics in `report` and writing
-/// what is written to standard output to `stdout` if it is given (see
-/// [`run_cli_with_stdout`]).
+/// Shared implementation of the `run_cli*` functions.
 fn run_cli_into(
     files: &[PathBuf],
     mut list: Option<NameList>,
@@ -906,13 +762,11 @@ fn run_cli_into(
         process_files(&inputs, list, config, program, stdout, report)
     };
 
-    // Like upstream, `--no-warn` keeps warnings from affecting the exit status, but they are
-    // still reported.
+    // `--no-warn` affects only the exit status; warnings are still printed.
     if config.no_warn && report.status == ExitStatus::Warning {
         report.status = ExitStatus::Ok;
     }
-    // Like upstream, failing to print a message to stderr is an error, even with
-    // `--no-warn`.
+    // Failing to print to stderr is an error even with `--no-warn`.
     if stderr_failed() {
         report.status = ExitStatus::Error;
     }
@@ -920,11 +774,9 @@ fn run_cli_into(
     report
 }
 
-/// Returns `true` if writing to stdout having failed with a broken pipe is reported as an
-/// error.
+/// Returns `true` if a broken pipe on stdout is reported as an error.
 ///
-/// On Unix, see [`signals::reports_broken_pipe`]. On Windows, where there is no `SIGPIPE`,
-/// upstream xz and xzdec don't report it.
+/// On Unix see [`signals::reports_broken_pipe`]; without `SIGPIPE` xz never reports it.
 fn broken_pipe_is_reported() -> bool {
     #[cfg(unix)]
     {
@@ -936,18 +788,15 @@ fn broken_pipe_is_reported() -> bool {
     }
 }
 
-/// Returns `true` if writing to stdout having failed with a broken pipe ends processing by
-/// itself, so that no further files are processed.
+/// Returns `true` if a broken pipe on stdout stops processing of further files.
 ///
-/// On Unix, a broken pipe that is not reported ends processing only if `SIGPIPE` has been
-/// caught (see [`signals::reports_broken_pipe`]). On Windows, upstream gives up like after
-/// `SIGPIPE`.
+/// On Unix that happens only if `SIGPIPE` was caught (see [`signals::reports_broken_pipe`]);
+/// elsewhere xz always gives up.
 fn broken_pipe_ends_processing() -> bool {
     cfg!(not(unix)) || broken_pipe_is_reported()
 }
 
-/// Returns `true` if the diagnostic cause is writing the compressed or decompressed data to
-/// stdout having failed with a broken pipe.
+/// Returns `true` if writing coded data to stdout failed with a broken pipe.
 fn is_broken_pipe(err: &DiagnosticCause) -> bool {
     match err.as_error() {
         Some(Error::WriteCodedOutput { source }) => source.kind() == io::ErrorKind::BrokenPipe,
@@ -955,8 +804,7 @@ fn is_broken_pipe(err: &DiagnosticCause) -> bool {
     }
 }
 
-/// Returns `true` if the diagnostic cause is writing the output of `--list` to stdout having
-/// failed.
+/// Returns `true` if writing the `--list` output to stdout failed.
 fn is_stdout_write_error(err: &DiagnosticCause) -> bool {
     matches!(err.as_error(), Some(Error::WriteOutput { .. }))
 }
@@ -971,8 +819,7 @@ mod tests {
 
     use super::complete_file;
 
-    /// Like upstream, the input is not removed if its name no longer refers to the file that
-    /// was opened, which is only a warning.
+    /// An input replaced after opening is not removed, and that is only a warning.
     #[cfg(unix)]
     #[test]
     fn replaced_input_is_not_removed() {
@@ -1010,7 +857,7 @@ mod tests {
         assert_eq!(std::fs::read(&output).unwrap(), b"compressed");
     }
 
-    /// Like upstream, failing to remove the input is only a warning, and the output is kept.
+    /// Failing to remove the input is only a warning, and the output is kept.
     #[cfg(unix)]
     #[test]
     fn failure_to_remove_input_is_a_warning() {
@@ -1136,11 +983,9 @@ mod tests {
         assert_eq!(std::fs::read(&output).unwrap(), b"compressed");
     }
 
-    /// Like upstream, `--list` writes standard output in blocking mode, so that the listing
-    /// waits for a full pipe to be read instead of failing.
+    /// `--list` writes stdout in blocking mode, so it waits on a full pipe instead of failing.
     ///
-    /// Standard output is replaced with a full pipe, which the test does in a child process
-    /// that runs only this test, since the other tests share standard output.
+    /// Runs in a child process because it replaces stdout, which other tests share.
     #[cfg(unix)]
     #[test]
     fn list_mode_waits_for_full_stdout() {
