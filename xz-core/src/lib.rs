@@ -1,19 +1,8 @@
-//! # xz-core
+//! Streaming XZ and LZMA compression and decompression on top of liblzma.
 //!
-//! High-performance, memory-safe streaming compression and decompression for XZ format.
-//!
-//! This crate provides ergonomic, production-ready abstractions for working with XZ (LZMA2)
-//! compressed data streams. It features both synchronous and asynchronous APIs with built-in
-//! security protections, automatic resource management, and comprehensive error handling.
-//!
-//! ## Key Features
-//!
-//! - **Memory Safety**: Built on safe Rust with automatic bounds checking and resource cleanup
-//! - **Performance**: Multi-threaded compression/decompression with configurable thread pools
-//! - **Security**: Built-in protections against decompression bombs and memory exhaustion attacks
-//! - **Flexibility**: Support for both XZ and legacy LZMA formats with format auto-detection
-//! - **Async Support**: First-class async/await support with efficient streaming
-//! - **Resource Control**: Configurable memory limits, timeouts, and buffer sizes
+//! The crate wraps [`lzma_safe`] in synchronous and asynchronous pipelines that move data
+//! between a reader and a writer. It supports `.xz`, legacy `.lzma` and raw streams,
+//! multi-threaded coding, memory usage limits and format auto-detection.
 //!
 //! ## Quick Start
 //!
@@ -172,16 +161,8 @@ pub use lzma_safe::Lzma1Properties;
 /// The version of the linked liblzma.
 pub use lzma_safe::Version as LiblzmaVersion;
 
-/// Calculates the compression/decompression ratio as a percentage.
-///
-/// # Parameters
-///
-/// * `numerator` - Output byte count
-/// * `denominator` - Input byte count
-///
-/// # Returns
-///
-/// The ratio as a percentage (0.0-100.0+), or 0.0 if denominator is zero.
+/// Returns `numerator / denominator` as a percentage rounded to one decimal place, or 0.0
+/// if `denominator` is zero.
 pub fn ratio(numerator: u64, denominator: u64) -> f64 {
     if denominator == 0 {
         return 0.0;

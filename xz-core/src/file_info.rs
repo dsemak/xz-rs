@@ -1,4 +1,4 @@
-//! High-level API for extracting metadata from XZ files.
+//! Reading metadata of `.xz` files from their Indexes, as `xz --list` does.
 
 use std::io::{self, Read, Seek, SeekFrom};
 use std::num::NonZeroU64;
@@ -19,45 +19,41 @@ const STREAM_PADDING_ALIGNMENT_BYTES: u64 = STREAM_PADDING_WORD_SIZE as u64;
 /// Minimum size of a valid XZ stream: header + footer.
 const MIN_STREAM_SIZE: u64 = 2 * STREAM_HEADER_SIZE_U64;
 
-/// Detailed information about an XZ file including streams and blocks.
+/// Metadata of an `.xz` file: its Streams and Blocks.
 pub struct FileInfo {
-    /// Decoded Index for the whole file (may contain multiple Streams).
+    /// Combined Index of all Streams.
     index: Index,
     /// Total file size
     file_size: u64,
 }
 
 impl FileInfo {
-    /// Get the number of streams in the file.
+    /// Returns the number of Streams.
     pub fn stream_count(&self) -> u64 {
         self.index.stream_count()
     }
 
-    /// Get the total number of blocks in all streams.
+    /// Returns the number of Blocks in all Streams.
     pub fn block_count(&self) -> u64 {
         self.index.block_count()
     }
 
-    /// Get the compressed file size.
+    /// Returns the file size.
     pub fn file_size(&self) -> u64 {
         self.file_size
     }
 
-    /// Get the total uncompressed size.
+    /// Returns the total uncompressed size.
     pub fn uncompressed_size(&self) -> u64 {
         self.index.uncompressed_size()
     }
 
-    /// Get the bitmask of integrity checks used.
+    /// Returns the bitmask of the Check IDs used.
     pub fn checks(&self) -> u32 {
         self.index.checks()
     }
 
-    /// Collect all streams into a vector.
-    ///
-    /// # Returns
-    ///
-    /// Returns a vector of [`StreamInfo`] objects.
+    /// Returns the Streams in file order.
     pub fn streams(&self) -> Vec<StreamInfo> {
         self.index
             .iter_streams()
@@ -71,7 +67,7 @@ impl FileInfo {
             .collect()
     }
 
-    /// Returns a vector containing metadata for all blocks within the XZ file.
+    /// Returns the Blocks of all Streams in file order.
     pub fn blocks(&self) -> Vec<BlockInfo> {
         // Every Stream is reported before its Blocks.
         let mut stream = None;
@@ -107,8 +103,7 @@ pub struct StreamInfo {
     pub uncompressed_size: u64,
     /// Padding size following the stream.
     pub padding: u64,
-    /// Check ID of the integrity check used in the stream, which may be one that liblzma
-    /// doesn't support.
+    /// Check ID of the stream, possibly one liblzma doesn't support.
     pub check_id: u32,
     /// Size in bytes of the Check field of each block in the stream.
     pub check_size: u32,
@@ -171,33 +166,30 @@ impl BlockInfo {
     }
 }
 
-/// Details of a block that are read from its Block Header and Check field rather than from
-/// the Index.
+/// Details of a block read from its Block Header and Check field rather than the Index.
 #[derive(Debug, Clone)]
 pub struct BlockDetails {
     /// The decoded Block Header.
     pub header: BlockHeader,
-    /// The value of the Check field, which is empty if the block has no integrity check.
+    /// The Check field; empty if the block has no integrity check.
     pub check: Vec<u8>,
 }
 
-/// Reads the details of `block` from the XZ file `reader` that its [`FileInfo`] has been
-/// extracted from, like upstream `xz --list` does when it is very verbose.
+/// Reads the details of `block` from the file its [`FileInfo`] came from (for
+/// `xz --list -vv`).
 ///
 /// # Errors
 ///
 /// Returns [`Error::Backend`] with [`BackendError::DataError`] if the Block Header is corrupt
-/// or doesn't match the Index, with [`BackendError::OptionsError`] if it uses unsupported
-/// filters or options, or with another error that liblzma reports for it, and
-/// [`Error::Read`] or [`Error::Io`] if reading or seeking fails.
+/// or doesn't match the Index, [`BackendError::OptionsError`] for unsupported filters or
+/// options, or another liblzma error; [`Error::Read`] or [`Error::Io`] if I/O fails.
 pub fn read_block_details<R: Read + Seek>(
     reader: &mut R,
     block: &BlockInfo,
 ) -> Result<BlockDetails> {
     let check_size = u64::from(lzma_safe::lzma_check_size(block.check_id));
 
-    // Like upstream, the whole Block Header is read at once, without reading past the end of
-    // the Block or even into its Check field.
+    // Read the largest possible Block Header in one go, but never into the Check field.
     let header_len = block
         .total_size
         .saturating_sub(check_size)
@@ -226,16 +218,13 @@ pub fn read_block_details<R: Read + Seek>(
     Ok(BlockDetails { header, check })
 }
 
-/// Returns the error that liblzma's file info decoder reports when the structure of the file
-/// is invalid.
+/// Returns the error liblzma's file info decoder reports for an invalid file structure.
 fn corrupt() -> Error {
     Error::Backend(BackendError::DataError)
 }
 
-/// Converts `err` of decoding a part of the file other than the first Stream Header like
-/// liblzma's file info decoder does: once the file is known to begin with a Stream Header,
-/// Magic Bytes that don't match mean that the data is corrupt, not that its format is
-/// unknown.
+/// Converts an error of decoding anything after the first Stream Header. Once the file is
+/// known to be `.xz`, wrong Magic Bytes mean corrupt data rather than an unknown format.
 fn hide_format_error(err: BackendError) -> Error {
     match err {
         BackendError::FormatError => corrupt(),
@@ -243,9 +232,8 @@ fn hide_format_error(err: BackendError) -> Error {
     }
 }
 
-/// Read exactly `buf.len()` bytes at an absolute file offset.
-///
-/// A file that ends before is reported like liblzma reports input that ends too early.
+/// Reads exactly `buf.len()` bytes at `offset`. A file that ends too early gives
+/// [`BackendError::BufError`], as from liblzma.
 fn read_exact_at<R: Read + Seek>(reader: &mut R, offset: u64, buf: &mut [u8]) -> Result<()> {
     reader.seek(SeekFrom::Start(offset))?;
     reader.read_exact(buf).map_err(|err| {
@@ -257,7 +245,7 @@ fn read_exact_at<R: Read + Seek>(reader: &mut R, offset: u64, buf: &mut [u8]) ->
     })
 }
 
-/// Read an XZ Stream Header (`LZMA_STREAM_HEADER_SIZE`) at an absolute file offset.
+/// Reads a Stream Header at `offset`.
 fn read_stream_header_at<R: Read + Seek>(
     reader: &mut R,
     offset: u64,
@@ -267,7 +255,7 @@ fn read_stream_header_at<R: Read + Seek>(
     Ok(header)
 }
 
-/// Read an XZ Stream Footer (`LZMA_STREAM_HEADER_SIZE`) at an absolute file offset.
+/// Reads a Stream Footer at `offset`.
 fn read_stream_footer_at<R: Read + Seek>(
     reader: &mut R,
     offset: u64,
@@ -282,9 +270,7 @@ fn is_zero_padding_word(word: [u8; STREAM_PADDING_WORD_SIZE]) -> bool {
     word.iter().all(|b| *b == 0)
 }
 
-/// Consume Stream Padding bytes preceding `pos`.
-///
-/// Returns `(new_pos, padding_len)` where `new_pos` points to the end of the Stream Footer.
+/// Skips the Stream Padding before `pos`, returning `(footer_end, padding_len)`.
 fn consume_stream_padding<R: Read + Seek>(reader: &mut R, mut pos: u64) -> Result<(u64, u64)> {
     let mut padding: u64 = 0;
 
@@ -302,10 +288,8 @@ fn consume_stream_padding<R: Read + Seek>(reader: &mut R, mut pos: u64) -> Resul
     Ok((pos, padding))
 }
 
-/// Validate the Index size from Stream Footer and convert it to `usize`.
-///
-/// The XZ format stores Index size (Backward Size) in bytes and it must be
-/// a multiple of four bytes.
+/// Checks the Backward Size of a Stream Footer (a multiple of four) and converts it to
+/// `usize`.
 fn checked_index_len(index_size: u64) -> Result<usize> {
     if !index_size.is_multiple_of(STREAM_PADDING_ALIGNMENT_BYTES) {
         return Err(corrupt());
@@ -315,11 +299,9 @@ fn checked_index_len(index_size: u64) -> Result<usize> {
     usize::try_from(index_size).map_err(|_| Error::Backend(BackendError::MemError))
 }
 
-/// Decode the Index field `index_buf` when the Indexes decoded before it already use
-/// `memused` bytes of `memlimit`.
+/// Decodes the Index field `index_buf` when earlier Indexes already use `memused` bytes.
 ///
-/// Like liblzma's file info decoder, the limit applies to all the Indexes together, and the
-/// memory needed is reported for all of them.
+/// As in liblzma's file info decoder, `memlimit` covers all Indexes together.
 fn decode_index(index_buf: &[u8], memlimit: u64, memused: u64) -> Result<Index> {
     // The subtraction cannot saturate: the Indexes decoded so far fitted in the limit
     // separately, and combining them never uses more memory than they did.
@@ -336,12 +318,10 @@ fn decode_index(index_buf: &[u8], memlimit: u64, memused: u64) -> Result<Index> 
     })
 }
 
-/// Parse a single XZ Stream by reading the Stream Footer, Index field, and Stream Header.
+/// Parses the Stream ending at `footer_end` from its Footer, Index and Header, returning the
+/// Index and the Stream's start offset.
 ///
-/// `memused` is the memory used by the Indexes of the Streams that follow it, which counts
-/// towards `memlimit` as well.
-///
-/// Returns the decoded [`Index`] and the Stream start offset.
+/// `memused` is what the Indexes of the following Streams use of `memlimit`.
 fn parse_stream_from_end<R: Read + Seek>(
     reader: &mut R,
     footer_end: u64,
@@ -388,39 +368,29 @@ fn parse_stream_from_end<R: Read + Seek>(
     Ok((index, stream_start))
 }
 
-/// Extracts file information from an XZ file.
-///
-/// This function reads the XZ file index without decompressing the actual data,
-/// providing metadata about streams, blocks, sizes, and compression ratios.
+/// Reads the metadata of an `.xz` file from its Indexes without decompressing it.
 ///
 /// # Parameters
 ///
-/// * `reader` - A readable and seekable input containing the XZ file
-/// * `memlimit` - Optional memory limit for the decoder (defaults to `u64::MAX`)
-///
-/// # Returns
-///
-/// Returns [`FileInfo`] containing detailed metadata about the XZ file.
+/// * `memlimit` - Memory limit for all Indexes together; `None` means no limit
 ///
 /// # Errors
 ///
-/// Errors are reported like liblzma's file info decoder reports them:
+/// Errors match those of liblzma's file info decoder:
 ///
-/// - [`Error::Backend`] with [`BackendError::FormatError`] if the file doesn't begin with
-///   the Magic Bytes of an XZ Stream Header
-/// - [`Error::Backend`] with [`BackendError::DataError`] if the file is corrupt, or with
-///   [`BackendError::BufError`] if it ends earlier than its structure says
-/// - [`Error::MemlimitExceeded`] if the Indexes of all Streams together need more memory
-///   than `memlimit`
-/// - [`Error::Read`] if reading fails, or [`Error::Io`] if seeking fails
+/// - [`BackendError::FormatError`] if the file doesn't start with Stream Header Magic Bytes
+/// - [`BackendError::DataError`] if the file is corrupt, [`BackendError::BufError`] if it
+///   is shorter than its structure says
+/// - [`Error::MemlimitExceeded`] if the Indexes need more than `memlimit`
+/// - [`Error::Read`] if reading fails, [`Error::Io`] if seeking fails
 pub fn extract_file_info<R: Read + Seek>(
     reader: &mut R,
     memlimit: Option<NonZeroU64>,
 ) -> Result<FileInfo> {
     let file_size = reader.seek(SeekFrom::End(0))?;
 
-    // Like liblzma, the Stream Header at the beginning of the file is checked first, so that
-    // only a file whose Magic Bytes don't match is reported as having an unknown format.
+    // Check the first Stream Header first, so that only wrong Magic Bytes there count as an
+    // unknown format.
     if file_size < STREAM_HEADER_SIZE_U64 {
         return Err(Error::Backend(BackendError::FormatError));
     }
@@ -431,12 +401,10 @@ pub fn extract_file_info<R: Read + Seek>(
 
     let memlimit_value = memlimit.map_or(u64::MAX, std::num::NonZero::get);
 
-    // Parse concatenated Streams from the end of the file.
     let mut pos = file_size;
     let mut combined: Option<Index> = None;
 
     while pos > 0 {
-        // Stream Padding consists of 0x00 bytes and its size is a multiple of four bytes.
         let (footer_end, padding) = consume_stream_padding(reader, pos)?;
 
         let memused = combined.as_ref().map_or(0, Index::memused);
@@ -444,9 +412,9 @@ pub fn extract_file_info<R: Read + Seek>(
             parse_stream_from_end(reader, footer_end, memlimit_value, memused)?;
         index.set_stream_padding(padding).map_err(Error::Backend)?;
 
-        // Like upstream, the Streams parsed so far are appended to the Index of the earlier
-        // Stream. `lzma_index_cat()` moves the Streams of its destination into the source,
-        // so growing the combined Index as the destination would be quadratic.
+        // Append the later Streams to the earlier Index: `lzma_index_cat()` moves the
+        // destination's Streams into the source, so growing one combined Index as the
+        // destination would be quadratic.
         if let Some(later) = combined.take() {
             index.append(later).map_err(Error::Backend)?;
         }
@@ -502,7 +470,6 @@ mod tests {
         total += finish;
         compressed.truncate(total);
 
-        // Extract file info
         let mut cursor = Cursor::new(compressed);
         let info = extract_file_info(&mut cursor, None).unwrap();
 
@@ -517,7 +484,6 @@ mod tests {
     fn test_extract_file_info_large_data() {
         use lzma_safe::encoder::options::{Compression, IntegrityCheck};
 
-        // Create large test data (10 MB)
         let test_data = vec![b'x'; 10 * 1024 * 1024];
 
         let mut encoder = Stream::default()
@@ -609,7 +575,6 @@ mod tests {
         let mut cursor = Cursor::new(compressed);
         let info = extract_file_info(&mut cursor, None).unwrap();
 
-        // Check streams
         let streams = info.streams();
         assert!(!streams.is_empty());
         for stream in &streams {
@@ -618,7 +583,6 @@ mod tests {
             assert!(stream.compressed_size > 0);
         }
 
-        // Check blocks
         let blocks = info.blocks();
         assert!(!blocks.is_empty());
         for block in &blocks {
@@ -633,7 +597,6 @@ mod tests {
     fn test_extract_file_info_compression_ratio() {
         use lzma_safe::encoder::options::{Compression, IntegrityCheck};
 
-        // Highly compressible data
         let test_data = b"aaaaaaaaaa".repeat(1000);
 
         let mut encoder = Stream::default()
@@ -654,7 +617,6 @@ mod tests {
         let mut cursor = Cursor::new(compressed);
         let info = extract_file_info(&mut cursor, None).unwrap();
 
-        // Highly compressible data should have good ratio
         assert!(ratio(info.file_size(), info.uncompressed_size()) < 10.0);
         assert_eq!(info.uncompressed_size(), test_data.len() as u64);
     }
@@ -756,14 +718,12 @@ mod tests {
         let mut cursor = Cursor::new(compressed);
         let info = extract_file_info(&mut cursor, None).unwrap();
 
-        // Check stream ratios
         for stream in info.streams() {
             let ratio = ratio(stream.compressed_size, stream.uncompressed_size);
             assert!(ratio > 0.0);
             assert!(ratio < 100.0);
         }
 
-        // Check block ratios
         for block in info.blocks() {
             let ratio = ratio(block.total_size, block.uncompressed_size);
             assert!(ratio > 0.0);
@@ -782,9 +742,8 @@ mod tests {
         compressed
     }
 
-    /// Test that errors are classified like liblzma's file info decoder does: only a file that
-    /// doesn't begin with the Magic Bytes has an unrecognized format, and any other problem in
-    /// its structure means that it is corrupt.
+    /// Test that only wrong leading Magic Bytes are a format error and any other structural
+    /// problem is corrupt data, as in liblzma's file info decoder.
     #[test]
     fn test_extract_file_info_errors_match_liblzma() {
         let compressed = compress_to_xz(b"The quick brown fox jumps over the lazy dog");
@@ -850,8 +809,7 @@ mod tests {
         );
     }
 
-    /// Test that the memory usage limit applies to the Indexes of all Streams together, like
-    /// in liblzma's file info decoder, rather than to each of them separately.
+    /// Test that the memory limit applies to all Indexes together rather than to each one.
     #[test]
     fn test_extract_file_info_memlimit_of_all_streams() {
         const STREAMS: usize = 100;

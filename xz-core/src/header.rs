@@ -50,7 +50,7 @@ pub fn read_decode_format_probe_prefix(input: &mut impl io::Read) -> io::Result<
     Ok(prefix)
 }
 
-/// Container format of compressed input, which selects the decoder like upstream `xz`.
+/// Container format of compressed input, which selects the decoder.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum InputFormat {
     /// `.xz` Streams
@@ -67,10 +67,9 @@ impl InputFormat {
     /// Returns the format of the input whose probe prefix (see
     /// [`read_decode_format_probe_prefix`]) is `prefix` when decoding in `mode`.
     ///
-    /// Only [`DecodeMode::Auto`] depends on the input, which is detected like upstream `xz`
-    /// does: `.xz` and `.lz` by their magic bytes and, as the least reliable detection
-    /// comes last, `.lzma` by a plausible header. Input in none of these formats is taken
-    /// as `.xz`, whose decoder then reports it as unrecognized.
+    /// Only [`DecodeMode::Auto`] looks at the input: `.xz` and `.lz` are detected by their
+    /// magic bytes and, as the least reliable check, `.lzma` by a plausible header. Anything
+    /// else is taken as `.xz` so that its decoder reports the input as unrecognized.
     pub(crate) fn of_input(mode: DecodeMode, prefix: &[u8]) -> Self {
         match mode {
             DecodeMode::Auto => detect_decode_format(prefix).unwrap_or(Self::Xz),
@@ -82,8 +81,7 @@ impl InputFormat {
     }
 }
 
-/// Returns the format detected from the probe prefix like [`InputFormat::of_input`] does
-/// in [`DecodeMode::Auto`], or `None` if the input is in none of the formats.
+/// Returns the format detected from the probe prefix, or `None` if it matches none.
 fn detect_decode_format(prefix: &[u8]) -> Option<InputFormat> {
     if prefix.starts_with(&XZ_STREAM_HEADER_MAGIC) {
         Some(InputFormat::Xz)
@@ -103,9 +101,7 @@ pub fn is_known_decode_format(prefix: &[u8]) -> bool {
 
 /// Returns `true` when the probe prefix looks like a format accepted by `mode`.
 ///
-/// This mirrors the format detection of upstream `xz`: `.xz` and `.lz` input is recognized
-/// by its magic bytes and legacy `.lzma` input by a plausible header. Raw streams have no
-/// header, so any prefix is accepted in [`DecodeMode::Raw`].
+/// Raw streams have no header, so any prefix is accepted in [`DecodeMode::Raw`].
 pub fn is_decode_format_for_mode(prefix: &[u8], mode: DecodeMode) -> bool {
     match mode {
         DecodeMode::Auto => is_known_decode_format(prefix),
@@ -144,11 +140,12 @@ fn is_lzma_alone_header(prefix: &[u8]) -> bool {
     let mut uncompressed_size_bytes = [0_u8; 8];
     uncompressed_size_bytes.copy_from_slice(&prefix[5..LZMA_ALONE_HEADER_SIZE]);
     let uncompressed_size = u64::from_le_bytes(uncompressed_size_bytes);
-    // Like upstream, reject known sizes above 256 GiB as implausible.
+    // Known sizes above 256 GiB are implausible; `xz` rejects them too.
     uncompressed_size == u64::MAX || uncompressed_size <= LZMA_ALONE_SIZE_MAX
 }
 
-/// Returns `true` when the LZMA dictionary size is valid.
+/// Returns `true` when the dictionary size is `2^n` or `2^n + 2^(n-1)`, the sizes `xz`
+/// accepts when recognizing `.lzma` input.
 fn is_picky_lzma_dict_size(dict_size: u32) -> bool {
     if dict_size == 0 {
         return false;
@@ -208,7 +205,7 @@ mod tests {
         assert!(!is_known_decode_format(b"foo"));
     }
 
-    /// Reject a legacy `.lzma` header with `lc + lp > 4` like upstream `xz`.
+    /// Reject a legacy `.lzma` header with `lc + lp > 4`.
     #[test]
     fn rejects_lzma_alone_probe_prefix_with_too_large_lc_lp() {
         #[rustfmt::skip]
@@ -220,7 +217,7 @@ mod tests {
         assert!(!is_known_decode_format(&prefix));
     }
 
-    /// Accept a known `.lzma` uncompressed size up to 256 GiB like upstream `xz`.
+    /// Accept a known `.lzma` uncompressed size up to 256 GiB.
     #[test]
     fn checks_lzma_alone_probe_prefix_uncompressed_size_limit() {
         let lzma_header = |uncompressed_size: u64| {

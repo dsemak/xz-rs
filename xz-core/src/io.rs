@@ -17,9 +17,8 @@ pub(crate) fn read_retrying<R: Read + ?Sized>(reader: &mut R, buf: &mut [u8]) ->
     }
 }
 
-/// Reader that fills each buffer completely unless the input ends first, like upstream
-/// `xz` reads its input with `io_read()`, and that isn't read any further once the input
-/// has ended.
+/// Reader that fills each buffer completely unless the input ends first, and doesn't read
+/// past the end of the input, matching how `xz` reads its input.
 pub(crate) struct FillingReader<R> {
     /// The input
     inner: R,
@@ -28,20 +27,18 @@ pub(crate) struct FillingReader<R> {
 }
 
 impl<R: Read> FillingReader<R> {
-    /// Creates a reader of the input of `inner`.
+    /// Wraps `inner`.
     pub(crate) fn new(inner: R) -> Self {
         Self { inner, eof: false }
     }
 
-    /// Reads from the input into `buf` until it is full or the input has ended, retrying
-    /// reads that fail with [`io::ErrorKind::Interrupted`] (see [`read_retrying`]), and
-    /// returns the number of bytes read, which is less than the length of `buf` only once
-    /// the input has ended.
+    /// Reads into `buf` until it is full or the input has ended and returns the number of
+    /// bytes read, which is short only at the end of the input.
     ///
     /// # Errors
     ///
-    /// Returns any error of the input other than [`io::ErrorKind::Interrupted`]. Like
-    /// upstream, the bytes read into `buf` before the error are then discarded.
+    /// Returns any error of the input other than [`io::ErrorKind::Interrupted`]; bytes
+    /// already read into `buf` are then discarded.
     pub(crate) fn fill(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let mut filled = 0;
         while !self.eof && filled < buf.len() {
@@ -171,8 +168,8 @@ pub(crate) mod tests {
         }
     }
 
-    /// Test that, like upstream, short reads are repeated until the buffer is full or the
-    /// input has ended, and that the input isn't read any further once it has ended.
+    /// Test that short reads are repeated until the buffer is full or the input has ended,
+    /// and that the input isn't read any further once it has ended.
     #[test]
     fn filling_reader_fills_buffers_until_end_of_input() {
         let mut reader = FillingReader::new(ByteReader {

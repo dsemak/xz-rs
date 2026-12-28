@@ -10,7 +10,7 @@ pub use lzma_safe::Error as BackendError;
 /// Result alias using the crate-level [`Error`] type.
 pub type Result<T> = std::result::Result<T, Error>;
 
-/// Comprehensive error type covering all failure modes in XZ operations.
+/// Errors of compression and decompression.
 #[derive(Debug)]
 pub enum Error {
     /// Failure returned by the safe liblzma wrapper.
@@ -51,17 +51,16 @@ pub enum Error {
         required: u64,
         /// Memory usage limit in bytes
         limit: u64,
-        /// Adjustments made to the compression settings before the limit turned out to be
-        /// impossible to meet, which upstream `xz` reports before the error
+        /// Adjustments made to the settings before the limit turned out to be impossible to
+        /// meet, so they can be reported along with the error
         adjustments: Vec<MemlimitAdjustment>,
     },
 
     /// The memory usage limit for decompression was reached while decoding.
     MemlimitExceeded {
-        /// Memory usage reported by the decoder in bytes when the limit was reached, which
-        /// upstream `xz` reports as the amount of memory required. The multi-threaded
-        /// decoder reports only the memory it has allocated so far, which can be lower than
-        /// the limit.
+        /// Memory usage in bytes reported by the decoder when the limit was reached. The
+        /// multi-threaded decoder reports only what it has allocated so far, which can be
+        /// lower than the limit.
         required: u64,
         /// Memory usage limit in bytes
         limit: u64,
@@ -76,8 +75,8 @@ pub enum Error {
     /// The `.xz` encoder failed to change to the filter chain of the next Block of the
     /// Block list (see [`crate::options::CompressionOptions::with_block_list`]).
     ///
-    /// Upstream `xz` treats this as a fatal error and exits right away, without writing out
-    /// the output that the encoder has produced since the output buffer was last written.
+    /// The output produced since the output buffer was last written is not written out, as
+    /// `xz` treats this as a fatal error.
     FilterChainChange {
         /// Number of the filter chain, where 0 is the default filter chain
         chain: u32,
