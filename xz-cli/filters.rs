@@ -1,9 +1,8 @@
 //! Filter chains given on the command line.
 //!
-//! Upstream `xz` builds the filter chain from the presets and the filter options, such as
-//! `--x86` and `--lzma2=OPTS`, in command line order (`coder.c`), parsing the options of
-//! each filter itself (`options.c`). Filter chains given as strings with `--filters` and
-//! `--filters1` to `--filters9` are parsed by liblzma.
+//! The chain is built from presets and filter options (`--x86`, `--lzma2=OPTS`, ...) in
+//! command line order, with filter options parsed here. Chain strings from `--filters` and
+//! `--filters1`..`--filters9` are parsed by liblzma.
 //!
 //! Examples (CLI):
 //!
@@ -29,7 +28,7 @@ const MAX_FILTERS: usize = 4;
 /// Largest dictionary size accepted by the `dict` option of LZMA1 and LZMA2, 1.5 GiB.
 const MAX_DICT_SIZE: u64 = (1 << 30) + (1 << 29);
 
-/// Introduction to the filter list of `--filters-help`, wrapped like upstream does.
+/// Introduction printed before the filter list by `--filters-help`.
 const FILTERS_HELP_INTRO: &str = "\
 Filter chains are set using the --filters=FILTERS or --filters1=FILTERS ...
 --filters9=FILTERS options. Each filter in the chain can be separated by
@@ -39,14 +38,11 @@ a filter chain.
 The supported filters and their options are:
 ";
 
-/// The preset and the filter chains given on the command line, which upstream `xz` sets
-/// from the options in command line order.
+/// The preset and filter chains from the command line, applied in order.
 ///
-/// Like upstream, a preset option such as `-9` or `-e` makes the default filter chain be
-/// forgotten, so that the preset is used. A filter option, such as `--lzma2`, adds a filter
-/// to the chain and resets the preset to the default, so that for example `xz -9 --lzma2 -e`
-/// is the same as `xz -6e`. `--filters` replaces the chain, and a filter option following it
-/// starts a new chain.
+/// A preset option (`-9`, `-e`) drops the custom chain. A filter option (`--lzma2`) adds a
+/// filter and resets the preset, so `xz -9 --lzma2 -e` equals `xz -6e`. `--filters`
+/// replaces the chain, and a filter option after it starts a new one.
 #[derive(Debug, Clone, Default)]
 pub struct FilterChains {
     /// Preset level, or `None` for the default
@@ -68,26 +64,22 @@ impl FilterChains {
         self.forget_filters();
     }
 
-    /// Selects the extreme variant of the preset, like `-e`, and forgets the default filter
-    /// chain.
+    /// Selects the extreme preset variant, like `-e`, and forgets the default filter chain.
     pub fn set_extreme(&mut self) {
         self.extreme = true;
         self.forget_filters();
     }
 
-    /// Adds a filter to the default filter chain, like the filter options `--x86` to
-    /// `--delta`, `--lzma1` and `--lzma2` do, and resets the preset to the default.
+    /// Adds a filter to the default chain (`--x86`, `--lzma2`, ...) and resets the preset.
     ///
     /// # Parameters
     ///
-    /// * `filter_type` - The filter to add
-    /// * `options` - The value of the option, a comma-separated list of the options of the
-    ///   filter as `name=value` pairs, or `None` if it has no value
+    /// * `options` - Comma-separated `name=value` pairs, or `None` if the option had no
+    ///   value
     ///
     /// # Errors
     ///
-    /// Returns an error worded like upstream if the options are invalid or the chain already
-    /// has four filters.
+    /// Returns an error if the options are invalid or the chain already has four filters.
     pub fn add_filter(
         &mut self,
         filter_type: FilterType,
@@ -123,11 +115,9 @@ impl FilterChains {
         Ok(())
     }
 
-    /// Sets the default filter chain from a filter chain string, like `--filters` does, and
-    /// resets the preset to the default.
+    /// Sets the default chain from a `--filters` string and resets the preset.
     ///
-    /// Like upstream, the chain may use all filters, so that it can be used with the `.lzma`
-    /// and raw formats too.
+    /// All filters are accepted, so the chain also works with the `.lzma` and raw formats.
     ///
     /// # Errors
     ///
@@ -139,10 +129,8 @@ impl FilterChains {
         Ok(())
     }
 
-    /// Sets the filter chain `chain` (1-9) that `--block-list` can use from a filter chain
-    /// string, like `--filters1` to `--filters9` do.
-    ///
-    /// Like upstream, only the filters that can be used in the `.xz` format are accepted.
+    /// Sets chain `chain` (1-9) for `--block-list` from a `--filtersN` string. Only filters
+    /// valid in the `.xz` format are accepted.
     ///
     /// # Errors
     ///
@@ -163,8 +151,8 @@ impl FilterChains {
         self.extreme
     }
 
-    /// Returns the default filter chain, which is empty if the preset is used, and the
-    /// filter chains set with `--filters1` to `--filters9` by number.
+    /// Returns the default chain (empty if the preset is used) and the `--filtersN` chains
+    /// by number.
     pub fn into_filters(self) -> (Vec<FilterConfig>, BTreeMap<u32, Vec<FilterConfig>>) {
         (self.filters, self.block_filters)
     }
@@ -175,31 +163,30 @@ impl FilterChains {
         self.from_string = false;
     }
 
-    /// Resets the preset to the default, which a custom filter chain does like in upstream.
+    /// Resets the preset to the default.
     fn reset_preset(&mut self) {
         self.level = None;
         self.extreme = false;
     }
 }
 
-/// Parses the filter chain string `filters` of `--filters` (`chain` 0) or `--filtersN`
-/// (`chain` N), accepting all filters if `all_filters`.
+/// Parses a chain string for `--filters` (`chain` 0) or `--filtersN` (`chain` N), accepting
+/// every filter if `all_filters`.
 ///
-/// Like upstream since 5.8.4, the string is reported with non-printable characters masked,
-/// and the error with its position in the bytes of the argument.
+/// Errors show the string with non-printable characters masked and the position adjusted to
+/// the masked text.
 fn parse_chain(chain: u32, filters: &str, all_filters: bool) -> Result<Vec<FilterConfig>, Error> {
     parse_filter_chain(filters, all_filters).map_err(|err| Error::InvalidFilterChain {
         chain,
         filters: mask_arg(filters),
-        // The position is always at a character boundary of the text, so the fallback to
-        // its offset in the text is never taken.
+        // liblzma reports positions at character boundaries, so the fallback is unused.
         position: filters.get(..err.position).map_or(err.position, arg_len),
         message: err.message,
     })
 }
 
-/// Returns the text of `--filters-help`: an introduction unless `robot`, followed by the
-/// filters that the encoder supports with their options, one per line.
+/// Returns the `--filters-help` text: an introduction (unless `robot`) and one line per
+/// encoder filter with its options.
 ///
 /// # Errors
 ///
@@ -212,17 +199,14 @@ pub fn filters_help(robot: bool) -> Result<String, Error> {
     Ok(format!("{intro}{filters}\n"))
 }
 
-/// Parses the options of the LZMA1 or LZMA2 filter like upstream `options_lzma()`.
+/// Parses LZMA1/LZMA2 filter options.
 ///
-/// The options start as those of the default preset 6, and are applied in order: `preset`
-/// replaces all options with those of the preset `0`-`9`, optionally followed by `e` for its
-/// extreme variant, while the other options (`dict`, `lc`, `lp`, `pb`, `mode`, `nice`, `mf`
-/// and `depth`) set one option each.
+/// Starts from preset 6 and applies options in order: `preset=N[e]` replaces everything,
+/// the others (`dict`, `lc`, `lp`, `pb`, `mode`, `nice`, `mf`, `depth`) set one field each.
 ///
 /// # Errors
 ///
-/// Returns an error worded like upstream if an option is invalid or `lc` and `lp` add up to
-/// more than 4.
+/// Returns an error if an option is invalid or `lc + lp > 4`.
 pub(crate) fn parse_lzma_options(options: &str) -> Result<Lzma1Options, Error> {
     let mut lzma = lzma_preset(Compression::Level6)?;
     for_each_option(options, |name, value| {
@@ -230,7 +214,7 @@ pub(crate) fn parse_lzma_options(options: &str) -> Result<Lzma1Options, Error> {
             "preset" => lzma_preset(parse_lzma_preset(value)?)?,
             "dict" => {
                 let dict = str_to_uint64("dict", value, 4096, MAX_DICT_SIZE)?;
-                // The range check guarantees that the value fits.
+                // MAX_DICT_SIZE fits in u32, so the fallback is unused.
                 lzma.clone()
                     .with_dict_size(u32::try_from(dict).unwrap_or(u32::MAX))
             }
@@ -268,12 +252,11 @@ pub(crate) fn parse_lzma_options(options: &str) -> Result<Lzma1Options, Error> {
     Ok(lzma)
 }
 
-/// Parses the options of a BCJ filter like upstream `options_bcj()`: `start`, the start
-/// offset of the conversions, which is 0 by default.
+/// Parses BCJ filter options: `start`, the start offset (default 0).
 ///
 /// # Errors
 ///
-/// Returns an error worded like upstream if an option is invalid.
+/// Returns an error if an option is invalid.
 fn parse_bcj_options(options: &str) -> Result<BcjOptions, Error> {
     let mut bcj = BcjOptions::default();
     for_each_option(options, |name, value| {
@@ -286,12 +269,11 @@ fn parse_bcj_options(options: &str) -> Result<BcjOptions, Error> {
     Ok(bcj)
 }
 
-/// Parses the options of the Delta filter like upstream `options_delta()`: `dist`, the
-/// distance in the range 1-256, which is 1 by default.
+/// Parses Delta filter options: `dist`, the distance in 1-256 (default 1).
 ///
 /// # Errors
 ///
-/// Returns an error worded like upstream if an option is invalid.
+/// Returns an error if an option is invalid.
 fn parse_delta_options(options: &str) -> Result<DeltaOptions, Error> {
     let mut delta = DeltaOptions::default();
     for_each_option(options, |name, value| {
@@ -304,8 +286,8 @@ fn parse_delta_options(options: &str) -> Result<DeltaOptions, Error> {
     Ok(delta)
 }
 
-/// Calls `set` with the name and the value of each `name=value` pair of the comma-separated
-/// `options` in turn, like upstream `parse_options()` does. Empty elements are skipped.
+/// Calls `set` for each `name=value` pair in comma-separated `options`, skipping empty
+/// elements.
 ///
 /// # Errors
 ///
@@ -327,16 +309,14 @@ fn for_each_option(
     Ok(())
 }
 
-/// Parses the value of the filter option `name` as a number in the range `min..=max` like
-/// upstream `str_to_uint64()`.
+/// Parses a numeric filter option value in `min..=max`.
 fn parse_u32(name: &'static str, value: &str, min: u32, max: u32) -> Result<u32, Error> {
     let number = str_to_uint64(name, value, min.into(), max.into())?;
-    // The range check guarantees that the value fits.
+    // In range, so the fallback is unused.
     Ok(u32::try_from(number).unwrap_or(max))
 }
 
-/// Parses the value of the `preset` option of LZMA1 and LZMA2: a digit optionally followed
-/// by `e`.
+/// Parses the LZMA `preset` option: a digit optionally followed by `e`.
 fn parse_lzma_preset(value: &str) -> Result<Compression, Error> {
     let unsupported = || Error::UnsupportedLzmaPreset {
         preset: mask_arg(value),
@@ -367,8 +347,7 @@ fn invalid_name(name: &str) -> Error {
     }
 }
 
-/// Returns the error about the invalid value `value` of a filter option that accepts only
-/// certain words.
+/// Returns the error for an invalid keyword value of a filter option.
 fn invalid_value(value: &str) -> Error {
     Error::InvalidFilterOptionValue {
         value: mask_arg(value),
@@ -428,7 +407,7 @@ mod tests {
         assert_eq!(format!("{lzma1:?}"), format!("{reference:?}"));
     }
 
-    /// Test that invalid LZMA options are reported like upstream does.
+    /// Test the error messages for invalid LZMA options.
     #[test]
     fn lzma_option_error_messages() {
         assert_eq!(
@@ -495,8 +474,7 @@ mod tests {
         );
     }
 
-    /// Test that the filter options and the presets build the filter chain in command line
-    /// order like upstream.
+    /// Test that presets and filter options build the chain in command line order.
     #[test]
     fn chain_follows_command_line_order() {
         let mut chains = FilterChains::default();
@@ -542,8 +520,7 @@ mod tests {
         assert_eq!(types, [FilterType::Lzma2]);
     }
 
-    /// Test that a chain has at most four filters, which is checked after the options of
-    /// the filter like upstream.
+    /// Test that a chain has at most four filters, checked after the filter's options.
     #[test]
     fn chain_has_at_most_four_filters() {
         let mut chains = FilterChains::default();
@@ -579,8 +556,7 @@ mod tests {
             ["lzma2:foo=1", "      ^", "Unknown option name"]
         );
 
-        // Like upstream since 5.8.4, non-printable characters in the string are masked, which
-        // in the C locale are all bytes of non-ASCII characters.
+        // Non-printable characters are masked; in the C locale that is every non-ASCII byte.
         let err = chains.set_filters("lzma2:\u{85}foo=1\nx").unwrap_err();
         assert_eq!(
             err.detail(),

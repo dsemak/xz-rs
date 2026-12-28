@@ -1,4 +1,4 @@
-//! Parsing of the values of numeric command line options like upstream `xz`.
+//! Parsing of numeric command line option values.
 
 use std::num::NonZeroU64;
 use std::time::Duration;
@@ -9,21 +9,18 @@ pub use xz_core::options::BlockListEntry;
 use crate::error::Error;
 use crate::utils::nonprint::mask_arg;
 
-/// Largest number of threads accepted by `--threads`, the limit of liblzma's multi-threaded
-/// coders.
+/// Largest `--threads` value; the limit of liblzma's multi-threaded coders.
 const MAX_THREADS: u32 = 16384;
 
-/// Largest memory usage limit for compression in 32-bit builds other than `max`, like in
-/// upstream `xz`, which leaves some of the address space for the program itself, and even
-/// more on MIPS.
+/// Cap on the compression memory limit (other than `max`) in 32-bit builds. It leaves part
+/// of the address space for the program itself, more so on MIPS.
 const MAX_COMPRESS_LIMIT_32BIT: u64 = if cfg!(any(target_arch = "mips", target_arch = "mips32r6")) {
     2000 << 20
 } else {
     4020 << 20
 };
 
-/// Memory usage limits in bytes and number of threads parsed from the options in command
-/// line order, each `None` if not given.
+/// Memory limits in bytes and thread count from the command line; `None` if not given.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct Limits {
     /// Memory usage limit for compression
@@ -39,15 +36,12 @@ pub struct Limits {
 }
 
 impl Limits {
-    /// Sets the limits that `option` sets to its `value`, parsed like upstream `xz` (see
-    /// [`parse_memory_limit`]), replacing the values of the earlier options.
-    ///
-    /// Like upstream, the limit for compression is capped in 32-bit builds (see
-    /// [`cap_compress_limit`]).
+    /// Applies a memory limit option, overriding earlier values. The compression limit is
+    /// capped in 32-bit builds.
     ///
     /// # Errors
     ///
-    /// Returns an error worded like upstream if the value is invalid.
+    /// Returns an error if `value` is invalid.
     pub fn set_memlimit(&mut self, option: MemlimitOption, value: &str) -> Result<(), Error> {
         let limit = parse_memory_limit(option, value)?;
         let (compress, decompress, mt_decompress) = match option {
@@ -68,12 +62,11 @@ impl Limits {
         Ok(())
     }
 
-    /// Sets the number of threads to the value of `-T`/`--threads`, parsed like upstream
-    /// `xz` (see [`parse_threads`]), replacing the value of the earlier options.
+    /// Applies `-T`/`--threads`, overriding earlier values.
     ///
     /// # Errors
     ///
-    /// Returns an error worded like upstream if the value is invalid.
+    /// Returns an error if `value` is invalid.
     pub(crate) fn set_threads(&mut self, value: &str) -> Result<(), Error> {
         let threads = parse_threads(value)?;
         self.threads = Some(threads.count);
@@ -96,8 +89,8 @@ pub enum MemlimitOption {
 }
 
 impl MemlimitOption {
-    /// Returns the name of the option that upstream `xz` uses in messages about a number of
-    /// bytes, or about a percentage if `percentage` is `true`.
+    /// Returns the option name used in range error messages; the `%` variant for
+    /// percentages.
     fn name(self, percentage: bool) -> &'static str {
         match (self, percentage) {
             (MemlimitOption::All, false) => "memlimit",
@@ -112,24 +105,16 @@ impl MemlimitOption {
     }
 }
 
-/// Parses the value of a memory usage limit option like upstream `parse_memlimit()`.
-///
-/// The value is either a percentage of the physical memory (see [`total_ram`]) in the range
-/// 1-100 followed by `%`, or a number of bytes as accepted by [`str_to_uint64`], where
-/// `max` means no limit. Zero means the default limit.
-///
-/// # Parameters
-///
-/// * `option` - The option whose value is parsed
-/// * `value` - The value of the option
+/// Parses a memory limit: `1%`-`100%` of physical RAM, or a byte count accepted by
+/// [`str_to_uint64`] (`max` means no limit, zero means the default).
 ///
 /// # Returns
 ///
-/// The memory usage limit in bytes.
+/// The limit in bytes.
 ///
 /// # Errors
 ///
-/// Returns an error worded like upstream if the value is not a valid number or percentage.
+/// Returns an error if the value is not a valid number or percentage.
 fn parse_memory_limit(option: MemlimitOption, value: &str) -> Result<u64, Error> {
     let Some(percentage) = value.strip_suffix('%') else {
         return str_to_uint64(option.name(false), value, 0, u64::MAX);
@@ -140,11 +125,8 @@ fn parse_memory_limit(option: MemlimitOption, value: &str) -> Result<u64, Error>
     Ok(u64::try_from(limit).unwrap_or(u64::MAX))
 }
 
-/// Caps a memory usage limit for compression in 32-bit builds like upstream
-/// `hardware_memlimit_set()`, so that a limit such as `90%` on a host with a lot of memory
-/// lowers the compression settings to something that might fit in the address space.
-///
-/// No limit (`max`) is kept as is.
+/// Caps the compression memory limit in 32-bit builds, so that e.g. `90%` on a large host
+/// picks settings that might fit in the address space. `max` is kept as is.
 fn cap_compress_limit(limit: u64) -> u64 {
     if cfg!(target_pointer_width = "32") && limit != u64::MAX {
         limit.min(MAX_COMPRESS_LIMIT_32BIT)
@@ -162,16 +144,12 @@ struct Threads {
     force_mt: bool,
 }
 
-/// Parses the value of `-T`/`--threads` like upstream `xz`.
-///
-/// The value is a number in the range 0-16384 as accepted by [`str_to_uint64`], where `max`
-/// means 16384, optionally preceded by `+`. Zero means as many threads as there are
-/// processors. The `+` only matters for one thread, which then uses the multi-threaded
-/// encoder anyway.
+/// Parses `-T`/`--threads`: an optional `+` and a number in 0-16384 (`max` is 16384, zero
+/// means one per processor). `+1` forces the multi-threaded encoder with one thread.
 ///
 /// # Errors
 ///
-/// Returns an error worded like upstream if the value is not a valid number of threads.
+/// Returns an error if the value is not a valid number of threads.
 fn parse_threads(value: &str) -> Result<Threads, Error> {
     let (plus, digits) = match value.strip_prefix('+') {
         Some(digits) => (true, digits),
@@ -186,36 +164,29 @@ fn parse_threads(value: &str) -> Result<Threads, Error> {
     })
 }
 
-/// Largest Block size accepted by `--block-size`, the largest value of a variable-length
-/// integer in the `.xz` format (`LZMA_VLI_MAX`).
+/// Largest `--block-size`: the maximum `.xz` variable-length integer (`LZMA_VLI_MAX`).
 const MAX_BLOCK_SIZE: u64 = i64::MAX as u64;
 
-/// Parses the value of `--block-size` like upstream `xz`.
-///
-/// The value is a number of bytes in the range 0 to 2^63 - 1 as accepted by
-/// [`str_to_uint64`], where zero means the default.
+/// Parses `--block-size`, a byte count up to 2^63 - 1.
 ///
 /// # Returns
 ///
-/// The Block size, or `None` for the default.
+/// The Block size, or `None` for zero (the default).
 ///
 /// # Errors
 ///
-/// Returns an error worded like upstream if the value is not a valid Block size.
+/// Returns an error if the value is not a valid Block size.
 pub fn parse_block_size(value: &str) -> Result<Option<NonZeroU64>, Error> {
     str_to_uint64("block-size", value, 0, MAX_BLOCK_SIZE).map(NonZeroU64::new)
 }
 
-/// Parses the value of `--block-list` like upstream `parse_block_list()`.
-///
-/// The value is a comma-separated list of Block sizes as accepted by [`str_to_uint64`],
-/// each optionally preceded by the number of its filter chain and a colon, such as `2:1MiB`.
-/// An empty element repeats the previous one, and only the last element may be zero, which
-/// means that the rest of the input goes into one Block.
+/// Parses `--block-list`: comma-separated Block sizes, each optionally prefixed with a filter
+/// chain number and a colon (`2:1MiB`). An empty element repeats the previous one; only the
+/// last may be zero, meaning "the rest of the input".
 ///
 /// # Errors
 ///
-/// Returns an error worded like upstream if the value is not a valid list.
+/// Returns an error if the value is not a valid list.
 pub fn parse_block_list(value: &str) -> Result<Vec<BlockListEntry>, Error> {
     let invalid = || Error::InvalidBlockList {
         value: mask_arg(value),
@@ -258,42 +229,35 @@ pub fn parse_block_list(value: &str) -> Result<Vec<BlockListEntry>, Error> {
     Ok(list)
 }
 
-/// Parses the value of `--flush-timeout` like upstream `xz`.
-///
-/// The value is a number of milliseconds as accepted by [`str_to_uint64`], where zero
-/// disables the timeout.
+/// Parses `--flush-timeout` in milliseconds.
 ///
 /// # Returns
 ///
-/// The timeout, or `None` if it is disabled.
+/// The timeout, or `None` for zero (disabled).
 ///
 /// # Errors
 ///
-/// Returns an error worded like upstream if the value is not a valid number.
+/// Returns an error if the value is not a valid number.
 pub fn parse_flush_timeout(value: &str) -> Result<Option<Duration>, Error> {
     let millis = str_to_uint64("flush-timeout", value, 0, u64::MAX)?;
     Ok((millis != 0).then(|| Duration::from_millis(millis)))
 }
 
-/// Parses a non-negative decimal integer with an optional binary multiplier suffix like
-/// upstream `str_to_uint64()`.
+/// Parses a non-negative decimal integer with an optional binary multiplier suffix.
 ///
-/// Leading spaces and tabs are skipped. The special value `max` stands for the largest valid
-/// value. The suffix starts with `k`, `m` or `g` in either case and may be followed by `i`,
-/// `iB` or `B`, for example `K`, `Ki`, `KiB` or `kB`, which all mean a multiplier of 1024.
+/// Leading blanks are skipped, and the word `max` yields `max`. The suffix is `k`, `m` or
+/// `g` in either case, optionally followed by `i`, `iB` or `B` (`K`, `KiB` and `kB` all mean
+/// 1024).
 ///
 /// # Parameters
 ///
-/// * `name` - Name of the option used in the message about a value out of range
-/// * `value` - The value to parse, the text of an argument as [`arg_text`] returns it
-/// * `min` - The smallest valid value
-/// * `max` - The largest valid value
+/// * `name` - Option name for the out-of-range message
+/// * `value` - Argument text, as returned by [`arg_text`]
 ///
 /// # Errors
 ///
 /// Returns an error if the value doesn't start with a digit, has an invalid suffix, or is
-/// out of range (including too large for [`u64`]). Like upstream, the value or its suffix
-/// is reported with non-printable characters masked (see [`mask_arg`]).
+/// out of `min..=max`. The offending text is masked with [`mask_arg`].
 ///
 /// [`arg_text`]: crate::utils::nonprint::arg_text
 pub(crate) fn str_to_uint64(
@@ -336,7 +300,7 @@ pub(crate) fn str_to_uint64(
     }
 }
 
-/// Returns the multiplier of the non-empty `suffix` of a number for [`str_to_uint64`].
+/// Returns the multiplier for a non-empty number suffix.
 ///
 /// # Errors
 ///
@@ -388,7 +352,7 @@ mod tests {
         assert_eq!(memlimit("16G").unwrap(), 16 * GIB);
     }
 
-    /// Test all the spellings of the suffixes that upstream accepts.
+    /// Test all accepted spellings of the multiplier suffixes.
     #[test]
     fn parse_memory_limit_accepts_all_suffix_spellings() {
         for suffix in ["k", "K", "Ki", "KiB", "kB", "KB", "ki", "kiB"] {
@@ -615,8 +579,7 @@ mod tests {
         );
     }
 
-    /// Test that a specific limit, such as `--memlimit-compress`, and `--memlimit` replace
-    /// the limits that the earlier options set, like upstream.
+    /// Test that each memlimit option overrides the limits set by earlier ones.
     #[test]
     fn later_memlimit_options_replace_earlier_ones() {
         let mut limits = Limits::default();
@@ -654,8 +617,7 @@ mod tests {
         assert_eq!(cap_compress_limit(16 * GIB), expected);
     }
 
-    /// Returns the entry of `--block-list` for a Block of `size` bytes with filter chain
-    /// `chain`.
+    /// Builds a `--block-list` entry.
     fn entry(chain: u32, size: u64) -> BlockListEntry {
         BlockListEntry {
             chain,
@@ -688,7 +650,7 @@ mod tests {
         );
     }
 
-    /// Test that invalid lists are reported like upstream.
+    /// Test the error messages for invalid lists.
     #[test]
     fn parse_block_list_rejects_invalid_lists() {
         for (value, message) in [
@@ -718,8 +680,7 @@ mod tests {
         }
     }
 
-    /// Test that zero means the default Block size and that larger sizes than `.xz` can
-    /// store are rejected.
+    /// Test that zero means the default and sizes beyond the `.xz` limit are rejected.
     #[test]
     fn parse_block_size_range() {
         assert_eq!(parse_block_size("0").unwrap(), None);
