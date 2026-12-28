@@ -1,7 +1,6 @@
-//! XZ-compressed file grep utility
+//! XZ-compressed file grep utility.
 //!
-//! This utility searches for patterns in XZ-compressed files without
-//! explicitly decompressing them to disk.
+//! Pipes each file through its decompressor into `grep`, without writing anything to disk.
 
 use std::env;
 use std::ffi::{OsStr, OsString};
@@ -16,21 +15,18 @@ use xz_cli::{
     IoErrorNoCode, ScriptCommand,
 };
 
+/// Program name in messages when `argv[0]` is missing or empty.
 const PROGRAM_NAME: &str = "xzgrep";
 
-/// Environment variables of compressors that upstream unsets so that they don't affect the
-/// decompressors it runs.
+/// Compressor option variables unset so they don't affect the decompressors.
 const UNSET_ENV_VARS: &[&str] = &["GZIP", "BZIP", "BZIP2", "LZOP"];
 
 mod opts;
 
-/// Runs `xzgrep`, which also runs as `xzegrep`, `xzfgrep`, `lzgrep`, `lzegrep` and `lzfgrep`,
-/// the names that upstream installs as links to it.
+/// Runs `xzgrep`, also when invoked as `xzegrep`, `xzfgrep`, `lzgrep`, `lzegrep` or `lzfgrep`.
 ///
-/// If an option is not supported, the exit status is 2, like with upstream. If an option
-/// lacks its argument or the pattern is missing, upstream exits through `${1?message}`, whose
-/// status depends on the shell: 1 with bash, 2 with dash. The status 2 of dash, which is that
-/// of `grep` for errors, is kept deliberately.
+/// Usage errors exit with 2. For a missing option argument or pattern the upstream script's
+/// status depends on the shell (1 in bash, 2 in dash); 2 is used, matching `grep` errors.
 pub(crate) fn main() {
     let argv0 = env::args_os().next().unwrap_or_default();
     let args: Vec<OsString> = env::args_os().skip(1).collect();
@@ -44,8 +40,8 @@ pub(crate) fn main() {
     };
 
     if parsed.show_help || parsed.show_version {
-        // Like the shell running the upstream script, be terminated by `SIGPIPE` if standard
-        // output is a closed pipe. Nothing is decompressed into a pipe in this case.
+        // Die on `SIGPIPE` if stdout is a closed pipe, as the shell would. No decompressor
+        // pipes exist yet, so this is safe.
         restore_default_sigpipe();
     }
     if parsed.show_help {
@@ -55,8 +51,8 @@ pub(crate) fn main() {
         process::exit(print_version(&parsed));
     }
 
-    // Like the shell running the upstream script, be terminated by `SIGPIPE`, while the output
-    // that upstream writes in subshells and with `sed` is written with write_as_subshell().
+    // Die on `SIGPIPE` like the shell; output that the script writes from subshells or `sed`
+    // goes through `write_as_subshell` instead.
     if terminate_on_sigpipe().is_err() {
         eprintln!(
             "{}: Cannot establish signal handlers",
@@ -68,11 +64,7 @@ pub(crate) fn main() {
     process::exit(run(&parsed));
 }
 
-/// Execute the `xzgrep` command.
-///
-/// # Returns
-///
-/// Returns the exit code to use for the process:
+/// Searches all files and returns the exit code:
 ///
 /// - `0`: at least one match was found and no errors occurred
 /// - `1`: no matches were found and no errors occurred
@@ -80,15 +72,12 @@ pub(crate) fn main() {
 /// - `128` plus the signal number: `grep` or a decompressor was terminated by a signal, so
 ///   the remaining files were not searched
 ///
-/// Two cases deliberately don't follow upstream, whose behaviour there depends on the shell or
-/// isn't useful. If standard output is closed, upstream fails on `exec 3>&1` before searching,
-/// with status 1 and a message of the shell in bash. Here the files are still searched, and
-/// failing to write the output is reported like any other write error, with status 2. If
-/// standard input is closed and no file is given, the upstream pipeline waits forever, while
-/// here the decompressor reports the read error and the status is 2.
+/// Closed standard streams deliberately differ from the upstream script, whose behavior there
+/// depends on the shell. With stdout closed the files are still searched and the write
+/// failure gives status 2 (the script fails on `exec 3>&1` first). With stdin closed and no
+/// files the decompressor reports the read error and the status is 2 (the script hangs).
 fn run(parsed: &opts::ParsedArgs) -> i32 {
-    // Like upstream, `-` may be given with other files and more than once: each one is
-    // decompressed from what is left of standard input.
+    // `-` may repeat and mix with files; each one reads what is left of stdin.
     let files = if parsed.files.is_empty() {
         vec![PathBuf::from("-")]
     } else {
@@ -107,18 +96,18 @@ fn run(parsed: &opts::ParsedArgs) -> i32 {
         OutputMode::Prefixed
     };
 
-    let mut res: i32 = 1; // 1: no matches yet
+    let mut res: i32 = 1; // no matches yet
     for file in &files {
         let (mut r, decompressor) = search_file(parsed, file, output);
 
-        // If grep failed due to a signal, exit immediately and ignore remaining files.
+        // A signal-killed grep stops the search.
         if r >= 128 {
             return r;
         }
 
         match decompressor {
             DecompressorStatus::Success => {}
-            // Decompression failed but continue with the remaining files anyway.
+            // A failed decompression is an error, but the remaining files are still searched.
             DecompressorStatus::Failed => r = r.max(2),
             DecompressorStatus::Signaled(status) => return status,
         }
@@ -133,10 +122,9 @@ fn run(parsed: &opts::ParsedArgs) -> i32 {
     res
 }
 
-/// Print usage text to stdout.
+/// Prints the usage text.
 ///
-/// The line `Report bugs to <xz@tukaani.org>.` that ends the usage of upstream is left
-/// out deliberately, like the addresses that `xz --help` leaves out.
+/// The `Report bugs to` line is left out on purpose, as in `xz --help`.
 ///
 /// Returns the exit status of [`script_write_stdout`].
 fn print_usage(parsed: &opts::ParsedArgs) -> i32 {
@@ -152,10 +140,9 @@ OPTIONs are the same as for '{grep_display}'.\n\n",
     script_write_stdout(&parsed.program_path, usage.as_bytes())
 }
 
-/// Print version text to stdout.
+/// Prints the version text.
 ///
-/// Like `xz --version`, the version deliberately names this implementation and its version
-/// number, where upstream prints `(XZ Utils) 5.8.4` after the name.
+/// Like `xz --version`, it names xz-rs rather than XZ Utils on purpose.
 ///
 /// Returns the exit status of [`script_write_stdout`].
 fn print_version(parsed: &opts::ParsedArgs) -> i32 {
@@ -178,8 +165,8 @@ enum OutputMode {
     Plain,
     /// Prefix the matching lines with the file name using `grep -H --label`.
     Label,
-    /// Prefix each line of the output of `grep` with the file name in this process, because
-    /// `grep` doesn't support `--label`, like upstream does with `sed`.
+    /// Prefix each output line with the file name here (as the script does with `sed`), for a
+    /// `grep` without `--label`.
     Prefixed,
 }
 
@@ -198,19 +185,16 @@ enum DecompressorStatus {
 /// Program that decompresses a file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Decompressor {
-    /// Run `xz --format=auto -cdfqQ` (see [`xz_command`]), which copies data in an unknown
-    /// format unchanged. Like upstream, it reads its options from `XZ_DEFAULTS` and `XZ_OPT`
-    /// too, which may set e.g. a memory usage limit.
+    /// `xz --format=auto -cdfqQ` (see [`xz_command`]), which passes unknown data through.
+    /// `XZ_DEFAULTS` and `XZ_OPT` still apply, e.g. for a memory usage limit.
     Xz,
-    /// Run an external decompressor: its program and the arguments that precede `--` and
-    /// the file name.
+    /// An external decompressor: program and the arguments before `-- FILE`.
     External(&'static str, &'static [&'static str]),
 }
 
-/// Selects the decompressor for `file` from its name, like upstream does.
+/// Selects the decompressor for `file` by its name.
 ///
-/// Files in formats that `xz` doesn't support are decompressed with their own tools;
-/// everything else goes through `xz`, which also passes uncompressed data through.
+/// Formats `xz` can't read use their own tools; everything else goes through `xz`.
 fn decompressor_for(file: &Path) -> Decompressor {
     let name = file.as_os_str().as_encoded_bytes();
     let has_suffix = |suffix: &[u8]| ends_with_separated(name, suffix);
@@ -247,8 +231,8 @@ fn ends_with_separated(name: &[u8], suffix: &[u8]) -> bool {
 
 /// Searches the decompressed contents of `file` (`-` for stdin).
 ///
-/// Returns the exit status of the search like the shell reports it (that of `grep`, adjusted
-/// for `-l`/`-L`) and the outcome of decompression.
+/// Returns the shell-style exit status of `grep` (adjusted for `-l`/`-L`) and the outcome of
+/// decompression.
 fn search_file(
     parsed: &opts::ParsedArgs,
     file: &Path,
@@ -292,7 +276,6 @@ fn search_file(
         .stderr(Stdio::inherit());
     prepare_child(&mut decompressor);
 
-    // Upstream appends a colon to the file name, which `sed` then prefixes to each line.
     let prefix = (output == OutputMode::Prefixed).then(|| {
         let mut prefix = file.as_os_str().as_encoded_bytes().to_vec();
         prefix.push(b':');
@@ -316,7 +299,8 @@ fn search_file(
     (r, decompressor)
 }
 
-/// Prepares `command` to run like a command of the upstream script.
+/// Sets up the environment and `SIGPIPE` disposition of a child the way the script's shell
+/// would.
 fn prepare_child(command: &mut Command) {
     for var in UNSET_ENV_VARS {
         command.env_remove(var);
@@ -324,11 +308,12 @@ fn prepare_child(command: &mut Command) {
     inherit_ignored_sigpipe(command);
 }
 
-/// Writes the name of `file` followed by a newline to stdout, unbuffered, so that the output
-/// stays ordered with that of `grep`, like `printf` in the subshell of upstream (see
-/// [`write_as_subshell`]). A failure is reported with `program_path` like the shell does.
+/// Writes `file` and a newline to stdout unbuffered, keeping order with `grep`'s output.
 ///
-/// Returns the exit status of [`script_write_failed`], or `0` on success.
+/// Behaves like `printf` in a subshell (see [`write_as_subshell`]); a failure is reported
+/// with `program_path`.
+///
+/// Returns `0`, or the exit status of [`script_write_failed`].
 fn write_file_name(program_path: &OsStr, file: &Path) -> i32 {
     let mut line = file.as_os_str().as_encoded_bytes().to_vec();
     line.push(b'\n');
@@ -343,8 +328,8 @@ fn write_file_name(program_path: &OsStr, file: &Path) -> i32 {
 /// If `prefix` is given, the output of `grep` is copied to stdout with `prefix` before each
 /// line (see [`OutputMode::Prefixed`]). Otherwise `grep` writes to stdout itself.
 ///
-/// Returns the exit status of `grep`, which is that of copying its output instead if that is
-/// larger, and the outcome of decompression.
+/// Returns the exit status of `grep` (or of copying its output, if larger) and the outcome of
+/// decompression.
 fn run_pipeline(
     program_path: &OsStr,
     mut grep: Command,
@@ -364,15 +349,13 @@ fn run_pipeline(
         Stdio::inherit()
     });
     let grep_child = spawn(program_path, &mut grep);
-    // Close the copy of the read end of the pipe that `grep` holds, so that the
-    // decompressor isn't left blocked writing to it if grep exits early or couldn't be
-    // started.
+    // Drop our copy of the pipe's read end so the decompressor can't block on it if grep
+    // exits early or failed to start.
     drop(grep);
     let grep_status = match grep_child {
         Ok(mut child) => {
-            // Like the status of `sed` in upstream, a failure to copy the output makes the
-            // status at least 2. Dropping the output once copying has stopped makes `grep`
-            // fail to write any more of it, like it does when `sed` exits.
+            // A copy failure makes the status at least 2, like a failing `sed`. Dropping the
+            // pipe afterwards makes further `grep` writes fail, as when `sed` exits.
             let copy_status = match (prefix, child.stdout.take()) {
                 (Some(prefix), Some(output)) => copy_with_prefix(output, prefix),
                 _ => 0,
@@ -399,15 +382,13 @@ fn run_pipeline(
     (grep_status, decompressor_status)
 }
 
-/// Copies the output of `grep` to stdout with `prefix` before each line, like the `sed
-/// "s|^|$i|"` of upstream, which prefixes an incomplete last line too. Like `sed`, which is a
-/// child process, it writes with [`write_as_subshell`].
+/// Copies `grep` output to stdout with `prefix` before each line, as `sed "s|^|$i|"` does,
+/// including an unterminated last line.
 ///
-/// Like `sed`, the output is buffered like the `stdout` of the C library (see
-/// [`BufferedStdout`]), and what is still buffered is written once all of it has been read.
+/// Like `sed`, it writes as a child process would (see [`write_as_subshell`]) and buffers
+/// like C `stdout` (see [`BufferedStdout`]).
 ///
-/// Returns `0` on success and otherwise the exit status of `sed` failing like this: that of
-/// [`script_write_error_status`] if writing fails, or `2` if reading fails.
+/// Returns `0`, [`script_write_error_status`] if writing fails, or `2` if reading fails.
 fn copy_with_prefix(output: ChildStdout, prefix: &[u8]) -> i32 {
     let mut input = BufReader::new(output);
     let mut stdout = BufferedStdout::new();
@@ -433,8 +414,7 @@ fn copy_with_prefix(output: ChildStdout, prefix: &[u8]) -> i32 {
     }
 }
 
-/// Returns `true` if `status` is that of a process terminated by `SIGPIPE`, which happens
-/// when `grep` exits before reading all of its input (e.g. with `-q`).
+/// Returns `true` if `status` means death by `SIGPIPE`, as when `grep -q` stops reading early.
 fn is_sigpipe_status(status: i32) -> bool {
     #[cfg(unix)]
     {
@@ -447,19 +427,18 @@ fn is_sigpipe_status(status: i32) -> bool {
     }
 }
 
-/// Starts `command`, reporting failure like a shell does (see [`script_spawn_failed`]).
+/// Starts `command`, reporting a failure like a shell (see [`script_spawn_failed`]).
 ///
 /// # Errors
 ///
-/// Returns the exit status a shell uses when it cannot run a command: `127` if the program
-/// was not found and `126` otherwise.
+/// The shell's status for an unrunnable command: `127` if not found, `126` otherwise.
 fn spawn(program_path: &OsStr, command: &mut Command) -> Result<Child, i32> {
     command
         .spawn()
         .map_err(|err| script_spawn_failed(program_path, command.get_program(), err))
 }
 
-/// Waits for `child` to exit and returns its exit status like a shell reports it.
+/// Waits for `child` and returns its exit status as a shell reports it.
 fn wait(program_path: &OsStr, child: &mut Child) -> i32 {
     match child.wait() {
         Ok(status) => shell_exit_status(status).unwrap_or(2),
@@ -474,8 +453,7 @@ fn wait(program_path: &OsStr, child: &mut Child) -> i32 {
     }
 }
 
-/// Checks whether the `grep` implementation supports `-H --label` (GNU and *BSDs), which
-/// lets it prefix lines read from stdin with the name of the file.
+/// Returns `true` if `grep` supports `-H --label` (GNU and the BSDs) to name stdin.
 fn grep_supports_label(program_path: &OsStr, grep: &ScriptCommand) -> bool {
     let mut command = grep.command(program_path);
     command
@@ -487,8 +465,7 @@ fn grep_supports_label(program_path: &OsStr, grep: &ScriptCommand) -> bool {
 
     let output = command.spawn().and_then(|mut child| {
         if let Some(mut stdin) = child.stdin.take() {
-            // grep may exit without reading its input, so a failed write is not an error. Like
-            // `echo` in the pipeline of upstream, it writes as a subshell.
+            // grep may exit without reading its input, so a failed write is expected.
             let _ = write_as_subshell(|| stdin.write_all(b"x\n"));
         }
         child.wait_with_output()
@@ -502,7 +479,7 @@ fn grep_supports_label(program_path: &OsStr, grep: &ScriptCommand) -> bool {
 mod tests {
     use super::*;
 
-    /// Files are dispatched to the decompressors by name like upstream does.
+    /// Files are dispatched to the decompressors by their name suffix.
     #[test]
     fn decompressor_for_matches_suffix_patterns() {
         let gzip = Decompressor::External("gzip", &["-cdf"]);

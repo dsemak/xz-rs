@@ -1,14 +1,12 @@
 //! Argument handling for `xzgrep`.
 //!
-//! Mirrors the option parsing of the upstream `xzgrep` script: options are forwarded to
-//! `grep` together with their arguments, clustered short options are split where needed, and
-//! the first operand is the pattern unless `-e`, `-f` or an equivalent long option was given.
+//! Follows the `xzgrep` script: options go to `grep` with their arguments, short option
+//! clusters are split where needed, and the first operand is the pattern unless `-e`, `-f`
+//! or a long equivalent was given.
 //!
-//! Options after the operands are options too, as when dash runs the upstream script (as on
-//! Debian and Ubuntu), unless `POSIXLY_CORRECT` is set, which ends the options at the first
-//! operand. bash, which runs the script on macOS and Fedora, sets that variable in its POSIX
-//! mode, so there `xzgrep PATTERN FILE -n` searches a file named `-n`. The behaviour of dash
-//! is kept deliberately, like that of GNU `grep`, and `POSIXLY_CORRECT` gives that of bash.
+//! Options may follow operands, as with GNU `grep` and the script under dash. Setting
+//! `POSIXLY_CORRECT` ends options at the first operand, which is what bash in POSIX mode
+//! does (there `xzgrep PATTERN FILE -n` searches a file named `-n`).
 
 use std::collections::VecDeque;
 use std::env;
@@ -18,22 +16,21 @@ use std::path::PathBuf;
 
 use xz_cli::{script_name, script_path, ScriptCommand};
 
-/// Short options that don't take an argument and can be followed by other options in the
-/// same command-line argument (e.g. `-in`). Digits are an alias for `-C` in GNU `grep`.
+/// Short options without an argument that may be clustered (e.g. `-in`). Digits are `-C`
+/// in GNU `grep`.
 const CLUSTERABLE_SHORT_OPTIONS: &[u8] = b"0123456789abcdEFGhHiIKlLnoPqrRsTuUvVwxyzZ";
 
-/// Short options that take an argument, which is the next command-line argument when it is
-/// not attached to the option.
+/// Short options that take an argument, attached or as the next argument.
 const SHORT_OPTIONS_WITH_ARGUMENT: &[u8] = b"ABCDefmX";
 
-/// Prefixes of long options that take an argument (other than `--file`, which upstream
-/// matches exactly so that `--files-with-matches` isn't mistaken for it).
+/// Prefixes of long options that take an argument. `--file` is matched exactly instead, so
+/// that `--files-with-matches` isn't mistaken for it.
 const LONG_OPTION_WITH_ARGUMENT_PREFIXES: &[&str] = &["--binary-", "--la", "--ma", "--reg"];
 
-/// Short options that upstream `xzgrep` rejects.
+/// Short options `xzgrep` rejects.
 const UNSUPPORTED_SHORT_OPTIONS: &[u8] = b"drRzZ";
 
-/// Prefixes of long options that upstream `xzgrep` rejects.
+/// Prefixes of long options `xzgrep` rejects.
 const UNSUPPORTED_LONG_OPTION_PREFIXES: &[&str] = &["--di", "--exc", "--inc", "--rec", "--nu"];
 
 /// Environment variables that affect argument handling.
@@ -59,9 +56,9 @@ impl Environment {
 #[derive(Debug, Clone)]
 #[allow(clippy::struct_excessive_bools)]
 pub struct ParsedArgs {
-    /// Name that prefixes the messages: `argv[0]` as it is given, like `$0` in upstream.
+    /// `argv[0]` as given (`$0`), which prefixes messages.
     pub program_path: OsString,
-    /// Basename of argv[0], used in the usage text.
+    /// Basename of `argv[0]`, used in the usage text.
     pub program_name: OsString,
     /// Name of the wrapper mode (`xzgrep`, `xzegrep` or `xzfgrep`), used in the version text.
     pub invoked_as: OsString,
@@ -86,20 +83,16 @@ pub struct ParsedArgs {
     pub files_without_matches: bool,
 }
 
-/// Parse `xzgrep` CLI arguments.
+/// Parses `xzgrep` arguments.
 ///
-/// Like upstream, options are not validated apart from the few that `xzgrep` handles itself
-/// or rejects: other flags are forwarded to `grep`. Parsing stops at `--help` or `--version`,
-/// so later arguments are ignored then.
+/// Only the options `xzgrep` handles or rejects are checked; the rest go to `grep`. Parsing
+/// stops at `--help` or `--version`.
 ///
 /// # Errors
 ///
-/// Returns the message to print if an option is not supported, if an option lacks its
-/// argument, or if the pattern is missing. For the last two, upstream exits through
-/// `${1?message}`, which the shell prints after the path of the script and the number of the
-/// line of that message, such as `/usr/bin/xzgrep: line 162: 1: Missing pattern; ...` with
-/// bash. Instead, the message is printed after the program name alone, which is kept
-/// deliberately (see `main()` for the exit status).
+/// Returns the message to print for an unsupported option, a missing option argument or a
+/// missing pattern. The last two are prefixed with just the program name, not the shell's
+/// `script: line N: 1:` prefix that `${1?message}` would add.
 pub fn parse_args(
     argv0: &OsStr,
     args: &[OsString],
@@ -123,7 +116,7 @@ pub fn parse_args(
         files_without_matches: false,
     };
 
-    // Whether pattern has already been supplied using `-e`/`-f`/`--regexp`/`--file`.
+    // Set once `-e`/`-f`/`--regexp`/`--file` supplies the pattern.
     let mut have_pat = false;
     let mut operands = Vec::new();
     let mut args: VecDeque<OsString> = args.iter().cloned().collect();
@@ -142,7 +135,7 @@ pub fn parse_args(
             args.push_front(rest);
             option = first;
         } else if has_attached_argument(&text) {
-            // The argument is attached with `--option=argument`.
+            // `--option=argument`: nothing more to take.
         } else if takes_separate_argument(bytes, &text) {
             let Some(value) = args.pop_front() else {
                 return Err(format!(
@@ -216,12 +209,10 @@ pub fn parse_args(
     Ok(parsed)
 }
 
-/// Determine wrapper mode based on the executable name.
+/// Picks the `grep` variant from the invocation name (`*egrep` or `*fgrep`).
 ///
-/// Returns the default `grep` command and the name of the mode.
+/// Returns the default `grep` command and the mode name for the version text.
 fn wrapper_mode_from_argv0(invoked_as: &OsStr) -> (&'static [&'static str], OsString) {
-    // Match upstream `xzgrep` behavior: if invoked as xzegrep/xzfgrep,
-    // prefer the corresponding grep mode.
     let name = invoked_as.to_string_lossy();
     if name.contains("egrep") {
         return (&["grep", "-E"], OsString::from("xzegrep"));
@@ -232,10 +223,10 @@ fn wrapper_mode_from_argv0(invoked_as: &OsStr) -> (&'static [&'static str], OsSt
     (&["grep"], OsString::from("xzgrep"))
 }
 
-/// Returns where to split an argument holding more than one short option of which the first
-/// one doesn't take an argument, or `None` if it isn't such an argument.
+/// Returns where to split a cluster of short options whose first option takes no argument.
 ///
-/// The first option extends over the digits that follow its letter.
+/// The first option keeps the digits that follow its letter. Returns `None` if `bytes` is
+/// not such a cluster.
 fn cluster_split_point(bytes: &[u8]) -> Option<usize> {
     let [b'-', first, rest @ ..] = bytes else {
         return None;
@@ -247,8 +238,7 @@ fn cluster_split_point(bytes: &[u8]) -> Option<usize> {
     Some(2 + digits)
 }
 
-/// Returns `true` if `text` is a long option that takes an argument, given with the
-/// `--option=argument` syntax.
+/// Returns `true` if `text` is `--option=argument` for an option that takes an argument.
 fn has_attached_argument(text: &str) -> bool {
     text.contains('=') && is_long_option_with_argument(text)
 }
@@ -260,15 +250,15 @@ fn takes_separate_argument(bytes: &[u8], text: &str) -> bool {
         || is_long_option_with_argument(text)
 }
 
-/// Returns `true` if `text` starts like one of the long options `--binary-files`,
-/// `--label`, `--max-count` and `--regexp`, or an abbreviation of them.
+/// Returns `true` if `text` starts like `--binary-files`, `--label`, `--max-count` or
+/// `--regexp`, abbreviations included.
 fn is_long_option_with_argument(text: &str) -> bool {
     LONG_OPTION_WITH_ARGUMENT_PREFIXES
         .iter()
         .any(|prefix| text.starts_with(prefix))
 }
 
-/// Returns `true` if upstream `xzgrep` rejects the option.
+/// Returns `true` if `xzgrep` rejects the option.
 fn is_unsupported_option(bytes: &[u8], text: &str) -> bool {
     matches!(bytes, [b'-', opt] if UNSUPPORTED_SHORT_OPTIONS.contains(opt))
         || UNSUPPORTED_LONG_OPTION_PREFIXES
@@ -292,9 +282,8 @@ fn ascii_bounded_slice(s: &OsStr, range: Range<usize>) -> &OsStr {
         is_boundary(range.start) && is_boundary(range.end),
         "slice of an OsStr must be bounded by ASCII characters"
     );
-    // SAFETY: an ASCII byte is always a whole character in the encoding of `OsStr`, so a
-    // position next to one or at an end splits `s` immediately before or after a valid
-    // non-empty UTF-8 substring, which `from_encoded_bytes_unchecked` permits.
+    // SAFETY: an ASCII byte is a whole character in the `OsStr` encoding, so splitting next
+    // to one (or at an end) is a boundary `from_encoded_bytes_unchecked` accepts.
     unsafe { OsStr::from_encoded_bytes_unchecked(&bytes[range]) }
 }
 
@@ -418,7 +407,7 @@ mod tests {
         assert!(parse(&["-Vi"]).unwrap().show_version);
     }
 
-    /// Options that upstream doesn't support are rejected, also within a cluster.
+    /// Unsupported options are rejected, also within a cluster.
     #[test]
     fn parse_args_rejects_unsupported_options() {
         assert_eq!(
