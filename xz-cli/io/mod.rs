@@ -26,8 +26,7 @@ pub(crate) use sparse_writer::{SeekError, SparseFileWriter};
 #[cfg(test)]
 mod tests;
 
-/// Suffixes of compressed files and the suffixes that replace them in the names of the
-/// decompressed files, like in upstream xz.
+/// Compressed-file suffixes and their replacements in decompressed file names.
 const DECOMPRESSION_SUFFIXES: [(&str, &str); 5] = [
     (".xz", ""),
     (".txz", ".tar"),
@@ -36,9 +35,8 @@ const DECOMPRESSION_SUFFIXES: [(&str, &str); 5] = [
     (".lz", ""),
 ];
 
-/// Returns the suffixes of files compressed into `format`, which are rejected when
-/// compressing. The first one is appended to the names of compressed files unless a custom
-/// suffix is given.
+/// Returns the suffixes of `format`. Inputs that already have one are skipped when
+/// compressing, and the first one is appended unless `--suffix` is given.
 fn compression_suffixes(format: DecodeMode) -> &'static [&'static str] {
     match format {
         DecodeMode::Auto | DecodeMode::Xz => &[".xz", ".txz"],
@@ -50,19 +48,14 @@ fn compression_suffixes(format: DecodeMode) -> &'static [&'static str] {
     }
 }
 
-/// Validates a `--suffix` value.
-///
-/// Like upstream xz, an empty suffix (output name equal to the input name) and a suffix
-/// containing a directory separator (output in another directory) are rejected. Like
-/// upstream, which uses the bytes of the suffix as they are, a suffix that isn't valid
-/// UTF-8 is accepted.
+/// Validates a `--suffix` value: it must be non-empty and contain no directory separator.
+/// Non-UTF-8 bytes are allowed.
 ///
 /// # Errors
 ///
-/// Returns [`Error::InvalidSuffix`] if the suffix is rejected, which is reported with
-/// non-printable characters masked like upstream does.
+/// Returns [`Error::InvalidSuffix`], with non-printable characters masked.
 pub fn validate_suffix(suffix: &OsStr) -> std::result::Result<(), Error> {
-    // The bytes of ASCII characters stand only for those characters in the encoded bytes.
+    // ASCII bytes in the encoded form always stand for themselves, so a byte scan is exact.
     let has_separator = suffix
         .as_encoded_bytes()
         .iter()
@@ -75,34 +68,17 @@ pub fn validate_suffix(suffix: &OsStr) -> std::result::Result<(), Error> {
     Ok(())
 }
 
-/// Generates an output filename based on input path and operation mode.
+/// Returns the output file name for `input`.
 ///
-/// Mirrors `suffix_get_dest_name()` from upstream xz. When compressing, the suffix of
-/// `format` or the custom `suffix` is appended to the name as it is (no dot is added).
-/// When decompressing, the suffixes of all formats (except for raw data) and then the custom
-/// `suffix` are recognized: `.txz` and `.tlz` are replaced with `.tar` and the other suffixes
-/// are removed. A name consisting of the suffix only has no suffix. Suffixes are compared
-/// case-sensitively, except on Windows.
-///
-/// # Parameters
-///
-/// * `input` - The input file path
-/// * `mode` - The operation mode
-/// * `suffix` - Optional custom suffix (e.g., ".myext")
-/// * `format` - The file format selected with `--format`
-///
-/// # Returns
-///
-/// The generated output path.
+/// Compressing appends the format's suffix or `suffix` verbatim (no dot is added).
+/// Decompressing strips a known suffix (not for raw data) or `suffix`, turning `.txz` and
+/// `.tlz` into `.tar`. A name that is only a suffix doesn't count as having it. Suffixes are
+/// case-sensitive except on Windows.
 ///
 /// # Errors
 ///
-/// Returns an error in these cases:
-///
-/// - Decompression mode: Input file lacks a recognized compression suffix
-/// - Compression mode: File already has a format-specific or custom suffix
-/// - Compression mode: Raw data is compressed without a custom suffix
-/// - Compression mode: The input path has no file name
+/// Decompressing: the suffix is unknown. Compressing: the name already has the suffix, raw
+/// data has no `--suffix`, or the path has no file name.
 pub fn generate_output_filename(
     input: &Path,
     mode: OperationMode,
@@ -117,15 +93,14 @@ pub fn generate_output_filename(
                     path: input.to_path_buf(),
                 })
             }),
-        // No output file for test mode or list mode
         OperationMode::Test | OperationMode::List => Ok(PathBuf::new()),
     }
 }
 
-/// Returns the name of the file into which `input` is compressed.
+/// Returns the compressed file name for `input`.
 ///
-/// Like upstream, files that already have a suffix of `format` or the custom `suffix` are
-/// refused, even when the other one is appended.
+/// An input with either the format's suffix or `suffix` is refused, whichever one would be
+/// appended.
 fn compressed_name(input: &Path, suffix: Option<&OsStr>, format: DecodeMode) -> Result<PathBuf> {
     let file_name = input.file_name().ok_or_else(|| {
         DiagnosticCause::from(Error::InvalidOutputFilename {
@@ -159,7 +134,7 @@ fn compressed_name(input: &Path, suffix: Option<&OsStr>, format: DecodeMode) -> 
 fn uncompressed_name(input: &Path, suffix: Option<&OsStr>, format: DecodeMode) -> Option<PathBuf> {
     let file_name = input.file_name()?;
 
-    // Like upstream, the built-in suffixes aren't recognized for raw data.
+    // Raw data has no built-in suffixes.
     let builtin = if format == DecodeMode::Raw {
         None
     } else {
@@ -181,10 +156,9 @@ fn uncompressed_name(input: &Path, suffix: Option<&OsStr>, format: DecodeMode) -
     Some(input.with_file_name(new_name))
 }
 
-/// Returns `name` without `suffix` if it ends with `suffix` and is longer than it, like
-/// `test_suffix()` in upstream xz, which compares the bytes of the names.
+/// Returns `name` without `suffix` if it ends with it and is longer than it.
 ///
-/// Like upstream, the comparison ignores the case of ASCII letters on Windows only.
+/// Bytes are compared, ignoring ASCII case on Windows only.
 fn strip_name_suffix<'a>(name: &'a OsStr, suffix: &OsStr) -> Option<&'a OsStr> {
     let bytes = name.as_encoded_bytes();
     let suffix = suffix.as_encoded_bytes();
@@ -218,11 +192,8 @@ fn strip_name_suffix<'a>(name: &'a OsStr, suffix: &OsStr) -> Option<&'a OsStr> {
     }
 }
 
-/// Returns a buffered reader of stdin, which may be in non-blocking mode (see
-/// [`NonblockingMode`]).
-///
-/// Reading fails once a signal that aborts the operation has been caught (see
-/// [`crate::install_signal_handlers`]).
+/// Returns a buffered stdin reader that tolerates non-blocking mode (see [`NonblockingMode`])
+/// and fails once an aborting signal is caught.
 pub(crate) fn open_stdin() -> Box<dyn io::Read> {
     Box::new(io::BufReader::with_capacity(
         DEFAULT_BUFFER_SIZE,
@@ -230,11 +201,10 @@ pub(crate) fn open_stdin() -> Box<dyn io::Read> {
     ))
 }
 
-/// Returns an unbuffered reader of standard input.
+/// Returns an unbuffered stdin reader.
 ///
-/// On Unix, this reads the file descriptor directly like upstream, which unlike
-/// [`io::Stdin`] fails if standard input was closed when the program was started (see
-/// [`crate::utils::std_streams`]).
+/// Reading the descriptor directly, unlike [`io::Stdin`], fails if stdin was closed at
+/// startup (see [`crate::utils::std_streams`]).
 #[cfg(unix)]
 pub(crate) fn stdin() -> RawStdio {
     RawStdio(libc::STDIN_FILENO)
@@ -246,21 +216,17 @@ pub(crate) fn stdin() -> io::Stdin {
     io::stdin()
 }
 
-/// Puts standard input or output into non-blocking mode until it is dropped, like upstream xz
-/// does while it reads or writes them for a file, so that a signal that aborts the operation
-/// isn't missed while reading or writing would block (see [`AbortOnSignal::nonblocking`]).
+/// Keeps stdin or stdout in non-blocking mode until dropped, so a blocked read or write can't
+/// hide an aborting signal (see [`AbortOnSignal::nonblocking`]).
 ///
-/// Like upstream, if the mode can't be changed, the file descriptor is used as it is, and
-/// nothing is done on non-Unix platforms.
-///
-/// Nothing is done either if the signal handlers haven't been installed. Like upstream
-/// `xzdec`, which uses blocking I/O, this keeps a signal that terminates the process before
-/// this is dropped from leaving the shared open file description in non-blocking mode.
+/// If the mode can't be changed the descriptor is used as is; on non-Unix this does nothing.
+/// It also does nothing without signal handlers, so a fatal signal can't leave the shared
+/// open file description non-blocking (`xzdec` uses blocking I/O for the same reason).
 pub(crate) struct NonblockingMode {
-    /// The file descriptor and the status flags it had, if they could be read
+    /// The descriptor and its original status flags, if they could be read
     #[cfg(unix)]
     flags: Option<(libc::c_int, libc::c_int)>,
-    /// Whether the status flags have been changed, which restores them when this is dropped
+    /// Whether the flags were changed and must be restored on drop
     #[cfg(unix)]
     changed: bool,
 }
@@ -286,11 +252,10 @@ impl NonblockingMode {
         Self {}
     }
 
-    /// Puts `fd` into non-blocking mode unless it is in it already or the signal handlers
-    /// haven't been installed.
+    /// Puts `fd` into non-blocking mode unless it already is or there are no signal handlers.
     ///
-    /// Upstream reports an error and skips the file if the status flags can't be read, which
-    /// happens only if `fd` isn't open. Here, it is then read or written as it is.
+    /// If the flags can't be read (`fd` isn't open), `fd` is left as is. XZ Utils would skip
+    /// the file instead; the later read or write fails anyway.
     #[cfg(unix)]
     fn enable(fd: libc::c_int) -> Self {
         let flags = crate::signals::handlers_installed()
@@ -312,14 +277,11 @@ impl NonblockingMode {
         }
     }
 
-    /// Prepares the file descriptor for writing sparse output at its current position, like
-    /// upstream `xz` does for standard output that is a regular file of size `size`.
+    /// Prepares a regular-file stdout of `size` bytes for sparse output.
     ///
-    /// Seeking over a hole is impossible with `O_APPEND`, so like upstream, the flag is
-    /// turned off until this is dropped, and the position is moved to the end of the file,
-    /// where writing would have appended the output. Without `O_APPEND`, sparse output is
-    /// written only if the position is at the end of the file, since seeking over data that
-    /// follows it would leave that data in the output instead of zeros.
+    /// `O_APPEND` prevents seeking over holes, so it is cleared until drop and the position
+    /// moved to the end, where appending would have written. Without `O_APPEND` the position
+    /// must already be at the end, or seeking would leave old data where zeros belong.
     ///
     /// Returns `false` if sparse output can't be written.
     #[cfg(unix)]
@@ -351,8 +313,7 @@ impl NonblockingMode {
 
 impl Drop for NonblockingMode {
     fn drop(&mut self) {
-        // Upstream reports a failure to restore the status flags, but restoring the flags that
-        // have been read from a file descriptor that is still open can't fail.
+        // Restoring flags read from a still-open descriptor can't fail.
         #[cfg(unix)]
         if let (Some((fd, flags)), true) = (self.flags, self.changed) {
             // SAFETY: fcntl() with F_SETFL has no memory safety requirements.
@@ -365,17 +326,14 @@ impl Drop for NonblockingMode {
 #[cfg(unix)]
 pub(crate) type SparseStdout = SparseFileWriter<AbortOnSignal<RawStdio>>;
 
-/// A writer of sparse output to standard output, which is never created on non-Unix
-/// platforms (see [`open_sparse_stdout`]).
+/// A writer of sparse output to standard output; never created on non-Unix platforms.
 #[cfg(not(unix))]
 pub(crate) type SparseStdout = SparseFileWriter<File>;
 
-/// Returns a writer of sparse output to standard output, which `mode` has put into
-/// non-blocking mode, if standard output is a regular file that it can be written to (see
-/// [`NonblockingMode::prepare_sparse`]), like upstream `xz` writes decompressed data.
+/// Returns a sparse writer for stdout if it is a regular file that can take sparse output
+/// (see [`NonblockingMode::prepare_sparse`]). `mode` is the non-blocking state of stdout.
 ///
-/// Like with [`open_output`], writing fails once a signal that aborts the operation has been
-/// caught.
+/// As with [`open_output`], writing fails once an aborting signal is caught.
 #[cfg(unix)]
 pub(crate) fn open_sparse_stdout(mode: &mut NonblockingMode) -> Option<SparseStdout> {
     let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
@@ -392,25 +350,21 @@ pub(crate) fn open_sparse_stdout(mode: &mut NonblockingMode) -> Option<SparseStd
         .then(|| SparseFileWriter::new(AbortOnSignal::nonblocking(stdout())))
 }
 
-/// Returns `None`, since like upstream, sparse output isn't written to standard output on
-/// non-Unix platforms.
+/// Returns `None`: sparse stdout isn't supported on non-Unix platforms.
 #[cfg(not(unix))]
 pub(crate) fn open_sparse_stdout(_mode: &mut NonblockingMode) -> Option<SparseStdout> {
     None
 }
 
-/// Returns a buffered reader of the input `file` opened with [`open_source_file`], or of
-/// stdin if `None`, for processing it with `config`. Either may be in non-blocking mode.
+/// Returns a buffered reader of `file` (from [`open_source_file`]) or of stdin if `None`.
 ///
-/// Reading fails once a signal that aborts the operation has been caught (see
-/// [`crate::install_signal_handlers`]). When compressing with `--flush-timeout`, reading also
-/// times out like in upstream `xz`, so that the compressed data is flushed (see
-/// [`flush_timeout::FlushTimeoutReader`]). Like in upstream, this isn't supported on
-/// Windows.
+/// Reading fails once an aborting signal is caught. When compressing with `--flush-timeout`
+/// on Unix, reads also time out so pending output gets flushed (see
+/// [`flush_timeout::FlushTimeoutReader`]).
 ///
 /// # Errors
 ///
-/// Returns an error if stdin cannot be duplicated for reading it with a timeout.
+/// Returns an error if stdin can't be duplicated for timed reads.
 pub(crate) fn input_reader(file: Option<File>, config: &CliConfig) -> Result<Box<dyn io::Read>> {
     #[cfg(unix)]
     if let Some(timeout) = config
@@ -419,8 +373,7 @@ pub(crate) fn input_reader(file: Option<File>, config: &CliConfig) -> Result<Box
     {
         use std::os::fd::AsFd;
 
-        // Standard input is read directly instead of through its buffer, so that waiting for
-        // more input doesn't miss input that has been buffered.
+        // Bypass the stdin buffer so polling for input can't miss already buffered data.
         let file = match file {
             Some(file) => file,
             None => File::from(io::stdin().as_fd().try_clone_to_owned().map_err(|source| {
@@ -434,7 +387,6 @@ pub(crate) fn input_reader(file: Option<File>, config: &CliConfig) -> Result<Box
             AbortOnSignal::nonblocking(flush_timeout::FlushTimeoutReader::new(file, timeout)),
         )));
     }
-    // Like in upstream, reading never times out elsewhere.
     #[cfg(not(unix))]
     let _ = config;
 
@@ -447,28 +399,23 @@ pub(crate) fn input_reader(file: Option<File>, config: &CliConfig) -> Result<Box
     })
 }
 
-/// Opens a named input file, rejecting inputs that upstream xz skips.
+/// Opens a named input file, skipping the inputs xz skips.
 ///
-/// Mirrors `io_open_src()` and `io_open_src_real()` from upstream xz:
+/// - Empty names are refused first.
+/// - Symlinks are followed only with stdout output, `--force` or `--keep` (always on non-Unix).
+/// - Directories are skipped.
+/// - With file output and in `--list` mode only regular files are accepted; without
+///   `--force`/`--keep`, setuid/setgid/sticky files and files with several hard links are
+///   skipped too.
+/// - `--list` implies `--force`.
 ///
-/// - An empty name is refused before anything else.
-/// - Symlinks are followed only when writing to stdout or with `--force`/`--keep`, except on
-///   platforms other than Unix, where like upstream on Windows, they are always followed.
-/// - Directories are always skipped.
-/// - When the output goes to a file (not stdout, `--test` or `cat`) and in `--list` mode, only
-///   regular files are accepted. Without `--force`/`--keep` files with the setuid, setgid or
-///   sticky bit or more than one hard link are skipped as well.
-/// - `--list` behaves as if `--force` was given.
-///
-/// The file is first opened non-blocking so that a FIFO without a writer is rejected instead of
-/// blocking forever, and the checks use the metadata of the opened file to avoid races. A
-/// special file that is accepted (e.g. a FIFO with `--stdout`) is then reopened blocking, so
-/// that reading waits for a writer like upstream does instead of seeing an immediate EOF.
+/// The file is opened non-blocking so a FIFO without a writer can't hang the open, and checks
+/// use the opened file's metadata to avoid races. An accepted special file is then reopened
+/// blocking so reads wait for a writer instead of seeing EOF.
 ///
 /// # Errors
 ///
-/// Returns [`Error::EmptyFilename`] if `path` is empty, a [`Warning`] for skipped inputs and
-/// an error if the file cannot be opened.
+/// [`Error::EmptyFilename`], a [`Warning`] for skipped inputs, or an open error.
 pub fn open_input_file(path: &Path, config: &CliConfig) -> Result<File> {
     let (file, metadata) = open_checked_input_file(path, config)?;
 
@@ -496,14 +443,11 @@ pub fn open_input_file(path: &Path, config: &CliConfig) -> Result<File> {
     Ok(file)
 }
 
-/// Opens a named input file of xz like [`open_input_file`], but like upstream
-/// `io_open_src()`, a special file that is accepted stays in non-blocking mode, and once it
-/// has been opened, this waits until it can be read, so that reading a FIFO waits for a
-/// writer instead of seeing an immediate EOF.
+/// Like [`open_input_file`], but an accepted special file stays non-blocking and this waits
+/// until it is readable, so a FIFO waits for a writer instead of seeing EOF.
 ///
-/// The file must be read with [`AbortOnSignal::nonblocking`]. Like it, waiting gives up
-/// once a signal that aborts the operation has been caught, also right before the wait
-/// starts.
+/// Read the file through [`AbortOnSignal::nonblocking`]. The wait gives up once an aborting
+/// signal is caught, including one caught just before it starts.
 ///
 /// # Errors
 ///
@@ -533,13 +477,10 @@ pub(crate) fn open_source_file(path: &Path, config: &CliConfig) -> Result<File> 
     Ok(file)
 }
 
-/// Returns how named input files are opened with `config`, as `(to_stdout, force,
-/// follow_symlinks)`: whether the output is written to stdout, whether `--force` applies, and
-/// whether symlinks to input files are followed, which they are in either case or with
-/// `--keep`.
+/// Returns `(to_stdout, force, follow_symlinks)` for opening inputs.
 ///
-/// Upstream treats `--test` as writing to stdout. `--list` never does, but behaves as if
-/// `--force` was given.
+/// `--test` counts as writing to stdout; `--list` doesn't but implies `--force`. Symlinks are
+/// followed if either flag is set or with `--keep`.
 fn input_file_policy(config: &CliConfig) -> (bool, bool, bool) {
     let list = config.mode == OperationMode::List;
     let to_stdout =
@@ -548,8 +489,8 @@ fn input_file_policy(config: &CliConfig) -> (bool, bool, bool) {
     (to_stdout, force, to_stdout || force || config.keep)
 }
 
-/// Opens a named input file non-blocking for [`open_input_file`] and [`open_source_file`],
-/// rejecting inputs that upstream xz skips, and returns it with its metadata.
+/// Opens a named input file non-blocking, applies the skip rules of [`open_input_file`], and
+/// returns it with its metadata.
 ///
 /// # Errors
 ///
@@ -611,8 +552,7 @@ fn open_input_nofollow(path: &Path, follow_symlinks: bool, nonblocking: bool) ->
     match open_read_only(path, flags) {
         Ok(file) => Ok(file),
         Err(source) => {
-            // Like upstream, an errno that only O_NOFOLLOW causes is trusted, but ELOOP may also
-            // come from a loop in the directory part, so then it is confirmed with lstat().
+            // ELOOP may also come from a loop in the directory part, so confirm it with lstat().
             let (nofollow_errno, ambiguous) = NOFOLLOW_SYMLINK_ERRNO;
             let is_symlink = !follow_symlinks
                 && source.raw_os_error() == Some(nofollow_errno)
@@ -629,10 +569,9 @@ fn open_input_nofollow(path: &Path, follow_symlinks: bool, nonblocking: bool) ->
     }
 }
 
-/// The errno with which `open()` fails because of `O_NOFOLLOW` when the final component of the
-/// path is a symlink, and whether it may also have other causes, as upstream xz expects it:
-/// EMLINK on FreeBSD and DragonFly, EFTYPE on NetBSD and ELOOP, which a loop in the directory
-/// part also causes, elsewhere.
+/// The errno `open()` returns for `O_NOFOLLOW` on a final symlink, and whether it is ambiguous:
+/// EMLINK on FreeBSD/DragonFly, EFTYPE on NetBSD, ELOOP (also used for directory loops)
+/// elsewhere.
 #[cfg(any(target_os = "freebsd", target_os = "dragonfly"))]
 const NOFOLLOW_SYMLINK_ERRNO: (libc::c_int, bool) = (libc::EMLINK, false);
 #[cfg(target_os = "netbsd")]
@@ -643,11 +582,10 @@ const NOFOLLOW_SYMLINK_ERRNO: (libc::c_int, bool) = (libc::EFTYPE, false);
 ))]
 const NOFOLLOW_SYMLINK_ERRNO: (libc::c_int, bool) = (libc::ELOOP, true);
 
-/// Opens `path` read-only with the additional `open()` flags `flags`.
+/// Opens `path` read-only with extra `open()` `flags`.
 ///
-/// Unlike [`OpenOptions::open`], which retries an `open()` that was interrupted by a signal,
-/// this gives up once a signal that aborts the operation has been caught, so that waiting for
-/// a writer to open a FIFO doesn't block such a signal forever.
+/// Unlike [`OpenOptions::open`], `EINTR` is retried only until an aborting signal is caught,
+/// so waiting for a FIFO writer can't block such a signal forever.
 #[cfg(unix)]
 fn open_read_only(path: &Path, flags: libc::c_int) -> io::Result<File> {
     use std::ffi::CString;
@@ -679,9 +617,7 @@ fn open_read_only(path: &Path, flags: libc::c_int) -> io::Result<File> {
     }
 }
 
-/// Opens `path` for reading.
-///
-/// Like upstream xz on Windows, which has no `O_NOFOLLOW`, a symlink is always followed.
+/// Opens `path` for reading. Without `O_NOFOLLOW`, symlinks are always followed.
 #[cfg(not(unix))]
 fn open_input_nofollow(path: &Path, _follow_symlinks: bool, _nonblocking: bool) -> Result<File> {
     File::open(path).map_err(|source| {
@@ -691,32 +627,15 @@ fn open_input_nofollow(path: &Path, _follow_symlinks: bool, _nonblocking: bool) 
     })
 }
 
-/// Opens an output writer for the given path or stdout.
+/// Opens `path` for writing, or stdout if `path` is `None` or empty or `--stdout` is set.
 ///
-/// # Parameters
-///
-/// * `path` - Optional path to the output file. If `None`, writes to stdout
-/// * `config` - CLI configuration controlling stdout mode and force overwrite
-///
-/// # Returns
-///
-/// A trait object implementing [`io::Write`] that wraps either:
-///
-/// - A file writer for file output
-/// - A stdout writer for stdout output
-///
-/// Like upstream, neither buffers the output, so that the progress indicator counts no
-/// output that a write error would lose (except on platforms other than Unix, where
-/// [`io::Stdout`] keeps the data after the last newline written). Stdout may be in
-/// non-blocking mode (see [`NonblockingMode`]), and writing to it fails once a signal that
-/// aborts the operation has been caught (see [`crate::install_signal_handlers`]).
+/// The writer is unbuffered so the progress indicator never counts data a write error would
+/// lose ([`io::Stdout`] on non-Unix still line-buffers). Stdout may be non-blocking (see
+/// `NonblockingMode`) and fails once an aborting signal is caught.
 ///
 /// # Errors
 ///
-/// Returns an error in the following cases:
-///
-/// - The output file already exists and `config.force` is `false`
-/// - The file cannot be created due to permissions, disk space, etc.
+/// Returns an error if the file exists without `--force` or can't be created.
 pub fn open_output(path: Option<&Path>, config: &CliConfig) -> Result<Box<dyn io::Write>> {
     match path.filter(|path| !config.stdout && !path.as_os_str().is_empty()) {
         Some(path) => Ok(Box::new(open_output_file(path, config)?)),
@@ -724,11 +643,10 @@ pub fn open_output(path: Option<&Path>, config: &CliConfig) -> Result<Box<dyn io
     }
 }
 
-/// Writes `data` to standard output and flushes it, like upstream writes the text of an
-/// option such as `--filters-help`.
+/// Writes `data` to stdout and flushes it, e.g. for `--filters-help`.
 ///
-/// Unlike [`io::stdout`], this reports an error if standard output was closed when the
-/// program was started (`EBADF`, see [`crate::utils::std_streams`]).
+/// Unlike [`io::stdout`], this fails with `EBADF` if stdout was closed at startup (see
+/// `crate::utils::std_streams`).
 ///
 /// # Errors
 ///
@@ -739,14 +657,14 @@ pub fn write_stdout(data: &[u8]) -> io::Result<()> {
     io::Write::flush(&mut stdout)
 }
 
-/// Writes `data` to standard output with [`write_stdout`], like the upstream scripts print
-/// their own output with `printf ... || exit 2`.
+/// Writes `data` to stdout the way the wrapper scripts do with `printf ... || exit 2`.
 ///
-/// A failure is reported like the shell running the script at `script_path` (`$0`) does (see
+/// A failure is reported as the shell running `script_path` (`$0`) would (see
 /// [`script_write_failed`]).
 ///
-/// Returns `0` on success and otherwise the exit status of that command (see
-/// [`script_write_error_status`]).
+/// # Returns
+///
+/// `0` on success, otherwise the command's exit status (see [`script_write_error_status`]).
 pub fn script_write_stdout(script_path: &OsStr, data: &[u8]) -> i32 {
     match write_stdout(data) {
         Ok(()) => 0,
@@ -754,12 +672,13 @@ pub fn script_write_stdout(script_path: &OsStr, data: &[u8]) -> i32 {
     }
 }
 
-/// Handles the failure `err` of the shell builtin `command` (such as `printf` or `echo`) of
-/// the upstream script at `script_path` (`$0`) to write to standard output: unless `SIGPIPE`
-/// terminates the command, it is reported like the shell does (see
-/// [`print_script_write_error`]).
+/// Handles a stdout write failure of shell builtin `command` (`printf`, `echo`) in the script
+/// at `script_path`. Unless `SIGPIPE` would kill the command, the error is printed as the shell
+/// would (see [`print_script_write_error`]).
 ///
-/// Returns the exit status of the command (see [`script_write_error_status`]).
+/// # Returns
+///
+/// The command's exit status (see [`script_write_error_status`]).
 pub fn script_write_failed(script_path: &OsStr, command: &str, err: io::Error) -> i32 {
     let status = script_write_error_status(&err);
     if status == 2 {
@@ -768,9 +687,8 @@ pub fn script_write_failed(script_path: &OsStr, command: &str, err: io::Error) -
     status
 }
 
-/// Reports that the shell builtin `command` of the upstream script at `script_path` (`$0`)
-/// failed to write to standard output with `err`, like the shell does: `$0: printf: write
-/// error: Bad file descriptor`, without the line number that bash puts after `$0`.
+/// Prints a shell-style write error such as `$0: printf: write error: Bad file descriptor`
+/// (without the line number bash adds).
 pub fn print_script_write_error(script_path: &OsStr, command: &str, err: io::Error) {
     print_message(&format!(
         "{}: {command}: write error: {}",
@@ -779,13 +697,11 @@ pub fn print_script_write_error(script_path: &OsStr, command: &str, err: io::Err
     ));
 }
 
-/// Returns an unbuffered writer for standard output.
+/// Returns an unbuffered stdout writer.
 ///
-/// On Unix, this writes to the file descriptor directly like upstream, which unlike
-/// [`io::Stdout`] fails if standard output was closed when the program was started (see
-/// [`crate::utils::std_streams`]). [`io::Stdout`] also keeps the end of the data after the
-/// last newline in a buffer of its own and retries writing it when interrupted, so a signal
-/// could not abort writing that to a full pipe.
+/// Unlike [`io::Stdout`], it fails if stdout was closed at startup (see
+/// [`crate::utils::std_streams`]), and it doesn't buffer a partial line and retry it on
+/// `EINTR`, which would keep a signal from aborting a write to a full pipe.
 #[cfg(unix)]
 pub(crate) fn stdout() -> RawStdio {
     RawStdio(libc::STDOUT_FILENO)
@@ -797,15 +713,12 @@ pub(crate) fn stdout() -> io::Stdout {
     io::stdout()
 }
 
-/// Whether writing to standard error with [`write_stderr`] has failed, like the error
-/// indicator of `stderr` that upstream `tuklib_exit()` checks.
+/// Set when [`write_stderr`] fails; checked at exit like a stdio error indicator.
 static STDERR_FAILED: AtomicBool = AtomicBool::new(false);
 
-/// Writes `data` to standard error, remembering a failure (see [`stderr_failed`]) instead
-/// of reporting it, like upstream prints its messages.
+/// Writes `data` to stderr, recording a failure for [`stderr_failed`] instead of returning it.
 ///
-/// On Unix, this writes to the file descriptor directly, which unlike [`io::Stderr`] fails
-/// if standard error was closed when the program was started (see
+/// On Unix, unlike [`io::Stderr`], this fails if stderr was closed at startup (see
 /// [`crate::utils::std_streams`]).
 pub(crate) fn write_stderr(data: &[u8]) {
     #[cfg(unix)]
@@ -817,17 +730,14 @@ pub(crate) fn write_stderr(data: &[u8]) {
     }
 }
 
-/// Prints the line `message` to standard error with [`write_stderr`].
-///
-/// Like upstream, which prints the newline with a call of its own to unbuffered `stderr`,
-/// the message and the newline are written separately.
+/// Prints `message` and a newline to stderr with [`write_stderr`], as two separate writes
+/// like xz's unbuffered `stderr` does.
 pub(crate) fn print_message(message: &str) {
     write_stderr(message.as_bytes());
     write_stderr(b"\n");
 }
 
-/// Returns `true` if writing to standard error with [`write_stderr`] has failed, which like
-/// upstream `xz` makes the exit status an error.
+/// Returns `true` if [`write_stderr`] has failed, which makes the exit status an error.
 pub(crate) fn stderr_failed() -> bool {
     STDERR_FAILED.load(Ordering::Relaxed)
 }
@@ -895,26 +805,17 @@ impl io::Seek for RawStdio {
     }
 }
 
-/// Opens an output file for writing, applying `--force` overwrite semantics.
+/// Creates the output file at `path` as a [`File`].
 ///
-/// This is a lower-level helper used when the caller needs to keep the output as a [`File`]
-/// (e.g. to implement sparse output with `Seek`).
-///
-/// Like upstream xz, `--force` first unlinks an existing destination and the file is then
-/// always created exclusively (`O_CREAT | O_EXCL`). An existing destination is therefore never
-/// opened: a symlink is not followed and a hard link to another file (possibly the input) is
-/// not truncated.
-///
-/// On Unix the file is created with mode `0600` so that other users cannot access the output
-/// before the permissions of the input have been copied with [`copy_attributes`].
-///
-/// On Windows, creating a file exclusively still opens a device such as `nul` or `con`, so
-/// like upstream, such an output file is closed again and refused.
+/// `--force` unlinks an existing file first; creation is always exclusive, so an existing
+/// symlink is never followed and a hard link (maybe to the input) is never truncated. On Unix
+/// the mode is `0600` until [`copy_attributes`] copies the input's permissions. On Windows,
+/// exclusive creation still opens devices like `nul`, so those are refused.
 ///
 /// # Errors
 ///
-/// Returns an error if the file exists and overwrite isn't forced, if an existing file cannot
-/// be removed, if creation fails, or on Windows, if the output file is a device.
+/// Returns an error if the file exists without `--force`, can't be removed or created, or is a
+/// device on Windows.
 pub fn open_output_file(path: &Path, config: &CliConfig) -> Result<File> {
     if config.force {
         match std::fs::remove_file(path) {
@@ -958,12 +859,10 @@ pub fn open_output_file(path: &Path, config: &CliConfig) -> Result<File> {
     }
 }
 
-/// Returns whether `file` is a character device (such as `nul` or `con`) or a pipe.
+/// Returns `true` if `file` is a character device (such as `nul` or `con`) or a pipe.
 ///
-/// Like `fstat()` of the Windows C runtime, which upstream xz uses to check that its output
-/// file is a regular file, this asks `GetFileType()`. An unknown type, which that also returns
-/// when it fails, is not refused, as upstream doesn't refuse the file when `fstat()` fails;
-/// a file opened by name always has a known type in practice.
+/// An unknown type, also returned when `GetFileType()` fails, is accepted; a file opened by
+/// name always has a known type in practice.
 #[cfg(windows)]
 fn is_device(file: &File) -> bool {
     use std::os::windows::io::AsRawHandle;
@@ -983,30 +882,25 @@ fn is_device(file: &File) -> bool {
     matches!(file_type, FILE_TYPE_CHAR | FILE_TYPE_PIPE)
 }
 
-/// Copies the owner, group, permissions and timestamps of the input to the output file.
+/// Copies owner, group, permissions and timestamps from the input to `dest`. Call it after all
+/// data has been written.
 ///
-/// Mirrors `io_copy_attrs()` from upstream xz and must be called after all data has been
-/// written to `dest`:
+/// - A failure to copy the owner is reported only as root; for others it is expected.
+/// - If the group can't be copied, group and other bits are limited to their intersection so
+///   no one gains access they didn't have to the input.
+/// - Setuid, setgid and sticky bits are never copied.
+/// - Timestamps are copied at full precision; failures are ignored.
 ///
-/// - Failing to copy the owner is reported only when running as root, because otherwise it
-///   is expected to fail unless the input is owned by the current user anyway.
-/// - If the group cannot be copied, the group and other permission bits are both limited to
-///   the bits present in both of them, so that copying the permissions does not grant access
-///   to users who could not access the input.
-/// - The setuid, setgid and sticky bits are never copied.
-/// - Access and modification times are copied with full precision; failures are ignored.
-///
-/// On non-Unix platforms only the timestamps are copied, like upstream does on Windows.
+/// On non-Unix platforms only timestamps are copied.
 ///
 /// # Parameters
 ///
-/// * `src` - Metadata of the input file, taken when it was opened
-/// * `dest` - The output file
-/// * `dest_path` - Path to the output file, used in warnings
+/// * `src` - Input metadata taken when it was opened
+/// * `dest_path` - Output path, used in warnings
 ///
 /// # Returns
 ///
-/// Warnings about attributes that could not be copied. They don't make the operation fail.
+/// Warnings about attributes that couldn't be copied.
 #[cfg_attr(not(unix), allow(unused_variables))]
 pub(crate) fn copy_attributes(src: &Metadata, dest: &File, dest_path: &Path) -> Vec<Warning> {
     #[cfg(unix)]
@@ -1021,7 +915,7 @@ pub(crate) fn copy_attributes(src: &Metadata, dest: &File, dest_path: &Path) -> 
     if let Ok(modified) = src.modified() {
         times = times.set_modified(modified);
     }
-    // Like upstream, failing to set the timestamps is silently ignored.
+    // Timestamps are best-effort; xz ignores failures here too.
     let _ = dest.set_times(times);
 
     warnings
@@ -1047,10 +941,8 @@ fn copy_unix_permissions(src: &Metadata, dest: &File, dest_path: &Path) -> Vec<W
         }
     }
 
-    // With BSD semantics the output may have been created with a group that the user is not
-    // a member of. Nothing has to be done if it already matches the input (and e.g. OpenBSD
-    // would reject the call), so skip fchown() in that case.
-    // If the group of the output cannot be determined, fchown() is simply attempted.
+    // With BSD semantics the new file may get a group the user isn't in. Skip fchown() when
+    // the group already matches, since e.g. OpenBSD would reject it; try it if unknown.
     let dest_gid = dest.metadata().ok().map(|metadata| metadata.gid());
     let group_result = if dest_gid == Some(src.gid()) {
         Ok(())
@@ -1079,12 +971,11 @@ fn copy_unix_permissions(src: &Metadata, dest: &File, dest_path: &Path) -> Vec<W
     warnings
 }
 
-/// Computes the permission bits of the output from the mode of the input.
+/// Returns the output permission bits for input mode `src_mode`.
 ///
-/// The setuid, setgid and sticky bits are always dropped. If the group of the input could not
-/// be copied, the group and other bits are both limited to the bits present in both of them,
-/// so that 'group' is at least as strict as 'other' and vice versa. The owner may gain
-/// permissions this way, but it could have changed them on the input anyway.
+/// Special bits are dropped. If the group wasn't copied, group and other get the intersection
+/// of their bits. The owner bits are kept as is; the owner could change them on the input
+/// anyway.
 #[cfg(unix)]
 fn output_mode(src_mode: u32, group_copied: bool) -> u32 {
     if group_copied {
