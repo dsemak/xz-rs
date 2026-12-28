@@ -1,22 +1,16 @@
-//! Asynchronous XZ compression and decompression pipeline.
+//! Asynchronous compression and decompression.
 //!
-//! liblzma codes synchronously: a coder call can keep the CPU busy for a long time, and the
-//! multithreaded coders block while they wait for their worker threads. So that the
-//! executor isn't stalled, the coder runs on a thread of its own, while the reader and the
-//! writer stay on the calling task. The coder sends its reads and writes to that task over
-//! bounded channels: it asks for input only when it needs some, like the synchronous
-//! pipeline does, and it waits for the writer once it is [`OUTPUT_QUEUE_DEPTH`] output
-//! chunks ahead. Each operation keeps its thread until it ends or its future is dropped.
+//! liblzma calls block (on CPU work or on worker threads), so the coder runs on a thread of
+//! its own while the reader and writer stay on the calling task. The coder sends read and
+//! write requests to the task over bounded channels: it asks for input only when needed and
+//! waits for the writer once it is [`OUTPUT_QUEUE_DEPTH`] chunks ahead.
 //!
-//! The coder doesn't run on Tokio's blocking thread pool (see
-//! [`tokio::task::spawn_blocking`]) because it spends most of its time there waiting for
-//! the reader and the writer, which may need that pool themselves, like
-//! [`tokio::fs::File`] does. Once waiting coders held every thread of the pool, their
-//! reads and writes would never run.
+//! The coder doesn't use Tokio's blocking pool ([`tokio::task::spawn_blocking`]): it mostly
+//! waits for the reader and writer, which may need that pool themselves (e.g.
+//! [`tokio::fs::File`]), so coders filling the pool would deadlock.
 //!
-//! The number of these threads isn't limited: every concurrent operation has a thread of
-//! its own. Callers that need a bound should limit how many operations run at once, for
-//! example with a [`tokio::sync::Semaphore`].
+//! Each running operation has one thread and their number isn't limited. Callers that need
+//! a bound should limit concurrent operations, e.g. with a [`tokio::sync::Semaphore`].
 
 use std::io;
 use std::panic::{self, AssertUnwindSafe};
@@ -33,43 +27,25 @@ use super::decode::{passthrough_async, probe_async, DecoderSession, PrefixedAsyn
 use super::encode::FlushTimeout;
 use super::sync::{compress, decompress_stream};
 
-/// Number of output chunks that the coder can produce before it waits for the writer.
+/// Number of output chunks the coder may queue before waiting for the writer.
 const OUTPUT_QUEUE_DEPTH: usize = 4;
 
-/// Compresses data asynchronously from a reader into a writer using the provided options.
-///
-/// The encoder runs on a thread of its own, while `reader` and `writer` are used by the
-/// calling task.
-///
-/// # Parameters
-///
-/// * `reader` - Input source implementing [`AsyncRead`] + [`Unpin`] traits
-/// * `writer` - Output destination implementing [`AsyncWrite`] + [`Unpin`] traits
-/// * `options` - Compression configuration options [`CompressionOptions`]
+/// Compresses `reader` into `writer`, running the encoder on a separate thread.
 ///
 /// # Returns
 ///
-/// Returns a [`StreamSummary`] containing statistics about bytes read and written,
-/// or an error if compression fails.
+/// The number of bytes read and written.
 ///
 /// # Cancellation
 ///
-/// Dropping the returned future cancels compression. The output written so far is left
-/// in `writer`, which then holds an incomplete stream. The encoder stops at its next read or
-/// write and is released on its thread, so dropping the future doesn't wait for the threads
-/// of the multithreaded encoder to stop.
+/// Dropping the future cancels compression and leaves an incomplete stream in `writer`.
+/// The encoder stops at its next read or write on its own thread; dropping doesn't wait
+/// for it.
 ///
 /// # Errors
 ///
-/// This function will return an error if:
-///
-/// - The encoder cannot be built from the provided options
-/// - Async I/O operations on reader or writer fail
-/// - Invalid compression parameters are specified
-/// - Threading limits are exceeded
-/// - The abort check set with [`CompressionOptions::with_abort_check`] asks to stop, in which
-///   case [`crate::Error::Aborted`] is returned
-/// - The thread of the encoder cannot be created
+/// Returns an error if the options are invalid, I/O fails, the abort check asks to stop
+/// ([`crate::Error::Aborted`]) or the thread can't be created.
 pub async fn compress_async<R, W>(
     reader: R,
     writer: W,
@@ -82,41 +58,22 @@ where
     run_coder(reader, writer, compression_coder(options.clone())).await
 }
 
-/// Decompresses data asynchronously from a reader into a writer using the provided options.
-///
-/// The decoder runs on a thread of its own, while `reader` and `writer` are used by the
-/// calling task.
-///
-/// # Parameters
-///
-/// * `reader` - Input source implementing [`AsyncRead`] + [`Unpin`] traits
-/// * `writer` - Output destination implementing [`AsyncWrite`] + [`Unpin`] traits
-/// * `options` - Decompression configuration options [`DecompressionOptions`]
+/// Decompresses `reader` into `writer`, running the decoder on a separate thread.
 ///
 /// # Returns
 ///
-/// Returns a [`StreamSummary`] containing statistics about bytes read and written,
-/// or an error if decompression fails.
+/// The byte counts and whether the input was decoded or passed through.
 ///
 /// # Cancellation
 ///
-/// Dropping the returned future cancels decompression. The output written so far is left
-/// in `writer`, which then holds only part of the decompressed data. The decoder stops at
-/// its next read or write and is released on its thread, so dropping the future doesn't
-/// wait for the threads of the multithreaded decoder to stop.
+/// Dropping the future cancels decompression and leaves partial output in `writer`. The
+/// decoder stops at its next read or write on its own thread; dropping doesn't wait for it.
 ///
 /// # Errors
 ///
-/// This function will return an error if:
-///
-/// - The decoder cannot be built from the provided options
-/// - Async I/O operations on reader or writer fail
-/// - The compressed data is corrupted or invalid
-/// - Memory limits are exceeded during decompression
-/// - Threading is requested for unsupported decode modes
-/// - The abort check set with [`DecompressionOptions::with_abort_check`] asks to stop, in
-///   which case [`crate::Error::Aborted`] is returned
-/// - The thread of the decoder cannot be created
+/// Returns an error if the options are invalid, the input is corrupt, a memory limit is
+/// exceeded, I/O fails, the abort check asks to stop ([`crate::Error::Aborted`]) or the
+/// thread can't be created.
 pub async fn decompress_async<R, W>(
     mut reader: R,
     mut writer: W,
@@ -138,15 +95,15 @@ where
     Ok(probe.build_outcome(summary))
 }
 
-/// Returns the coder of [`compress_async`], which compresses with `options`.
+/// Returns the coder of [`compress_async`].
 fn compression_coder(
     options: CompressionOptions,
 ) -> impl FnOnce(ChannelReader, ChannelWriter) -> Result<StreamSummary> + Send + 'static {
     move |input, output| compress(input, output, &options)
 }
 
-/// Returns the coder of [`decompress_async`], which decompresses with `options` the input
-/// whose format check gave `format`.
+/// Returns the coder of [`decompress_async`]; `format` is the result of the format check,
+/// reported after the decoder is built.
 fn decompression_coder(
     options: DecompressionOptions,
     format: Result<()>,
@@ -164,32 +121,29 @@ fn decompression_coder(
     }
 }
 
-/// Request of the coder to the task that owns the reader and the writer.
+/// Request from the coder thread to the task that owns the reader and writer.
 enum Request {
     /// Write the whole chunk.
     Write(Vec<u8>),
     /// Flush the writer.
     Flush,
-    /// Read into the buffer, up to its length, and send it back truncated to the bytes
-    /// read. An empty buffer means the end of the input.
+    /// Read into the buffer and send it back truncated to the bytes read; empty means end
+    /// of input.
     Read(Vec<u8>),
 }
 
-/// Runs `coder` on a new thread, serving its reads from `reader` and its writes to
-/// `writer`, and flushes `writer` once `coder` has returned.
+/// Runs `coder` on a new thread, serving its reads and writes, and flushes `writer` once it
+/// returns.
 ///
-/// The requests of `coder` are served in order, so the output that it has produced is
-/// written before it gets more input, like in the synchronous pipeline. Serving stops at
-/// the first I/O error, which is returned without waiting for `coder`: its next read or
-/// write then fails, as it does when the returned future is dropped, and `coder` is
-/// dropped on its thread. Only a read that fails with the error of [`FlushTimeout`] is
-/// passed on to `coder` instead, which may flush its output then (see
-/// [`CompressionOptions::with_flush_on_timeout`]).
+/// Requests are served in order, so output is written before more input is read, as in the
+/// sync pipeline. The first I/O error is returned without waiting for `coder`, whose next
+/// request then fails. A [`FlushTimeout`] read error is passed to `coder` instead so it can
+/// flush.
 ///
 /// # Errors
 ///
-/// Returns the I/O errors of `reader` and `writer`, the error returned by `coder`, or the
-/// error of creating the thread.
+/// Returns the I/O error of `reader` or `writer`, the error of `coder`, or the error of
+/// creating the thread.
 ///
 /// # Panics
 ///
@@ -241,8 +195,7 @@ where
         }
     }
 
-    // Make the remaining reads and writes of `coder` fail instead of waiting for requests
-    // that are no longer served.
+    // Make the remaining requests of `coder` fail instead of blocking forever.
     drop(request_rx);
     drop(input_tx);
 
@@ -254,13 +207,13 @@ where
         Ok(result) => result,
         Err(payload) => panic::resume_unwind(payload),
     };
-    // Like upstream `xz`, the output produced before an error of `coder` is written out
-    // before the error is returned, and an error writing it out takes precedence.
+    // Output produced before an error of `coder` is still flushed, and a flush error takes
+    // precedence, as in `xz`.
     writer.flush().await.map_err(Error::Write)?;
     result
 }
 
-/// Input of a coder running on its own thread, read by the task that owns the reader.
+/// Reader for the coder thread, served by the task that owns the real reader.
 struct ChannelReader {
     requests: mpsc::Sender<Request>,
     input: mpsc::Receiver<io::Result<Vec<u8>>>,
@@ -270,8 +223,7 @@ struct ChannelReader {
 
 impl io::Read for ChannelReader {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        // The previous read has truncated the buffer, so this only zeroes the bytes that
-        // it didn't fill; the rest are overwritten by the next read.
+        // Only the tail beyond the previous read is zeroed; the rest gets overwritten.
         let mut buffer = std::mem::take(&mut self.buffer);
         buffer.resize(buf.len(), 0);
         self.requests
@@ -286,7 +238,7 @@ impl io::Read for ChannelReader {
     }
 }
 
-/// Output of a coder running on its own thread, written by the task that owns the writer.
+/// Writer for the coder thread, served by the task that owns the real writer.
 struct ChannelWriter {
     requests: mpsc::Sender<Request>,
 }
@@ -306,8 +258,7 @@ impl io::Write for ChannelWriter {
     }
 }
 
-/// Returns the error of the reads and writes of a coder whose requests are no longer
-/// served, because the future was dropped or has returned an I/O error.
+/// Returns the error for coder requests after the future was dropped or failed.
 fn disconnected() -> io::Error {
     io::Error::new(
         io::ErrorKind::BrokenPipe,
@@ -342,16 +293,14 @@ mod tests {
 
     use super::*;
 
-    /// Maximum duration for async tests
+    /// Timeout of each async test.
     const MAX_DURATION: Duration = Duration::from_secs(60);
 
-    // Helper constants for memory sizes
     const KB: usize = 1024;
     const MB: usize = 1024 * KB;
 
-    /// Macro to generate async test functions with timeout
+    /// Defines a current-thread async test that fails after [`MAX_DURATION`].
     macro_rules! async_test {
-        // Basic test with default timeout and current_thread flavor
         ($name:ident, $body:expr) => {
             #[tokio::test(flavor = "current_thread")]
             async fn $name() {
@@ -429,7 +378,7 @@ mod tests {
         let compression_summary = compress_async(EMPTY_SAMPLE, &mut compressed, &options)
             .await
             .unwrap();
-        assert!(compression_summary.bytes_written > 0); // XZ header is always present
+        assert!(compression_summary.bytes_written > 0);
 
         let mut decompressed = Vec::new();
         let options = DecompressionOptions::default();
@@ -490,7 +439,7 @@ mod tests {
         }
     });
 
-    // Test different integrity checks
+    // Test round trips with each integrity check.
     async_test!(integrity_checks, {
         let checks = [
             IntegrityCheck::None,
@@ -515,12 +464,12 @@ mod tests {
         }
     });
 
-    // Test different buffer sizes
+    // Test round trips with various buffer sizes.
     async_test!(buffer_sizes, {
         let buffer_sizes = [
-            NonZeroUsize::new(KB).unwrap(),      // Small buffers
-            NonZeroUsize::new(8 * KB).unwrap(),  // Medium buffers
-            NonZeroUsize::new(64 * KB).unwrap(), // Large buffers
+            NonZeroUsize::new(KB).unwrap(),
+            NonZeroUsize::new(8 * KB).unwrap(),
+            NonZeroUsize::new(64 * KB).unwrap(),
         ];
 
         for size in buffer_sizes {
@@ -544,9 +493,8 @@ mod tests {
         }
     });
 
-    // Test threading configurations
+    // Test round trips with automatic and single threads.
     async_test!(threading_options, {
-        // Only test single-threaded mode to avoid threading issues
         let thread_configs = [Threading::Auto, Threading::Exact(1)];
 
         for threads in thread_configs {
@@ -557,7 +505,6 @@ mod tests {
                 .unwrap();
             assert!(compression_summary.bytes_written > 0);
 
-            // For decompression, only use single-threaded mode to avoid threading issues
             let options = DecompressionOptions::default().with_threads(Threading::Exact(1));
             let mut decompressed = Vec::new();
             let _ = decompress_async(compressed.as_slice(), &mut decompressed, &options)
@@ -567,7 +514,7 @@ mod tests {
         }
     });
 
-    // Test memory limits for decompression
+    // Test decompression within a generous memory limit.
     async_test!(memory_limits, {
         const MEMORY_LIMIT: u64 = 128 * MB as u64;
 
@@ -578,7 +525,6 @@ mod tests {
             .unwrap();
         assert!(compression_summary.bytes_written > 0);
 
-        // Test with generous memory limit
         let options =
             DecompressionOptions::default().with_memlimit(NonZeroU64::new(MEMORY_LIMIT).unwrap());
         let mut decompressed = Vec::new();
@@ -588,7 +534,7 @@ mod tests {
         assert!(decompressed == SAMPLE);
     });
 
-    // Test decode modes
+    // Test the decode modes.
     async_test!(decode_modes, {
         let modes = [DecodeMode::Auto, DecodeMode::Xz];
 
@@ -609,7 +555,7 @@ mod tests {
         }
     });
 
-    // Test with timeout configuration
+    // Test a round trip with a timeout set.
     async_test!(with_timeout, {
         let timeout = Duration::from_millis(1000);
         let options = CompressionOptions::default().with_timeout(Some(timeout));
@@ -811,7 +757,7 @@ mod tests {
         assert!(decompressed == data);
     });
 
-    // Test with block size configuration
+    // Test a round trip with a Block size set.
     async_test!(with_block_size, {
         const BLOCK_SIZE: u64 = 64 * KB as u64;
 
@@ -831,9 +777,9 @@ mod tests {
         assert!(decompressed == SAMPLE);
     });
 
-    // Test streaming with small chunks
+    // Test round trips with small reads.
     async_test!(streaming_small_chunks, {
-        let reader = SlowReader::new(SAMPLE, 4); // Read 4 bytes at a time
+        let reader = SlowReader::new(SAMPLE, 4);
         let mut compressed = Vec::new();
         let options = CompressionOptions::default();
         let compression_summary = compress_async(reader, &mut compressed, &options)
@@ -841,7 +787,7 @@ mod tests {
             .unwrap();
         assert!(compression_summary.bytes_written > 0);
 
-        let reader = SlowReader::new(&compressed, 8); // Read 8 bytes at a time
+        let reader = SlowReader::new(&compressed, 8);
         let mut decompressed = Vec::new();
         let options = DecompressionOptions::default();
         let _ = decompress_async(reader, &mut decompressed, &options)
@@ -850,7 +796,7 @@ mod tests {
         assert!(decompressed == SAMPLE);
     });
 
-    // Test summary statistics accuracy
+    // Test that the summaries count the bytes correctly.
     async_test!(summary_statistics, {
         let mut compressed = Vec::new();
         let options = CompressionOptions::default();
@@ -873,7 +819,7 @@ mod tests {
         assert_eq!(decompression_summary.bytes_written, SAMPLE.len() as u64);
     });
 
-    // Test with very small buffers to stress internal buffering
+    // Test round trips with very small buffers.
     async_test!(tiny_buffers, {
         const TINY_SIZE: usize = 16;
 
@@ -902,7 +848,7 @@ mod tests {
         assert!(decompressed == SAMPLE);
     });
 
-    // Test multiple consecutive operations
+    // Test several consecutive operations.
     async_test!(multiple_operations, {
         for _ in 0..5 {
             let mut compressed = Vec::new();
@@ -925,8 +871,8 @@ mod tests {
     async_test!(large_thread_count_is_used, {
         const THREAD_COUNT: u32 = 1000;
 
-        // Like upstream, an explicit thread count isn't limited by the number of processors;
-        // the encoder starts worker threads only for the Blocks that it compresses.
+        // The encoder starts worker threads only for the Blocks it compresses, so this is
+        // cheap.
         let options = CompressionOptions::default().with_threads(Threading::Exact(THREAD_COUNT));
         let mut compressed = Vec::new();
         let compression_summary = compress_async(SAMPLE, &mut compressed, &options)
@@ -934,7 +880,6 @@ mod tests {
             .unwrap();
         assert!(compression_summary.bytes_written > 0);
 
-        // The produced stream must still be decodable.
         let mut decompressed = Vec::new();
         let options = DecompressionOptions::default();
         let _ = decompress_async(compressed.as_slice(), &mut decompressed, &options)
@@ -943,16 +888,14 @@ mod tests {
         assert!(decompressed == SAMPLE);
     });
 
-    // Test error handling - corrupted data
+    // Test that corrupt input fails with a backend error.
     async_test!(error_corrupted_data, {
-        // Create some invalid compressed data
         let corrupted_data = b"This is not valid XZ data";
         let mut decompressed = Vec::new();
 
         let options = DecompressionOptions::default();
         let result = decompress_async(corrupted_data.as_slice(), &mut decompressed, &options).await;
 
-        // Should fail with a backend error
         assert!(result.is_err());
         matches!(result.unwrap_err(), crate::error::Error::Backend(_));
     });
@@ -969,25 +912,22 @@ mod tests {
         ));
     });
 
-    // Test error handling - memory limit exceeded
+    // Test that exceeding the memory limit fails decompression.
     async_test!(error_memory_limit, {
         const MEMORY_LIMIT: u64 = KB as u64;
 
-        // Compress some data first
         let mut compressed = Vec::new();
         let options = CompressionOptions::default();
         let _ = compress_async(LARGE_SAMPLE, &mut compressed, &options)
             .await
             .unwrap();
 
-        // Try to decompress with a very restrictive memory limit
         let options =
             DecompressionOptions::default().with_memlimit(NonZeroU64::new(MEMORY_LIMIT).unwrap());
         let mut decompressed = Vec::new();
 
         let result = decompress_async(compressed.as_slice(), &mut decompressed, &options).await;
 
-        // Should fail due to memory limit
         assert!(
             matches!(
                 result,
@@ -1000,18 +940,16 @@ mod tests {
         );
     });
 
-    // Test error handling - threading with unsupported mode
+    // Test that threads are rejected in LZMA mode.
     async_test!(error_threading_unsupported_mode, {
         const THREAD_COUNT: u32 = 2;
 
-        // Compress some data first
         let mut compressed = Vec::new();
         let options = CompressionOptions::default();
         let _ = compress_async(SAMPLE, &mut compressed, &options)
             .await
             .unwrap();
 
-        // Try to use threading with LZMA mode (which doesn't support it)
         let options = DecompressionOptions::default()
             .with_mode(DecodeMode::Lzma)
             .with_threads(Threading::Exact(THREAD_COUNT));
@@ -1019,7 +957,6 @@ mod tests {
 
         let result = decompress_async(compressed.as_slice(), &mut decompressed, &options).await;
 
-        // Should fail with ThreadingUnsupported error
         assert!(result.is_err());
         if let Err(crate::error::Error::ThreadingUnsupported { requested, mode }) = result {
             assert_eq!(requested, 2);
@@ -1029,9 +966,8 @@ mod tests {
         }
     });
 
-    // Test error handling - I/O errors during reading
+    // Test that a read error fails compression.
     async_test!(error_io_failure, {
-        // Fail after 10 bytes
         let failing_reader = FailingReader::new(10);
         let mut compressed = Vec::new();
         let options = CompressionOptions::default();
@@ -1068,7 +1004,7 @@ mod tests {
         assert!(decompressed.is_empty());
     });
 
-    // Test error handling - very small buffer sizes
+    // Test that tiny buffers still work.
     async_test!(error_zero_buffer_sizes, {
         let small_size = NonZeroUsize::new(64).unwrap();
         let options = CompressionOptions::default()
@@ -1078,7 +1014,6 @@ mod tests {
         let mut compressed = Vec::new();
         let result = compress_async(SAMPLE, &mut compressed, &options).await;
 
-        // Should work fine with small buffer sizes
         assert!(result.is_ok());
     });
 
@@ -1158,8 +1093,8 @@ mod tests {
         }
     });
 
-    // Test that empty raw input fails like upstream `xz`, with `BackendError::BufError`
-    // ("Unexpected end of input").
+    // Test that empty raw input fails with `BackendError::BufError` ("Unexpected end of
+    // input").
     async_test!(raw_empty_input_errors, {
         let lzma1 = Lzma1Options::from_preset(Compression::Level6).unwrap();
         let options = DecompressionOptions::default()
@@ -1201,15 +1136,14 @@ mod tests {
         }
     });
 
-    // Test that for the `.lzma` format, the `Decode` policy leaves the header to the decoder,
-    // which accepts headers that the format check rejects, and reports the input that it
-    // doesn't recognize as it reads it, like upstream `lzmadec`.
+    // Test that for `.lzma`, the `Decode` policy leaves the header to the decoder, which
+    // accepts headers the format check rejects and reports unrecognized input as it reads
+    // it, as `lzmadec` does.
     async_test!(lzma_decode_policy_leaves_header_to_decoder, {
         let mut lzma = Vec::new();
         let options = CompressionOptions::default().with_format(EncodeFormat::Lzma);
         compress_async(SAMPLE, &mut lzma, &options).await.unwrap();
-        // Like upstream `xz`, the format check accepts only dictionary sizes of the form
-        // 2^n or 2^n + 2^(n-1).
+        // The format check accepts only dictionary sizes 2^n or 2^n + 2^(n-1).
         lzma[1..5].copy_from_slice(&0x13000_u32.to_le_bytes());
         let options = DecompressionOptions::default().with_mode(DecodeMode::Lzma);
         let result = decompress_async(lzma.as_slice(), &mut Vec::new(), &options).await;
@@ -1283,15 +1217,10 @@ mod tests {
         assert_eq!(output, SAMPLE);
     });
 
-    // Test that async multithreaded encoder handles finish properly and produces correct output.
-    //
-    // This test specifically targets the issue where multithreaded encoders don't signal
-    // completion properly but continue producing valid compressed data.
+    // Test that the multi-threaded encoder finishes the stream and its output round-trips.
     async_test!(multithreaded_encoder_finish_behavior, {
-        // Create a data sample that's large enough to trigger the multithreaded encoder issue
         let test_data = vec![0x42u8; 2 * MB];
 
-        // Configure multithreaded compression explicitly
         let options = CompressionOptions::default()
             .with_threads(Threading::Exact(4))
             .with_level(Compression::Level6);
@@ -1301,11 +1230,9 @@ mod tests {
             .await
             .unwrap();
 
-        // Verify compression produced output
         assert!(compression_summary.bytes_written > 0);
         assert_eq!(compression_summary.bytes_read, test_data.len() as u64);
 
-        // Verify the compressed data can be decompressed correctly
         let mut decompressed = Vec::new();
         let decompression_options = DecompressionOptions::default();
         let decompression_summary = decompress_async(
@@ -1316,18 +1243,14 @@ mod tests {
         .await
         .unwrap();
 
-        // Verify decompression statistics
         assert_eq!(decompression_summary.bytes_written, test_data.len() as u64);
         assert_eq!(decompression_summary.bytes_read, compressed.len() as u64);
 
-        // Verify data
         assert!(decompressed == test_data);
     });
 
-    // Test async compression/decompression with various data patterns to ensure
-    // data integrity is maintained
+    // Test round trips of data with various patterns.
     async_test!(data_integrity_various_patterns, {
-        // Test data with different compressibility and structure
         let test_cases: &[(&str, Vec<u8>)] = &[
             (
                 "random_like",
@@ -1359,7 +1282,6 @@ mod tests {
             ("single_byte", vec![42]),
         ];
 
-        // Test both single-threaded and multithreaded modes
         let threadings = [Threading::Exact(1), Threading::Exact(4)];
 
         for (case_name, test_data) in test_cases {
@@ -1374,7 +1296,6 @@ mod tests {
                         .await
                         .unwrap();
 
-                // For non-empty data, there should be output
                 if !test_data.is_empty() {
                     assert!(
                         compression_summary.bytes_written > 0,
@@ -1387,7 +1308,6 @@ mod tests {
                     "Compression bytes_read mismatch for case '{case_name}', threading {threading:?}",
                 );
 
-                // Decompression and data integrity check
                 let mut decompressed = Vec::new();
                 let decompression_options = DecompressionOptions::default();
                 let decompression_summary = decompress_async(
@@ -1434,7 +1354,7 @@ mod tests {
         concatenated.extend_from_slice(&compressed_a);
         concatenated.extend_from_slice(&compressed_b);
 
-        // Without CONCATENATED we stop after the first stream.
+        // Without `CONCATENATED` decoding stops after the first stream.
         let mut decompressed_single = Vec::new();
         let single_opts = DecompressionOptions::default().with_flags(Flags::empty());
         let _ = match decompress_async(
@@ -1449,7 +1369,7 @@ mod tests {
         };
         assert_eq!(decompressed_single, SAMPLE);
 
-        // By default we decode both streams.
+        // By default both streams are decoded.
         let mut decompressed_all = Vec::new();
         let concat_opts = DecompressionOptions::default();
         let _ = match decompress_async(concatenated.as_slice(), &mut decompressed_all, &concat_opts)

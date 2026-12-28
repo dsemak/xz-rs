@@ -1,4 +1,4 @@
-//! Pipeline module for XZ compression and decompression operations.
+//! Synchronous and asynchronous compression and decompression pipelines.
 
 #[cfg(feature = "async")]
 mod r#async;
@@ -24,13 +24,13 @@ mod tests {
 
     use crate::options::DecompressionOptions;
 
-    /// Sample text data for testing compression/decompression functionality
+    /// Short text sample.
     pub const SAMPLE: &[u8] = b"The quick brown fox jumps over the lazy dog";
 
-    /// Large sample data (1MB) for testing performance and memory handling
+    /// 1 MiB of highly compressible data.
     pub const LARGE_SAMPLE: &[u8] = &[b'A'; 1024 * 1024];
 
-    /// Empty sample for testing edge cases with zero-length input
+    /// Empty input.
     pub const EMPTY_SAMPLE: &[u8] = b"";
 
     /// Size of the input used to exercise multithreading timeouts.
@@ -39,16 +39,16 @@ mod tests {
     /// Block size used to split the timeout sample into many independent blocks.
     pub const TIMEOUT_BLOCK_SIZE: u64 = 256 * 1024;
 
-    /// `.xz` file of the upstream test suite that uses the supported CRC32 check.
+    /// `.xz` file from the XZ Utils test suite with a CRC32 check.
     pub const CRC32_CHECK_XZ: &[u8] =
         include_bytes!("../../../lzma-safe/liblzma-sys/xz/tests/files/good-1-check-crc32.xz");
 
-    /// `.xz` file of the upstream test suite whose Check ID 0x02 isn't supported by liblzma.
+    /// `.xz` file from the XZ Utils test suite with Check ID 0x02, which liblzma doesn't
+    /// support.
     pub const UNSUPPORTED_CHECK_XZ: &[u8] =
         include_bytes!("../../../lzma-safe/liblzma-sys/xz/tests/files/unsupported-check.xz");
 
-    /// `.xz` file of the upstream test suite whose CRC32 doesn't match its uncompressed
-    /// contents.
+    /// `.xz` file from the XZ Utils test suite whose CRC32 doesn't match its contents.
     pub const BAD_CRC32_CHECK_XZ: &[u8] =
         include_bytes!("../../../lzma-safe/liblzma-sys/xz/tests/files/bad-1-check-crc32.xz");
 
@@ -56,9 +56,8 @@ mod tests {
     /// [`BAD_CRC32_CHECK_XZ`].
     pub const HELLO_WORLD: &[u8] = b"Hello\nWorld!\n";
 
-    /// Returns `options` with a callback that records the Check IDs of the Streams whose
-    /// integrity check isn't supported (see
-    /// [`DecompressionOptions::with_unsupported_check_handler`]), and the recorded IDs.
+    /// Returns `options` with an unsupported-check handler that records the Check IDs, and
+    /// the shared list of recorded IDs.
     pub fn recording_unsupported_checks(
         options: DecompressionOptions,
     ) -> (DecompressionOptions, Arc<Mutex<Vec<u32>>>) {
@@ -70,10 +69,10 @@ mod tests {
         (options, check_ids)
     }
 
-    /// Generates `len` bytes of deterministic data that is only moderately compressible.
+    /// Generates `len` bytes of deterministic, moderately compressible data.
     ///
-    /// Unlike [`LARGE_SAMPLE`], this keeps the worker threads of the multithreaded encoder and
-    /// decoder busy long enough for short timeouts to expire while they are still running.
+    /// Unlike [`LARGE_SAMPLE`], it keeps the worker threads busy long enough for short
+    /// timeouts to expire while they run.
     pub fn pseudo_random_text(len: usize) -> Vec<u8> {
         const ALPHABET: &[u8; 16] = b"abcdefgh ijklmn\n";
 
@@ -88,10 +87,7 @@ mod tests {
             .collect()
     }
 
-    /// A reader that simulates slow I/O by reading data in small chunks.
-    ///
-    /// This is useful for testing streaming behavior and ensuring that
-    /// compression/decompression works correctly with partial reads.
+    /// Reader that returns at most `chunk_size` bytes per read.
     pub struct SlowReader<'a> {
         data: &'a [u8],
         pos: usize,
@@ -99,7 +95,7 @@ mod tests {
     }
 
     impl<'a> SlowReader<'a> {
-        /// Creates a new slow reader that will read at most `chunk_size` bytes per operation.
+        /// Creates a reader of `data` with reads of at most `chunk_size` bytes.
         pub fn new(data: &'a [u8], chunk_size: usize) -> Self {
             Self {
                 data,
@@ -121,7 +117,6 @@ mod tests {
                 return std::task::Poll::Ready(Ok(()));
             }
 
-            // Read at most chunk_size bytes, limited by remaining data and buffer capacity
             let to_read = std::cmp::min(self.chunk_size, std::cmp::min(remaining, buf.capacity()));
             let end = self.pos + to_read;
             buf.put_slice(&self.data[self.pos..end]);
@@ -138,7 +133,6 @@ mod tests {
                 return Ok(0);
             }
 
-            // Read at most chunk_size bytes, limited by remaining data and buffer size
             let to_read = std::cmp::min(self.chunk_size, std::cmp::min(remaining, buf.len()));
             let end = self.pos + to_read;
             buf[..to_read].copy_from_slice(&self.data[self.pos..end]);
@@ -148,17 +142,14 @@ mod tests {
         }
     }
 
-    /// A reader that simulates I/O failures after reading a specified number of bytes.
-    ///
-    /// This is useful for testing error handling and recovery mechanisms
-    /// in compression/decompression pipelines.
+    /// Reader that returns one byte per read and fails after `fail_after` bytes.
     pub struct FailingReader {
         fail_after: usize,
         bytes_read: usize,
     }
 
     impl FailingReader {
-        /// Creates a new failing reader that will fail after reading `fail_after` bytes.
+        /// Creates a reader that fails after `fail_after` bytes.
         pub fn new(fail_after: usize) -> Self {
             Self {
                 fail_after,
@@ -176,7 +167,6 @@ mod tests {
                 ));
             }
 
-            // Read one byte at a time to provide predictable failure point
             if buf.is_empty() {
                 return Ok(0);
             }
@@ -201,7 +191,6 @@ mod tests {
                 )));
             }
 
-            // Read one byte at a time to provide predictable failure point
             if buf.capacity() > 0 {
                 buf.put_slice(b"A");
                 self.bytes_read += 1;
@@ -211,17 +200,14 @@ mod tests {
         }
     }
 
-    /// A writer that simulates I/O failures after writing a specified number of bytes.
-    ///
-    /// This is useful for testing error handling during the output phase
-    /// of compression/decompression operations.
+    /// Writer that accepts `fail_after` bytes and then fails.
     pub struct FailingWriter {
         fail_after: usize,
         bytes_written: usize,
     }
 
     impl FailingWriter {
-        /// Creates a new failing writer that will fail after writing `fail_after` bytes.
+        /// Creates a writer that fails after `fail_after` bytes.
         pub fn new(fail_after: usize) -> Self {
             Self {
                 fail_after,
@@ -239,7 +225,6 @@ mod tests {
                 ));
             }
 
-            // Write as much as possible before hitting the failure threshold
             let to_write = std::cmp::min(buf.len(), self.fail_after - self.bytes_written);
             self.bytes_written += to_write;
             Ok(to_write)
