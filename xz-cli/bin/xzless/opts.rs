@@ -1,7 +1,7 @@
 //! Argument handling for `xzless`.
 //!
-//! Like upstream, which runs `less "$@"`, the arguments are given to `less` as they are, so
-//! only the first argument is checked for `--help` or `--version`.
+//! Arguments go to `less` untouched (`less "$@"`); only the first one is checked for `--help`
+//! or `--version`.
 
 use std::ffi::{OsStr, OsString};
 
@@ -10,11 +10,9 @@ use xz_cli::{script_name, script_path};
 /// Parsed command-line arguments for `xzless`.
 #[derive(Debug, Clone)]
 pub struct ParsedArgs {
-    /// Name that prefixes the messages of the shell: `argv[0]` as it is given, like `$0` in
-    /// upstream.
+    /// `argv[0]` as given (`$0`), which prefixes shell-style messages.
     pub program_path: OsString,
-    /// Name the program was invoked as (the basename of `argv[0]`), such as `lzless`, which
-    /// the usage and messages are printed with like upstream does with `${0##*/}`.
+    /// Basename of `argv[0]` (`${0##*/}`), such as `lzless`, used in the usage and messages.
     pub program_name: OsString,
     /// Whether the first argument is `--help`.
     pub show_help: bool,
@@ -22,10 +20,9 @@ pub struct ParsedArgs {
     pub show_version: bool,
 }
 
-/// Parse `xzless` CLI arguments.
+/// Parses `xzless` arguments.
 ///
-/// This intentionally does *not* validate options: like upstream, everything except `--help`
-/// or `--version` as the first argument is left to `less`.
+/// Options are not validated: everything but a leading `--help` or `--version` is for `less`.
 pub fn parse_args(argv0: &OsStr, args: &[OsString]) -> ParsedArgs {
     let first = args.first().map(OsString::as_os_str);
     ParsedArgs {
@@ -66,7 +63,7 @@ mod tests {
         }
     }
 
-    /// The program name is the basename of `argv[0]`, like `${0##*/}` in upstream.
+    /// The program name is the basename of `argv[0]`.
     #[test]
     fn parse_args_takes_program_name_from_argv0() {
         for (argv0, name) in [

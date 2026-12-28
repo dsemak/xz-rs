@@ -9,10 +9,9 @@ use xz_cli::{script_name, script_path};
 /// Parsed command-line arguments for `xzmore`.
 #[derive(Debug, Clone)]
 pub struct ParsedArgs {
-    /// Name that prefixes the messages: `argv[0]` as it is given, like `$0` in upstream.
+    /// `argv[0]` as given (`$0`), which prefixes messages.
     pub program_path: OsString,
-    /// Name the program was invoked as (the basename of `argv[0]`), such as `lzmore`, which
-    /// the usage is printed with like upstream does with `${0##*/}`.
+    /// Basename of `argv[0]` (`${0##*/}`), such as `lzmore`, used in the usage.
     pub program_name: OsString,
     /// Shell command that runs the pager (`PAGER`, or `more` if it is unset or empty).
     pub pager_command: OsString,
@@ -24,10 +23,10 @@ pub struct ParsedArgs {
     pub show_version: bool,
 }
 
-/// Parse `xzmore` CLI arguments.
+/// Parses `xzmore` arguments.
 ///
-/// Like the upstream script, only the first argument is checked for `--help` or `--version`,
-/// and every argument otherwise is a file name, including those that start with `-`.
+/// Only the first argument is checked for `--help` or `--version`; every other argument is a
+/// file name, even if it starts with `-`.
 pub fn parse_args(argv0: &OsStr, args: &[OsString]) -> ParsedArgs {
     let pager_command = env::var_os("PAGER")
         .filter(|pager| !pager.is_empty())
@@ -88,7 +87,7 @@ mod tests {
         }
     }
 
-    /// The program name is the basename of `argv[0]`, like `${0##*/}` in upstream.
+    /// The program name is the basename of `argv[0]`.
     #[test]
     fn parse_args_takes_program_name_from_argv0() {
         for (argv0, name) in [

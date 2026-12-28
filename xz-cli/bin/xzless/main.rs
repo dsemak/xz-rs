@@ -1,7 +1,6 @@
 //! XZ-compressed file pager utility.
 //!
-//! Like the upstream `xzless` script, this utility runs `less` with `xz` as its input
-//! preprocessor, so that `less` shows the uncompressed contents of the files as it reads them.
+//! Runs `less` with `xz` as its input preprocessor, so `less` shows the uncompressed contents.
 
 use std::env;
 use std::ffi::{OsStr, OsString};
@@ -15,22 +14,20 @@ use xz_cli::{
     script_write_stdout, xz_program,
 };
 
-/// The name in the version line, which like upstream doesn't depend on the name the program
-/// was invoked as, and the name of the program in messages if `argv[0]` is missing or empty.
+/// Name in the version line (independent of `argv[0]`), and in messages when `argv[0]` is
+/// missing or empty.
 const PROGRAM_NAME: &str = "xzless";
 
-/// The pager that is run.
+/// The pager to run.
 const LESS: &str = "less";
 
-/// Characters that `less` quotes in the file names that it gives to the input preprocessor,
-/// set like upstream does unless `LESSMETACHARS` is set, which works around less 394 and
-/// earlier mishandling `$%=~`.
+/// Characters `less` quotes in file names passed to the preprocessor, used unless
+/// `LESSMETACHARS` is already set. Works around less 394 and older mishandling `$%=~`.
 const LESS_METACHARS: &str = " \t\n';*?\"()<>[|&^`#\\$%=~";
 
 mod opts;
 
-/// Runs `xzless`, which also runs as `lzless`, the names that upstream
-/// installs as links to it.
+/// Runs `xzless`, also when invoked as `lzless`.
 pub(crate) fn main() {
     let argv0 = env::args_os().next().unwrap_or_default();
     let args: Vec<OsString> = env::args_os().skip(1).collect();
@@ -38,8 +35,7 @@ pub(crate) fn main() {
     let name = parsed.program_name.to_string_lossy();
 
     if parsed.show_help || parsed.show_version {
-        // Like the shell running the upstream script, be terminated by `SIGPIPE` if standard
-        // output is a closed pipe.
+        // Die on `SIGPIPE` if stdout is a closed pipe, as the shell running the script would.
         restore_default_sigpipe();
     }
     if parsed.show_help {
@@ -62,8 +58,7 @@ pub(crate) fn main() {
     less.args(&args);
     inherit_ignored_sigpipe(&mut less);
 
-    // Like the shell that runs the upstream script, report that `less` could not be run like
-    // `exec` does, and exit with 127 if it was not found and with 126 otherwise.
+    // Report a failed exec the way the shell does: 127 if `less` is not found, 126 otherwise.
     let err = exec(less);
     process::exit(script_exec_failed(
         &parsed.program_path,
@@ -72,11 +67,9 @@ pub(crate) fn main() {
     ));
 }
 
-/// Returns the major version of `less`, like upstream reads it from `less -V`, or `None` if it
-/// cannot be determined.
+/// Returns the major version of `less` from `less -V`, or `None` if it cannot be determined.
 ///
-/// Like the shell running the upstream script, reports with `program_path` (`$0`) if `less`
-/// cannot be run, in bash's words like the other wrappers.
+/// A failure to run `less` is reported with `program_path` (`$0`) in bash's words.
 fn less_version(program_path: &OsStr) -> Option<u32> {
     let mut less = Command::new(LESS);
     less.arg("-V").stderr(Stdio::inherit());
@@ -93,11 +86,10 @@ fn less_version(program_path: &OsStr) -> Option<u32> {
     version.split('.').next()?.parse().ok()
 }
 
-/// Returns the `LESSOPEN` that makes `less` of major version `version` decompress its input
-/// with `xz -cdfqQ`, like upstream.
+/// Returns the `LESSOPEN` value that makes `less` of major `version` decompress with `xz`.
 ///
-/// less 451 and later show an empty file if `xz` succeeds without output (`||-`), instead of
-/// the raw file, and less 429 and later also run the preprocessor on standard input (`|-`).
+/// less 429+ also runs the preprocessor on stdin (`|-`); less 451+ shows an empty file rather
+/// than the raw one when `xz` succeeds with no output (`||-`).
 fn lessopen(version: Option<u32>) -> OsString {
     let prefix = match version {
         Some(version) if version >= 451 => "||-",
@@ -111,12 +103,10 @@ fn lessopen(version: Option<u32>) -> OsString {
     lessopen
 }
 
-/// Returns how the input preprocessor in `LESSOPEN` runs [`xz_program`] with the shell.
+/// Returns the shell word that runs [`xz_program`] from `LESSOPEN`.
 ///
-/// Like upstream, `xz` is run by its name if it is the `xz` that the shell finds in `PATH`, so
-/// that it prefixes its messages with its name. Otherwise it is run by its path, which is
-/// quoted for the shell, and in which `%` is doubled since `less` reads `LESSOPEN` as a format
-/// in which `%s` is the file name.
+/// Plain `xz` when that is what `PATH` finds, so its messages say `xz`; otherwise the quoted
+/// path with `%` doubled, since `less` treats `LESSOPEN` as a format string.
 fn xz_shell_word() -> OsString {
     let program = xz_program();
     let name = program.file_name().unwrap_or(program.as_os_str());
@@ -179,10 +169,9 @@ fn quote_for_lessopen(word: &OsStr) -> OsString {
     OsString::from_wide(&quoted)
 }
 
-/// Runs `less` in place of this process, like upstream does with `exec`.
+/// Replaces this process with `less`; returns only if `less` cannot be run.
 ///
-/// Returns only if `less` cannot be run. On non-Unix platforms, `less` is run as a child
-/// process instead, and this process exits with its exit code.
+/// Without `exec`, `less` runs as a child and this process exits with its code.
 fn exec(mut less: Command) -> io::Error {
     #[cfg(unix)]
     {
@@ -197,11 +186,9 @@ fn exec(mut less: Command) -> io::Error {
     }
 }
 
-/// Print usage text to stdout, with `name` as the name of the program and `program_path` in
-/// the message if it fails.
+/// Prints the usage for `name`; a write failure is reported with `program_path`.
 ///
-/// The line `Report bugs to <xz@tukaani.org>.` that ends the usage of upstream is left
-/// out deliberately, like the addresses that `xz --help` leaves out.
+/// The `Report bugs to` line is left out on purpose, as in `xz --help`.
 ///
 /// Returns the exit status of [`script_write_stdout`].
 fn print_usage(program_path: &OsStr, name: &str) -> i32 {
@@ -213,10 +200,9 @@ Options are the same as for '{LESS}'.\n\n",
     script_write_stdout(program_path, usage.as_bytes())
 }
 
-/// Print version text to stdout, with `program_path` in the message if it fails.
+/// Prints the version; a write failure is reported with `program_path`.
 ///
-/// Like `xz --version`, the version deliberately names this implementation and its version
-/// number, where upstream prints `(XZ Utils) 5.8.4` after the name.
+/// Like `xz --version`, it names xz-rs rather than XZ Utils on purpose.
 ///
 /// Returns the exit status of [`script_write_stdout`].
 fn print_version(program_path: &OsStr) -> i32 {
