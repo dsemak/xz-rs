@@ -483,10 +483,10 @@ impl<T: Copy + PartialEq> Iterator for Parser<'_, T> {
 /// Returns the part of `arg` from the byte `index` on, which must follow an ASCII character.
 fn tail(arg: &OsStr, index: usize) -> OsString {
     let bytes = arg.as_encoded_bytes();
-    debug_assert!(bytes[index - 1].is_ascii());
-    // SAFETY: The bytes come from `arg`, and splitting it right after an ASCII character
-    // gives a valid encoded string: ASCII characters are never part of a longer encoded
-    // character.
+    // Checked in release builds too: the safety of the split below depends on it.
+    assert!(index > 0 && bytes[index - 1].is_ascii());
+    // SAFETY: the bytes come from `arg`, and splitting right after an ASCII byte yields a
+    // valid encoded string, since ASCII never occurs inside a multi-byte character.
     unsafe { OsStr::from_encoded_bytes_unchecked(&bytes[index..]) }.to_owned()
 }
 
