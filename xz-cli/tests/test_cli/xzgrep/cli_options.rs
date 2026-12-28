@@ -3,8 +3,7 @@ use crate::common::Fixture;
 
 use super::sample_fixture;
 
-// Test that `--help` exits successfully and prints usage text, which unlike that of upstream
-// doesn't end with where to report bugs.
+// `--help` prints the usage, which unlike upstream's doesn't end with where to report bugs.
 add_test!(help_option_prints_usage, async {
     let mut fixture = Fixture::with_file("dummy.txt", b"dummy");
 
@@ -21,7 +20,7 @@ add_test!(help_option_prints_usage, async {
     );
 });
 
-// Test that `--version` exits successfully and, unlike upstream, names this implementation.
+// `--version` names this implementation instead of XZ Utils.
 add_test!(version_option_succeeds, async {
     let mut fixture = Fixture::with_file("dummy.txt", b"dummy");
 
@@ -98,7 +97,7 @@ add_test!(lone_operand_is_pattern, async {
     assert_eq!(out.stdout, "a dir/file.xz b\n");
 });
 
-// Options that upstream doesn't support are rejected, also within a cluster.
+// Unsupported options such as `-r` are rejected, also within a cluster.
 add_test!(unsupported_options_are_rejected, async {
     let (mut fixture, _, xz) = sample_fixture().await;
 
@@ -116,8 +115,7 @@ add_test!(unsupported_options_are_rejected, async {
     }
 });
 
-// `-l` and `-L` print the names of the files like upstream, also after a decompression
-// error.
+// `-l` and `-L` print the file names, also after a decompression error.
 add_test!(files_with_and_without_matches_match_upstream, async {
     let (mut fixture, plain, xz) = sample_fixture().await;
     let missing = fixture.path("missing.xz");
@@ -166,9 +164,8 @@ add_test!(options_after_operands, async {
     assert_eq!(out.stdout, format!("{xz}:two\n"));
 });
 
-// Like upstream, whose `xz` reads its options from `XZ_DEFAULTS` and `XZ_OPT`, they apply to
-// decompression, e.g. a memory usage limit or `--single-stream`, and errors in them are
-// reported by `xz`.
+// Options from `XZ_DEFAULTS` and `XZ_OPT`, e.g. a memory usage limit or `--single-stream`,
+// apply to decompression, and errors in them are reported by `xz`.
 add_test!(xz_options_from_environment_apply, async {
     let (mut fixture, _, xz) = sample_fixture().await;
     let stream = std::fs::read(&xz).unwrap();
@@ -190,8 +187,8 @@ add_test!(xz_options_from_environment_apply, async {
     }
 });
 
-// Like upstream, which runs `GREP` with `eval`, the shell parses it, so that it may hold
-// quoted arguments, variable assignments or several commands.
+// `GREP` is parsed by the shell, so it may hold quoted arguments, variable assignments or
+// several commands.
 #[cfg(unix)]
 add_test!(grep_env_is_run_by_the_shell, async {
     let (mut fixture, _, xz) = sample_fixture().await;
@@ -217,10 +214,9 @@ add_test!(grep_env_is_run_by_the_shell, async {
     assert!(out.stderr.contains("-e: "), "{}", out.stderr);
 });
 
-// Like upstream, which falls back to prefixing the output of `grep` with `sed` if `grep`
-// doesn't support `--label`, the lines are prefixed with the file names as they are given,
-// special characters included, and the exit status is that of `grep` unless decompressing
-// fails. The diagnostics of `xz` are translated, hence the C locale.
+// If `grep` doesn't support `--label`, its output is prefixed with the file names as given,
+// special characters included, and the exit status is that of `grep` unless decompression
+// fails. The C locale keeps the `xz` diagnostics untranslated.
 #[cfg(unix)]
 add_test!(grep_without_label_support_gets_prefixed_output, async {
     use std::path::Path;
@@ -272,8 +268,8 @@ add_test!(grep_without_label_support_gets_prefixed_output, async {
     }
 });
 
-// Test that the names that upstream installs as links to xzgrep are installed, and that
-// like upstream, they select the `grep` program by the name they are invoked with.
+// The `lzgrep`, `xzegrep`, `xzfgrep` and similar aliases are installed and select the `grep`
+// variant by the name they are invoked with.
 add_test!(installed_aliases_select_grep_by_name, async {
     let mut fixture = Fixture::with_file("a.txt", b"abc\na.c\naxc\nfoo|bar\nbar\n");
     let a = fixture.path("a.txt");

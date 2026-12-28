@@ -1,7 +1,7 @@
 use crate::add_test;
 use crate::common::Fixture;
 
-// Test that system `xzgrep` matches our output and exit code when available.
+// System `xzgrep`, when installed, gives the same output and exit code.
 add_test!(system_xzgrep_matches_output_when_available, async {
     const FILE: &str = "file.txt";
     let contents = b"alpha\nbeta\ngamma\n";

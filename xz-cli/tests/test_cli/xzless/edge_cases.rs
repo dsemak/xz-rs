@@ -2,8 +2,8 @@ use super::run_xzless;
 use crate::add_test;
 use crate::common::{bad_files_fixture, Fixture};
 
-// Like upstream, a file that cannot be opened is reported by `xz`, which `less` runs as its
-// input preprocessor, and by `less`. The remaining files are still shown.
+// A file that cannot be opened is reported by `xz`, the input preprocessor of `less`, and the
+// remaining files are still shown.
 add_test!(missing_file_is_reported_and_others_are_shown, async {
     let (mut fixture, _) = bad_files_fixture().await;
     let missing = fixture.path("missing.xz");
@@ -21,8 +21,7 @@ add_test!(missing_file_is_reported_and_others_are_shown, async {
     );
 });
 
-// Like `xz -cdfqQ` that upstream uses as the input preprocessor of `less`, data in an unknown
-// format is shown unchanged.
+// Data in an unknown format is shown unchanged.
 add_test!(unrecognized_data_is_passed_through, async {
     let (mut fixture, _) = bad_files_fixture().await;
     let junk = fixture.path("junk.xz");
@@ -37,8 +36,8 @@ add_test!(unrecognized_data_is_passed_through, async {
     assert_eq!(out.stderr, "");
 });
 
-// Like upstream, the data decompressed before an error is shown, the error is reported like
-// `xz` does, and the remaining files are still shown.
+// Data decompressed before an error is shown, the error is reported by `xz`, and the
+// remaining files are still shown.
 add_test!(truncated_file_shows_decompressed_data, async {
     let (mut fixture, numbers) = bad_files_fixture().await;
     let truncated = fixture.path("truncated.xz");
@@ -58,14 +57,12 @@ add_test!(truncated_file_shows_decompressed_data, async {
     );
 });
 
-// Like upstream, where `less` shows a file as it is if its input preprocessor fails without
-// output, a file that `xz` cannot decompress anything of is shown as it is, and the error is
-// reported like `xz` does.
+// A file of which `xz` cannot decompress anything is shown as it is, because `less` does so
+// when its input preprocessor fails without output. The error is reported by `xz`.
 add_test!(file_without_decompressed_data_is_shown_as_is, async {
     let (mut fixture, _) = bad_files_fixture().await;
     let corrupt = fixture.path("corrupt.xz");
-    // The magic bytes of the .xz format followed by text, so that `less` doesn't take it for
-    // a binary file.
+    // The `.xz` magic bytes followed by text, so that `less` doesn't take it for binary.
     let contents = b"\xfd7zXZ\0not really xz\n";
     std::fs::write(&corrupt, contents).unwrap();
     let a_xz = fixture.compressed_path("a.txt");
@@ -86,7 +83,7 @@ add_test!(file_without_decompressed_data_is_shown_as_is, async {
     );
 });
 
-// Like upstream, where `xz` skips a directory without a message, nothing is shown for it.
+// A directory is skipped without a message.
 #[cfg(unix)]
 add_test!(directory_shows_nothing, async {
     let (mut fixture, _) = bad_files_fixture().await;
@@ -102,7 +99,7 @@ add_test!(directory_shows_nothing, async {
     assert_eq!(out.stderr, "");
 });
 
-// Like upstream, `-` is standard input also among other files.
+// `-` is standard input also among other files.
 add_test!(dash_with_other_files_reads_stdin, async {
     let mut fixture = Fixture::with_file("file.txt", b"foo\n");
     let file = fixture.path("file.txt");
@@ -119,10 +116,9 @@ add_test!(dash_with_other_files_reads_stdin, async {
     assert_eq!(out.stdout, "stdin\nfoo\n");
 });
 
-// Like the shell running the upstream script, `less` that cannot be run is reported with
-// `argv[0]` as it is given, like `$0`, both when its version is read with `less -V` and when
-// it is run with `exec`, which exits with 127 if `less` isn't found in `PATH` and with 126 if
-// it cannot be executed.
+// A `less` that cannot be run is reported with `argv[0]` as given, like the shell's `$0`, for
+// both `less -V` and `exec`. The exit status is 127 if `less` isn't in `PATH` and 126 if it
+// is not executable.
 #[cfg(unix)]
 add_test!(
     less_that_cannot_be_run_is_reported_with_script_path,

@@ -2,9 +2,10 @@ use super::{run_lzless, run_xzless};
 use crate::add_test;
 use crate::common::Fixture;
 
-/// Returns the usage text of upstream for the program named `name`, without the line
-/// `Report bugs to <xz@tukaani.org>.`, which is left out deliberately, but with the blank line
-/// before it.
+/// Returns the usage of the program named `name`.
+///
+/// Unlike upstream's, it doesn't end with where to report bugs, but keeps the blank line
+/// before that.
 fn usage(name: &str) -> String {
     format!(
         "Usage: {name} [OPTION]... [FILE]...\n\
@@ -15,8 +16,7 @@ fn usage(name: &str) -> String {
     )
 }
 
-// Test that `--help` exits successfully and prints the usage text of upstream, without the
-// line saying where to report bugs.
+// `--help` prints the usage.
 add_test!(help_option_prints_usage, async {
     let mut fixture = Fixture::with_file("dummy.txt", b"pupupu");
 
@@ -25,7 +25,7 @@ add_test!(help_option_prints_usage, async {
     assert_eq!(out.stdout, usage("xzless"));
 });
 
-// Test that `--version` exits successfully and, unlike upstream, names this implementation.
+// `--version` names this implementation instead of XZ Utils.
 add_test!(version_option_succeeds, async {
     let mut fixture = Fixture::with_file("dummy.txt", b"yayayay");
 
@@ -37,8 +37,8 @@ add_test!(version_option_succeeds, async {
     );
 });
 
-// Like upstream, which runs `less "$@"`, options can take their value from the next argument,
-// `+cmd` is not taken for a file, and an option that lacks its value is reported by `less`.
+// Arguments reach `less` unchanged: options may take their value from the next argument,
+// `+cmd` is not taken for a file, and a missing option value is reported by `less`.
 add_test!(arguments_are_given_to_less_as_they_are, async {
     let mut fixture = Fixture::with_file("a.txt", b"hello\n");
     let out = fixture
@@ -96,8 +96,8 @@ mod fake_less {
 
     /// Like [`run_with_fake_less`], but runs the `xzless` at `xzless`.
     ///
-    /// `PATH` has only the given directories, since the fake `less` needs only the builtins
-    /// of the shell, so that the `xz` in the `PATH` of the tests is not found.
+    /// `PATH` holds only the given directories, so that the `xz` in the `PATH` of the tests
+    /// is not found. The fake `less` needs only shell builtins.
     fn run_with_fake_less_as(
         xzless: &Path,
         version: &str,
@@ -141,12 +141,12 @@ mod fake_less {
         }
     }
 
-    /// The `LESSMETACHARS` that upstream sets if it is unset.
+    /// The `LESSMETACHARS` that `xzless` sets when it is unset.
     const LESS_METACHARS: &str = " \t\n';*?\"()<>[|&^`#\\$%=~";
 
-    // Like upstream, `less` is run in place of `xzless` with the arguments unchanged, with
-    // `xz` as the input preprocessor, which is run by its name if it is our `xz`, and with
-    // `--show-preproc-errors` for less 632 and later.
+    // `less` replaces the `xzless` process with the arguments unchanged, with `xz` as the
+    // input preprocessor (run by name when it is ours) and `--show-preproc-errors` for
+    // less 632 and later.
     #[test]
     fn less_is_executed_with_xz_as_input_preprocessor() {
         let args = ["-p", "x", "+2", "--", "a.xz", "-", "b"];
@@ -161,8 +161,8 @@ mod fake_less {
         assert_eq!(run.args, expected);
     }
 
-    // Like upstream, the input preprocessor and the options depend on the version of `less`,
-    // and `LESSMETACHARS` is kept if it is set, even to nothing.
+    // The input preprocessor and the options depend on the version of `less`, and
+    // `LESSMETACHARS` is kept if it is set, even to nothing.
     #[test]
     fn input_preprocessor_depends_on_less_version() {
         for (version, lessopen) in [
@@ -227,8 +227,8 @@ mod fake_less {
         );
     }
 
-    // Like the shell that runs upstream, a `less` that cannot be found is reported with the
-    // name the program was invoked as, by `less -V` and by `exec`, and the exit status is 127.
+    // A `less` that cannot be found is reported under the invoked name, for both `less -V`
+    // and `exec` as a shell would, and the exit status is 127.
     #[test]
     fn missing_less_is_reported() {
         let dir = tempfile::tempdir().unwrap();
@@ -249,9 +249,7 @@ mod fake_less {
     }
 }
 
-// Test that `lzless`, which upstream installs as a link to xzless, is installed and is
-// xzless, which upstream prints the version of under that name too, and that it shows the
-// decompressed content of `.lzma` files.
+// `lzless` is installed, prints the version of `xzless` and shows decompressed `.lzma` files.
 add_test!(lzless_is_xzless, async {
     let mut fixture = Fixture::with_file("a", b"line one\nline two\n");
 
@@ -271,8 +269,7 @@ add_test!(lzless_is_xzless, async {
     assert!(out.stdout_raw == b"line one\nline two\n");
 });
 
-// Like upstream, whose link runs the script with `$0` set to its name, `lzless` prints its
-// usage with the name it was invoked as.
+// `lzless` prints its usage under the name it was invoked as.
 add_test!(lzless_prints_its_own_name, async {
     let mut fixture = Fixture::with_files(&[], &[]);
 

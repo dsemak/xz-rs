@@ -1,9 +1,10 @@
 use crate::add_test;
 use crate::common::Fixture;
 
-/// Returns the usage text of upstream for the program named `name`, without the line
-/// `Report bugs to <xz@tukaani.org>.`, which is left out deliberately, but with the blank line
-/// before it.
+/// Returns the usage of the program named `name`.
+///
+/// Unlike upstream's, it doesn't end with where to report bugs, but keeps the blank line
+/// before that.
 fn usage(name: &str) -> String {
     format!(
         "Usage: {name} [OPTION]... [FILE]...\n\
@@ -12,8 +13,7 @@ fn usage(name: &str) -> String {
     )
 }
 
-// Test that `--help` exits successfully and prints the usage text of upstream, without the
-// line saying where to report bugs.
+// `--help` prints the usage.
 add_test!(help_option_prints_usage, async {
     let mut fixture = Fixture::with_file("dummy.txt", b"pupupu");
 
@@ -24,7 +24,7 @@ add_test!(help_option_prints_usage, async {
     assert_eq!(out.stdout, usage("xzmore"));
 });
 
-// Test that `--version` exits successfully and, unlike upstream, names this implementation.
+// `--version` names this implementation instead of XZ Utils.
 add_test!(version_option_succeeds, async {
     let mut fixture = Fixture::with_file("dummy.txt", b"yayayay");
 
@@ -38,9 +38,8 @@ add_test!(version_option_succeeds, async {
     );
 });
 
-// Test that `lzmore`, which upstream installs as a link to xzmore, is installed and is
-// xzmore, which upstream prints the version of under that name too, and that it shows the
-// decompressed content of `.lzma` files after a header.
+// `lzmore` is installed, prints the version of `xzmore` and shows decompressed `.lzma` files
+// after a header.
 add_test!(lzmore_is_xzmore, async {
     let mut fixture = Fixture::with_file("a", b"line one\nline two\n");
 
@@ -60,8 +59,7 @@ add_test!(lzmore_is_xzmore, async {
     assert!(out.stdout_raw == format!("------> {file} <------\nline one\nline two\n").as_bytes());
 });
 
-// Like upstream, whose links run the script with `$0` set to their name, `lzmore` prints its
-// usage and messages with the name it was invoked as.
+// `lzmore` prints its usage and messages under the name it was invoked as.
 add_test!(lzmore_prints_its_own_name, async {
     let mut fixture = Fixture::with_files(&[], &[]);
 

@@ -4,7 +4,7 @@ use super::write_xz;
 use crate::add_test;
 use crate::common::Fixture;
 
-// Test that system `xzcmp` matches our exit codes when available.
+// System `xzcmp`, when installed, gives the same exit codes.
 add_test!(system_xzcmp_matches_exit_codes_when_available, async {
     const A: &str = "a.txt";
     const B: &str = "b.txt";
@@ -40,8 +40,8 @@ add_test!(system_xzcmp_matches_exit_codes_when_available, async {
     }
 });
 
-// Like upstream, files in formats that xz doesn't support are decompressed with their own
-// tools, selected by the suffix.
+// Files in formats that xz doesn't support are decompressed with their own tools, selected
+// by the suffix.
 add_test!(gzip_operand_is_decompressed_with_gzip, async {
     if which::which("gzip").is_err() {
         return;
@@ -57,7 +57,7 @@ add_test!(gzip_operand_is_decompressed_with_gzip, async {
     assert!(gzip.status.success());
     std::fs::write(&b_gz, gzip.stdout).unwrap();
 
-    // Like upstream, GZIP doesn't affect the decompressor.
+    // `GZIP` in the environment doesn't affect the decompressor.
     let out = fixture
         .run_cargo_like_upstream_with_env("xzcmp", &[&b_gz, &a_xz], b"", &[("GZIP", "-v")])
         .await;

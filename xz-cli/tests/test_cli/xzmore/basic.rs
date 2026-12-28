@@ -5,7 +5,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use crate::add_test;
 use crate::common::{BinaryType, Fixture};
 
-// Test that xzmore shows decompressed content for .xz files after a header, like upstream.
+// xzmore shows the decompressed contents of `.xz` files after a header with the file name.
 add_test!(shows_decompressed_content, async {
     const FILE: &str = "file.txt";
     let contents = b"line one\nline two\n";
@@ -26,7 +26,7 @@ add_test!(shows_decompressed_content, async {
     assert!(out.stdout_raw == expected);
 });
 
-// Like upstream, which runs `eval "$PAGER"`, PAGER is a shell command that may hold arguments.
+// `PAGER` is a shell command, so it may hold arguments.
 #[cfg(unix)]
 add_test!(pager_command_may_hold_arguments, async {
     const FILE: &str = "opts.txt";
@@ -62,8 +62,8 @@ add_test!(pager_command_may_hold_arguments, async {
     assert_eq!(out.stdout, "     1\tblabla\n     2\tblublu\n");
 });
 
-// Like upstream, arguments that start with `-` are file names rather than options for the
-// pager, and only a first argument of `--help` or `--version` is an option.
+// Arguments that start with `-` are file names rather than pager options; only a first
+// argument of `--help` or `--version` is an option.
 add_test!(dash_arguments_are_file_names, async {
     let mut fixture = Fixture::with_file("a.txt", b"hello\n");
     let out = fixture.run_cargo("xz", &[&fixture.path("a.txt")]).await;
@@ -89,7 +89,7 @@ add_test!(dash_arguments_are_file_names, async {
     );
 });
 
-// Uncompressed stdin must reach the pager unchanged, like upstream `xz -cdf`.
+// Uncompressed stdin reaches the pager unchanged.
 add_test!(stdin_plain_passes_through_to_pager, async {
     let mut fixture = Fixture::with_file("stdin-anchor.txt", b"anchor");
     let contents = b"line one\nline two\n";
@@ -107,8 +107,7 @@ add_test!(stdin_plain_passes_through_to_pager, async {
     assert_eq!(out.stdout_raw.as_slice(), contents);
 });
 
-// Like the `xz -cdfqQ | eval "$PAGER"` pipeline of upstream, the pager gets the data as it is
-// decompressed, before the end of the input.
+// The pager gets the data as it is decompressed, before the end of the input.
 add_test!(input_is_shown_as_it_is_decompressed, async {
     let mut child = tokio::process::Command::from(BinaryType::cargo("xzmore").command())
         .env("PAGER", "cat")
@@ -119,7 +118,7 @@ add_test!(input_is_shown_as_it_is_decompressed, async {
         .spawn()
         .unwrap();
 
-    // Enough data to pass through the buffers of `xz`, while standard input is kept open.
+    // Enough data to get through the buffers of `xz` while stdin stays open.
     let data = "y\n".repeat(512 * 1024);
     let mut stdin = child.stdin.take().unwrap();
     let writer = tokio::spawn(async move {

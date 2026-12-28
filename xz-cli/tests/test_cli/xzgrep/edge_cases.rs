@@ -3,8 +3,8 @@ use crate::common::Fixture;
 
 use super::sample_fixture;
 
-// Like when dash runs upstream, a missing pattern or option argument yields exit code 2, and
-// unlike with either shell, the message has no line number.
+// A missing pattern or option argument yields exit code 2. Unlike the messages of the
+// upstream script, these have no shell line number.
 add_test!(missing_pattern_yields_exit_2, async {
     let mut fixture = Fixture::with_file("file.txt", b"hello\n");
 
@@ -25,7 +25,7 @@ add_test!(missing_pattern_yields_exit_2, async {
     }
 });
 
-// Missing compressed file should yield exit code 2.
+// A missing compressed file yields exit code 2.
 add_test!(missing_compressed_file_yields_exit_2, async {
     let mut fixture = Fixture::with_file("present.txt", b"hello\n");
 
@@ -39,9 +39,8 @@ add_test!(missing_compressed_file_yields_exit_2, async {
     assert!(out.status.code() == Some(2));
 });
 
-// Like upstream, `-` may be combined with other files and given more than once: each one is
-// decompressed from what is left of standard input, so the second one is empty. The name
-// that `grep` gives standard input is translated by GNU grep, hence the C locale.
+// `-` may be combined with other files and repeated: each one reads what is left of standard
+// input, so the second is empty. The C locale keeps GNU grep's name for stdin untranslated.
 add_test!(dash_with_other_files_matches_upstream, async {
     let (mut fixture, _, xz) = sample_fixture().await;
     let compressed = std::fs::read(&xz).unwrap();
@@ -98,8 +97,8 @@ add_test!(decompression_errors_are_reported_per_file, async {
     assert_eq!(out.status.code(), Some(2));
 });
 
-// Like `xz -cdfqQ` that upstream runs, an empty file name is skipped with an error instead of
-// standard input being searched, and the remaining files are still searched.
+// An empty file name is skipped with an error instead of meaning standard input, and the
+// remaining files are still searched.
 add_test!(empty_file_name_is_skipped, async {
     let (mut fixture, _, xz) = sample_fixture().await;
 
@@ -118,8 +117,7 @@ add_test!(empty_file_name_is_skipped, async {
     assert_eq!(out.stderr, "xz: Empty filename, skipping\n");
 });
 
-// Like `xz -cdf`, uncompressed files are searched as they are and directories are skipped
-// silently.
+// Uncompressed files are searched as they are and directories are skipped silently.
 add_test!(uncompressed_files_and_directories_match_upstream, async {
     let (mut fixture, plain, _) = sample_fixture().await;
     let dir = fixture.path("dir");
@@ -163,8 +161,8 @@ add_test!(gzip_files_are_decompressed_with_gzip, async {
     assert_eq!(out.stdout, format!("{gz}:2:two\n{xz}:2:two\n"));
 });
 
-// When grep is terminated by a signal, xzgrep exits with 128 plus the signal number like a
-// shell does and doesn't search the remaining files.
+// When grep is killed by a signal, xzgrep exits with 128 plus the signal number, as a shell
+// would, and doesn't search the remaining files.
 #[cfg(unix)]
 add_test!(grep_killed_by_signal_stops_processing, async {
     let (mut fixture, plain, xz) = sample_fixture().await;
@@ -180,9 +178,8 @@ add_test!(grep_killed_by_signal_stops_processing, async {
     assert_eq!(out.stderr, "started\n");
 });
 
-// When an external decompressor is terminated by a signal other than `SIGPIPE`, xzgrep
-// exits with 128 plus the signal number like upstream and doesn't search the remaining
-// files.
+// When an external decompressor is killed by a signal other than `SIGPIPE`, xzgrep exits with
+// 128 plus the signal number and doesn't search the remaining files.
 #[cfg(unix)]
 add_test!(decompressor_killed_by_signal_stops_processing, async {
     use std::path::Path;
@@ -201,7 +198,7 @@ add_test!(decompressor_killed_by_signal_stops_processing, async {
     let gz = fixture.path("sample.gz");
     std::fs::write(&gz, b"").unwrap();
 
-    // Not compared with upstream, whose shell reports the terminated decompressor on stderr.
+    // Not compared with upstream, whose shell also reports the killed decompressor on stderr.
     let out = fixture
         .run_cargo_with_env("xzgrep", &["two", &gz, &xz], &[("PATH", &path)])
         .await;
@@ -209,9 +206,8 @@ add_test!(decompressor_killed_by_signal_stops_processing, async {
     assert!(out.stdout.is_empty(), "{}", out.stdout);
 });
 
-// Like the shell running the upstream script, a decompressor that isn't found in `PATH` and a
-// `GREP` command that cannot be run are reported with `argv[0]` as it is given, like `$0`.
-// The `grep` in `PATH` reads nothing and finds no match.
+// A decompressor missing from `PATH` and a `GREP` command that cannot be run are reported with
+// `argv[0]` as given, like the shell's `$0`. The stub `grep` in `PATH` finds no match.
 #[cfg(unix)]
 add_test!(missing_commands_are_reported_with_script_path, async {
     use std::path::Path;

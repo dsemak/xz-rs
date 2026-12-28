@@ -1,14 +1,13 @@
 use crate::add_test;
 use crate::common::{BinaryType, Fixture};
 
-// Basic match and non-match exit codes.
+// Exits with 0 on a match and with 1 when nothing matches.
 add_test!(exit_codes_match_and_no_match, async {
     const FILE: &str = "file.txt";
     let contents = b"hello\nworld\n";
 
     let mut fixture = Fixture::with_file(FILE, contents);
 
-    // Create .xz file on disk.
     let out = fixture.run_cargo("xz", &[&fixture.path(FILE)]).await;
     assert!(out.status.success());
 
@@ -22,7 +21,7 @@ add_test!(exit_codes_match_and_no_match, async {
     assert!(out.status.code() == Some(1));
 });
 
-// When multiple files are specified, grep should prefix matching lines with the filename.
+// With several files, matching lines are prefixed with the file name.
 add_test!(multiple_files_prefix_filenames, async {
     const A: &str = "a.txt";
     const B: &str = "b.txt";
@@ -43,7 +42,7 @@ add_test!(multiple_files_prefix_filenames, async {
     let out = fixture.run_cargo("xzgrep", &["foo", &a_xz, &b_xz]).await;
     assert!(out.status.success());
 
-    // Full paths are used as labels; ensure both files appear.
+    // The labels are the paths as given.
     assert!(out.stdout.contains(&format!("{a_xz}:foo")));
     assert!(out.stdout.contains(&format!("{b_xz}:foo")));
 });
@@ -70,7 +69,7 @@ add_test!(stdin_decompresses_before_grep, async {
     assert!(!out.stdout.contains("\u{fd}7zXZ"));
 });
 
-// Uncompressed stdin still works via xz -cdf passthrough.
+// Uncompressed stdin is searched as is.
 add_test!(stdin_passthrough_uncompressed, async {
     let mut fixture = Fixture::with_file("stdin-anchor.txt", b"anchor");
 
@@ -85,7 +84,7 @@ add_test!(stdin_passthrough_uncompressed, async {
     assert!(out.stdout.contains("hello world"));
 });
 
-// Decompression has no memory usage limit, like the `xz -cdfqQ` that upstream runs.
+// Decompression has no memory usage limit, although `xz-core` has a default one.
 add_test!(decompression_has_no_memory_limit, async {
     const FILE: &str = "big-dict.lzma";
 
@@ -99,9 +98,8 @@ add_test!(decompression_has_no_memory_limit, async {
         .await;
     assert!(compressed.status.success());
     let mut compressed = compressed.stdout_raw;
-    // Declare a 384 MiB dictionary, the smallest size above the 256 MiB default limit of
-    // `xz-core` that the `.lzma` decoder accepts. The decoder needs to allocate
-    // (but not to use) it to decode the data.
+    // A 384 MiB dictionary is the smallest one above the 256 MiB default limit that the
+    // `.lzma` decoder accepts. It is allocated but not used.
     compressed[1..5].copy_from_slice(&(384u32 << 20).to_le_bytes());
     std::fs::write(fixture.path(FILE), &compressed).unwrap();
 

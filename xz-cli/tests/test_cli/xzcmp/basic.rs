@@ -3,7 +3,7 @@ use crate::add_test;
 use crate::common::{generate_random_data, BinaryType, Fixture};
 use crate::MB;
 
-// Test xzcmp exit codes for equal and different contents.
+// Exits with 0 for equal and with 1 for different decompressed contents.
 add_test!(exit_codes_equal_and_different, async {
     const SAME_1: &str = "same1.txt";
     const SAME_2: &str = "same2.txt";
@@ -14,7 +14,6 @@ add_test!(exit_codes_equal_and_different, async {
 
     let mut fixture = Fixture::with_files(&[SAME_1, SAME_2, DIFF], &[same, same, different]);
 
-    // Create .xz files on disk.
     let out = fixture.run_cargo("xz", &[&fixture.path(SAME_1)]).await;
     assert!(out.status.success());
     let out = fixture.run_cargo("xz", &[&fixture.path(SAME_2)]).await;
@@ -33,10 +32,7 @@ add_test!(exit_codes_equal_and_different, async {
     assert!(out.status.code() == Some(1));
 });
 
-// Test xzcmp with a single operand.
-//
-// This tests that xzcmp correctly compares the compressed file to the original file when
-// only a single operand is provided.
+// A single operand is compared to the file without its compression suffix.
 add_test!(single_operand_comparison, async {
     const FILE: &str = "one.txt";
     let contents = b"hello\n";
@@ -76,7 +72,7 @@ add_test!(stdin_decompresses_before_cmp, async {
     assert!(out.status.success());
 });
 
-// Uncompressed stdin must be compared as is, like upstream `xz -cdf`.
+// Uncompressed stdin is compared as is.
 add_test!(stdin_plain_passes_through_to_cmp, async {
     const FILE: &str = "plain.txt";
     let contents = b"hello world\n";
@@ -99,9 +95,8 @@ add_test!(stdin_plain_passes_through_to_cmp, async {
     assert_eq!(out.status.code(), Some(1), "{}", out.stderr);
 });
 
-// Like upstream, cmp reads a compressed file from standard input, and the first of two
-// compressed files from /dev/fd/5, so that it names them `-` and `/dev/fd/5` instead of the
-// paths of temporary files.
+// cmp reads a compressed file from stdin and the first of two compressed files from
+// `/dev/fd/5`, so it names them `-` and `/dev/fd/5` instead of temporary file paths.
 #[cfg(unix)]
 add_test!(decompressed_files_are_named_dash_and_dev_fd, async {
     let mut fixture = Fixture::with_files(&["a", "b"], &[b"a\n", b"b\n"]);
@@ -126,7 +121,7 @@ add_test!(decompressed_files_are_named_dash_and_dev_fd, async {
     }
 });
 
-// The decompressed contents are compared like upstream, with one or both files compressed.
+// The decompressed contents are compared with one or both files compressed.
 add_test!(compares_decompressed_contents, async {
     let mut fixture = Fixture::with_files(&["a", "b"], &[b"a\nb\nc\n", b"a\nX\nc\n"]);
     let (a, b) = (fixture.path("a"), fixture.path("b"));
@@ -143,8 +138,8 @@ add_test!(compares_decompressed_contents, async {
     }
 });
 
-// cmp may exit before it has read all of the decompressed data. Like upstream, where xz is
-// then terminated by SIGPIPE, that is not an error.
+// cmp may exit before reading all of the decompressed data; the broken pipe that `xz` then
+// hits is not an error.
 add_test!(early_exit_of_cmp_is_not_an_error, async {
     let mut first = generate_random_data(4 * MB);
     let mut fixture = Fixture::with_file("dummy", b"");

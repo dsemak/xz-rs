@@ -2,7 +2,7 @@ use super::write_xz;
 use crate::add_test;
 use crate::common::{BinaryType, Fixture, Vector};
 
-// Test that a missing input file yields exit code 2 (upstream `xzdiff` contract).
+// A missing input file yields exit code 2.
 add_test!(missing_operand_yields_exit_2, async {
     const FILE: &str = "present.txt";
     let contents = b"hello\n";
@@ -18,7 +18,7 @@ add_test!(missing_operand_yields_exit_2, async {
     assert!(out.status.code() == Some(2));
 });
 
-// Test that a single operand with an unknown suffix yields exit code 2.
+// A single operand with an unknown suffix yields exit code 2.
 add_test!(single_operand_unknown_suffix_is_error, async {
     const FILE: &str = "I want to vacation.zzz";
     let contents = b"data\n";
@@ -29,8 +29,7 @@ add_test!(single_operand_unknown_suffix_is_error, async {
     assert!(out.status.code() == Some(2));
 });
 
-// Test that, like upstream, an unsupported integrity check is no reason for `xzdiff` to fail:
-// the warning that decompressing reports for it doesn't affect the comparison.
+// An unsupported integrity check doesn't fail the comparison, and no warning is printed.
 add_test!(unsupported_check_does_not_fail_comparison, async {
     const UNSUPPORTED: &str = "unsupported-check.xz";
     const SUPPORTED: &str = "good-1-check-crc32.xz";
@@ -47,8 +46,7 @@ add_test!(unsupported_check_does_not_fail_comparison, async {
     assert!(out.stderr.is_empty(), "{}", out.stderr);
 });
 
-// A name with multibyte characters and no compression suffix is rejected like upstream
-// instead of making xzdiff panic.
+// A multibyte name without a compression suffix is rejected instead of causing a panic.
 add_test!(multibyte_name_without_suffix_is_error, async {
     const FILE: &str = "€€";
     let mut fixture = Fixture::with_file(FILE, b"data\n");
@@ -64,8 +62,8 @@ add_test!(multibyte_name_without_suffix_is_error, async {
     );
 });
 
-// A single operand is compared to the file named like upstream does, with a multibyte name,
-// a suffix preceded by `-` or a `.t*z` suffix.
+// A single operand loses its suffix also after a multibyte name or a `-`, and `.t*z`
+// becomes `.tar`.
 #[cfg(unix)]
 add_test!(single_operand_strips_suffixes, async {
     let mut fixture = Fixture::with_file("dummy", b"");
@@ -85,8 +83,7 @@ add_test!(single_operand_strips_suffixes, async {
     }
 });
 
-// Like upstream, suffixes are case-sensitive: a file whose suffix is in upper case is compared
-// as is.
+// Suffixes are case-sensitive: a file with an upper case suffix is compared as is.
 add_test!(upper_case_suffix_is_not_decompressed, async {
     let mut fixture = Fixture::with_file("plain", b"data\n");
     let plain = fixture.path("plain");
@@ -99,8 +96,8 @@ add_test!(upper_case_suffix_is_not_decompressed, async {
     assert_eq!(out.status.code(), Some(1), "{}", out.stderr);
 });
 
-// Like upstream (`xz -cdf`), a file whose name has a compression suffix but whose data is
-// in an unknown format is compared as is when two files are given.
+// With two operands, a file that has a compression suffix but data in an unknown format is
+// compared as is.
 add_test!(plain_data_with_suffix_is_compared_as_is, async {
     const DATA: &[u8] = b"plain data\n";
     let mut fixture = Fixture::with_files(&["plain.xz", "plain"], &[DATA, DATA]);
@@ -118,8 +115,7 @@ add_test!(plain_data_with_suffix_is_compared_as_is, async {
     }
 });
 
-// Like upstream (`xz -cd`), the single operand must be compressed: data in an unknown format
-// is an error.
+// A single operand must be compressed: data in an unknown format is an error.
 add_test!(single_operand_with_plain_data_is_error, async {
     const DATA: &[u8] = b"plain data\n";
     let mut fixture = Fixture::with_files(&["plain.xz", "plain"], &[DATA, DATA]);
@@ -135,8 +131,8 @@ add_test!(single_operand_with_plain_data_is_error, async {
     );
 });
 
-// Unlike upstream, which compares the first file to empty input then, a second operand `-`
-// stands for the decompressed standard input when the first file is compressed too.
+// A second operand `-` is standard input also when the first file is compressed. Upstream
+// compares the first file to empty input then.
 add_test!(compressed_file_is_compared_to_standard_input, async {
     let mut fixture = Fixture::with_file("dummy", b"");
     let a_xz = fixture.path("a.xz");
@@ -150,10 +146,9 @@ add_test!(compressed_file_is_compared_to_standard_input, async {
     assert!(out.stderr.is_empty(), "{}", out.stderr);
 });
 
-// Like a shell, a diff program that cannot be found is reported with exit status 127, also
-// while files are being decompressed for it. The default `diff` is reported with the name of
-// the tool, and a `DIFF` command by the shell that runs it, which like the shell running the
-// upstream script prefixes its message with the path of the tool (`$0`).
+// A diff program that cannot be found exits with 127, as in a shell, also while files are
+// being decompressed for it. The default `diff` is reported under the tool name, and a `DIFF`
+// command by the shell running it, with the tool path (`$0`) as the prefix.
 add_test!(missing_diff_program_exits_with_127, async {
     let mut fixture = Fixture::with_files(&["a", "b"], &[b"a\n", b"b\n"]);
     let (a, b) = (fixture.path("a"), fixture.path("b"));

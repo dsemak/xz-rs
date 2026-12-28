@@ -2,8 +2,7 @@ use super::write_xz;
 use crate::add_test;
 use crate::common::{find_upstream_binary, BinaryType, Fixture};
 
-/// The names that upstream installs the `xzdiff` script as, with the program each one
-/// compares the files with.
+/// The names `xzdiff` is installed as, with the program each one compares the files with.
 const NAMES: [(&str, &str); 4] = [
     ("xzdiff", "diff"),
     ("lzdiff", "diff"),
@@ -11,7 +10,7 @@ const NAMES: [(&str, &str); 4] = [
     ("lzcmp", "cmp"),
 ];
 
-// Test that `--help` exits successfully and prints usage text.
+// `--help` exits successfully and prints the usage.
 add_test!(help_option_prints_usage, async {
     let mut fixture = Fixture::with_file("dummy.txt", b"dummy");
 
@@ -20,7 +19,7 @@ add_test!(help_option_prints_usage, async {
     assert!(out.stdout.contains("Usage:"));
 });
 
-// Test that `--version` exits successfully.
+// `--version` exits successfully.
 add_test!(version_option_succeeds, async {
     let mut fixture = Fixture::with_file("dummy.txt", b"dummy");
 
@@ -28,9 +27,8 @@ add_test!(version_option_succeeds, async {
     assert!(out.status.success());
 });
 
-// Like upstream, whose `xz` reads its options from `XZ_DEFAULTS` and `XZ_OPT`, they apply to
-// decompression, e.g. a memory usage limit or `--single-stream`, and errors in them are
-// reported by `xz`.
+// Options from `XZ_DEFAULTS` and `XZ_OPT`, e.g. a memory usage limit or `--single-stream`,
+// apply to decompression, and errors in them are reported by `xz`.
 add_test!(xz_options_from_environment_apply, async {
     let mut fixture = Fixture::with_file("a", b"a\n");
     let a = fixture.path("a");
@@ -59,9 +57,9 @@ add_test!(xz_options_from_environment_apply, async {
     }
 });
 
-// Like upstream, which runs `DIFF` with `eval`, the shell parses it, so that it may hold
-// quoted arguments, variable assignments or several commands, and an empty `DIFF` selects
-// `diff`. The messages of GNU diff are translated, hence the C locale.
+// `DIFF` is parsed by the shell, so it may hold quoted arguments, variable assignments or
+// several commands, and an empty `DIFF` selects `diff`. The C locale keeps the messages of
+// GNU diff untranslated.
 #[cfg(unix)]
 add_test!(diff_env_is_run_by_the_shell, async {
     let mut fixture = Fixture::with_file("b", b"a\nX\n");
@@ -93,8 +91,7 @@ add_test!(diff_env_is_run_by_the_shell, async {
     }
 });
 
-// Test that `lzdiff`, which upstream installs as a link to xzdiff, is installed and compares
-// like `diff`.
+// `lzdiff` is installed and compares like `diff`.
 add_test!(lzdiff_compares_like_xzdiff, async {
     let mut fixture = Fixture::with_files(&[], &[]);
     let [a, b] = ["a.xz", "b.xz"].map(|f| fixture.path(f));
@@ -106,8 +103,9 @@ add_test!(lzdiff_compares_like_xzdiff, async {
     assert_eq!(out.stdout, "2c2\n< first\n---\n> second\n");
 });
 
-/// Returns the usage of the program invoked as `name` that compares like `compare`, without
-/// where to report bugs, which only upstream prints.
+/// Returns the usage of the program invoked as `name` that compares like `compare`.
+///
+/// Unlike upstream's, it doesn't end with where to report bugs.
 fn usage(name: &str, compare: &str) -> String {
     format!(
         "Usage: {name} [OPTION]... FILE1 [FILE2]\n\
@@ -118,8 +116,7 @@ Do comparisons like '{compare}' does.  OPTIONs are the same as for '{compare}'.\
     )
 }
 
-// Like upstream, the usage names the program by the name it is invoked with, and with the
-// two spaces after the sentences. Upstream also prints where to report bugs.
+// The usage names the program as invoked and keeps two spaces after sentences.
 add_test!(help_names_invoked_program, async {
     let mut fixture = Fixture::with_files(&[], &[]);
     let env = [("DIFF", ""), ("CMP", "")];
@@ -145,8 +142,8 @@ add_test!(help_names_invoked_program, async {
     }
 });
 
-// Like upstream, the first of `--help` and `--version` is the one that counts, and the
-// version names `xzdiff` or `xzcmp` by how the files are compared.
+// The first of `--help` and `--version` wins, and the version names `xzdiff` or `xzcmp` by
+// how the files are compared.
 add_test!(first_of_help_and_version_wins, async {
     let mut fixture = Fixture::with_files(&[], &[]);
     let env = [("DIFF", ""), ("CMP", "")];
@@ -194,8 +191,8 @@ add_test!(first_of_help_and_version_wins, async {
     }
 });
 
-// Like upstream, whose messages are prefixed with `$0`, the name it is invoked with prefixes
-// the messages, and the hint to run `--help` names it without its directory.
+// Messages are prefixed with the invoked name, and the `--help` hint names it without its
+// directory.
 add_test!(messages_name_invoked_program, async {
     let mut fixture = Fixture::with_file("a.foo", b"a\n");
     let unknown = fixture.path("a.foo");
@@ -219,10 +216,9 @@ add_test!(messages_name_invoked_program, async {
     }
 });
 
-// Like upstream, which is installed as links to one script, the name it is invoked with
-// selects how the files are compared, whichever of our binaries runs: like `cmp` if the name
-// contains `cmp` and like `diff` otherwise. The messages are prefixed with `argv[0]` as it
-// is given, while the shell running the upstream script takes `$0` from the link.
+// Whichever of the binaries runs, the invoked name selects the comparison: like `cmp` if it
+// contains `cmp`, like `diff` otherwise. Messages are prefixed with `argv[0]` as given, while
+// the shell running the upstream script takes `$0` from the link path.
 #[cfg(unix)]
 add_test!(invoked_name_selects_cmp_or_diff, async {
     use crate::common::LinkKind;
@@ -239,8 +235,7 @@ add_test!(invoked_name_selects_cmp_or_diff, async {
         ("lzcmp", "xzdiff", "xzdiff", false),
         ("lzdiff", "my-cmp", "my-cmp", true),
     ] {
-        // The path of the link is unknown, so only the end of the messages of upstream is
-        // checked.
+        // Upstream's prefix holds the link path, so only the end of its message is checked.
         let mut runs = vec![(BinaryType::cargo(binary), argv0.to_owned(), true)];
         if find_upstream_binary("xzdiff").is_some() {
             runs.push((BinaryType::system("xzdiff"), format!("/{link}"), false));

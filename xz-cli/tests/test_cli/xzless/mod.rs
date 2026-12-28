@@ -4,12 +4,12 @@ mod edge_cases;
 
 use crate::common::{path_with_first, xz_dir, BinaryType, Fixture, Output};
 
-/// The environment variables of `less` that could change what it shows, which the tests set
-/// to nothing, which `less` takes for unset.
+/// Environment variables that could change what `less` shows. The tests set them empty, which
+/// `less` treats as unset.
 const LESS_ENV_VARS: [(&str, &str); 3] = [("LESS", ""), ("LESSKEY", ""), ("LESSSECURE", "")];
 
-/// Runs our `xzless` with `args` and `stdin` like upstream does with `xzless`, with our `xz`
-/// first in `PATH` (see [`xz_dir`]).
+/// Runs our `xzless` with `args` and `stdin`, compared with upstream when it is installed, and
+/// with our `xz` first in `PATH` (see [`xz_dir`]).
 ///
 /// The tests that use it need `less`, whose output is the input as it is when standard
 /// output is not a terminal. Returns `None` if `less` is not installed.

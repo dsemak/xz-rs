@@ -2,7 +2,7 @@ use super::write_xz;
 use crate::add_test;
 use crate::common::Fixture;
 
-// Test that `--help` exits successfully and prints usage text.
+// `--help` exits successfully and prints the usage.
 add_test!(help_option_prints_usage, async {
     let mut fixture = Fixture::with_file("dummy.txt", b"dummy");
 
@@ -11,7 +11,7 @@ add_test!(help_option_prints_usage, async {
     assert!(out.stdout.contains("Usage:"));
 });
 
-// Test that `--version` exits successfully.
+// `--version` exits successfully.
 add_test!(version_option_succeeds, async {
     let mut fixture = Fixture::with_file("dummy.txt", b"dummy");
 
@@ -19,9 +19,8 @@ add_test!(version_option_succeeds, async {
     assert!(out.status.success());
 });
 
-// Like upstream, whose `xz` reads its options from `XZ_DEFAULTS` and `XZ_OPT`, they apply to
-// decompression, e.g. a memory usage limit or `--single-stream`, and errors in them are
-// reported by `xz`.
+// Options from `XZ_DEFAULTS` and `XZ_OPT`, e.g. a memory usage limit or `--single-stream`,
+// apply to decompression, and errors in them are reported by `xz`.
 add_test!(xz_options_from_environment_apply, async {
     let mut fixture = Fixture::with_file("a", b"a\n");
     let a = fixture.path("a");
@@ -50,9 +49,8 @@ add_test!(xz_options_from_environment_apply, async {
     }
 });
 
-// Like upstream, which runs `CMP` with `eval`, the shell parses it, so that it may hold
-// quoted arguments, variable assignments or several commands, and an empty `CMP` selects
-// `cmp`.
+// `CMP` is parsed by the shell, so it may hold quoted arguments, variable assignments or
+// several commands, and an empty `CMP` selects `cmp`.
 #[cfg(unix)]
 add_test!(cmp_env_is_run_by_the_shell, async {
     let mut fixture = Fixture::with_file("b", b"a\nX\n");
@@ -60,9 +58,8 @@ add_test!(cmp_env_is_run_by_the_shell, async {
     let a_xz = fixture.path("a.xz");
     write_xz(&mut fixture, &a_xz, b"a\nb\n").await;
 
-    // The messages of `cmp` differ between implementations and GNU cmp translates them, so
-    // they are printed in the C locale and only output that doesn't depend on the
-    // implementation is checked here, while all output is compared with upstream.
+    // The messages of `cmp` vary between implementations, so only portable output is checked
+    // exactly; the comparison with upstream covers the rest.
     for (command, code, expected) in [
         ("LC_ALL=C cmp -s", 1, Some("")),
         ("quiet=-s; cmp \"$quiet\"", 1, Some("")),
@@ -86,8 +83,7 @@ add_test!(cmp_env_is_run_by_the_shell, async {
     }
 });
 
-// Test that `lzcmp`, which upstream installs as a link to xzdiff that compares like xzcmp
-// when invoked by that name, is installed and compares like `cmp`.
+// `lzcmp` is installed and compares like `cmp`.
 add_test!(lzcmp_compares_like_xzcmp, async {
     let mut fixture = Fixture::with_files(&[], &[]);
     let [a, b] = ["a.xz", "b.xz"].map(|f| fixture.path(f));

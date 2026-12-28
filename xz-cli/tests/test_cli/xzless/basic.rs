@@ -6,7 +6,7 @@ use super::{run_xzless, run_xzless_with_env};
 use crate::add_test;
 use crate::common::{path_with_first, xz_dir, BinaryType, Fixture};
 
-// Test that xzless shows decompressed content for .xz files.
+// xzless shows the decompressed contents of `.xz` files.
 add_test!(shows_decompressed_content, async {
     const FILE: &str = "file.txt";
     let contents = b"line one\nline two\n";
@@ -25,9 +25,8 @@ add_test!(shows_decompressed_content, async {
     assert!(out.stdout_raw == contents);
 });
 
-// Like upstream, which has `less` run `xz --format=auto -cdfqQ` on each file, compressed data
-// is recognized by its contents rather than by the suffix of the file name, and data in
-// another format is shown as it is.
+// Compressed data is recognized by its contents rather than by the file name suffix, and data
+// in another format is shown as it is.
 add_test!(compressed_data_is_recognized_by_contents, async {
     let mut fixture = Fixture::with_file("a", b"hello\n");
     let out = fixture.run_cargo("xz", &["-k", &fixture.path("a")]).await;
@@ -37,7 +36,7 @@ add_test!(compressed_data_is_recognized_by_contents, async {
         .run_with_stdin_raw(BinaryType::cargo("xz"), &["-c", "-Flzma"], b"lzma\n")
         .await;
     assert!(lzma.status.success(), "{}", lzma.stderr);
-    // Data that looks like gzip, which upstream leaves to `less` to show as it is.
+    // Data that looks like gzip, which `xz` leaves for `less` to show as it is.
     let gzip_like = b"\x1f\x8b\x08\x00not really gzip\n";
     for (name, contents) in [
         ("noext", &compressed[..]),
@@ -65,8 +64,8 @@ add_test!(compressed_data_is_recognized_by_contents, async {
     assert_eq!(out.stderr, "");
 });
 
-// Like upstream, which always runs `less`, `PAGER` doesn't select the pager, and `LESSOPEN`
-// is replaced by the input preprocessor that decompresses the files.
+// `PAGER` doesn't select the pager, which is always `less`, and `LESSOPEN` is replaced by the
+// input preprocessor that decompresses the files.
 add_test!(pager_and_input_preprocessor_cannot_be_changed, async {
     let mut fixture = Fixture::with_file("a.txt", b"hello\n");
     let out = fixture.run_cargo("xz", &[&fixture.path("a.txt")]).await;
@@ -101,7 +100,7 @@ add_test!(stdin_decompresses_before_pager, async {
     assert_eq!(out.stdout_raw.as_slice(), contents);
 });
 
-// Uncompressed stdin must reach the pager unchanged, like upstream `xz -cdf`.
+// Uncompressed stdin reaches the pager unchanged.
 add_test!(stdin_plain_passes_through_to_pager, async {
     let mut fixture = Fixture::with_file("stdin-anchor.txt", b"anchor");
     let contents = b"line one\nline two\n";
@@ -114,8 +113,8 @@ add_test!(stdin_plain_passes_through_to_pager, async {
     assert_eq!(out.stdout_raw.as_slice(), contents);
 });
 
-// Like upstream, where `less` reads the output of the input preprocessor through a pipe, the
-// data is shown as it is decompressed, before the end of the input.
+// `less` reads the input preprocessor through a pipe, so data is shown as it is decompressed,
+// before the end of the input.
 add_test!(input_is_shown_as_it_is_decompressed, async {
     if which::which("less").is_err() {
         return;
@@ -129,8 +128,7 @@ add_test!(input_is_shown_as_it_is_decompressed, async {
         .spawn()
         .unwrap();
 
-    // Enough data to pass through the buffers of `xz` and `less`, while standard input is
-    // kept open.
+    // Enough data to get through the buffers of `xz` and `less` while stdin stays open.
     let data = "y\n".repeat(512 * 1024);
     let mut stdin = child.stdin.take().unwrap();
     let writer = tokio::spawn(async move {
