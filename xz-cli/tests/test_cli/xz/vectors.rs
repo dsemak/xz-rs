@@ -483,7 +483,9 @@ add_test!(unsupported_check_warning_print_failure_is_an_error, async {
     let stderr_path = fixture.path("stderr");
     std::fs::write(&stderr_path, [0; 2048]).unwrap();
     let xz = BinaryType::cargo("xz").get_path();
-    let script = "err=$1; shift; trap '' XFSZ; ulimit -f 1; exec \"$0\" -dk \"$@\" 2>>\"$err\"";
+    // A coverage profile would be cut off by the limit, so it is discarded.
+    let script = "err=$1; shift; trap '' XFSZ; ulimit -f 1; export LLVM_PROFILE_FILE=/dev/null; \
+                  exec \"$0\" -dk \"$@\" 2>>\"$err\"";
 
     for no_warn in [None, Some("-Q")] {
         let mut args = vec!["-c", script, &xz, &stderr_path];
