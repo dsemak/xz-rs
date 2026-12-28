@@ -22,7 +22,7 @@ add_test!(version_option_succeeds, async {
 // Like upstream, whose `xz` reads its options from `XZ_DEFAULTS` and `XZ_OPT`, they apply to
 // decompression, e.g. a memory usage limit or `--single-stream`, and errors in them are
 // reported by `xz`.
-add_test!(xz_options_from_environment_apply_like_upstream, async {
+add_test!(xz_options_from_environment_apply, async {
     let mut fixture = Fixture::with_file("a", b"a\n");
     let a = fixture.path("a");
     let (a_xz, aa_xz) = (fixture.path("a.xz"), fixture.path("aa.xz"));
@@ -54,7 +54,7 @@ add_test!(xz_options_from_environment_apply_like_upstream, async {
 // quoted arguments, variable assignments or several commands, and an empty `CMP` selects
 // `cmp`.
 #[cfg(unix)]
-add_test!(cmp_env_is_run_by_the_shell_like_upstream, async {
+add_test!(cmp_env_is_run_by_the_shell, async {
     let mut fixture = Fixture::with_file("b", b"a\nX\n");
     let b = fixture.path("b");
     let a_xz = fixture.path("a.xz");

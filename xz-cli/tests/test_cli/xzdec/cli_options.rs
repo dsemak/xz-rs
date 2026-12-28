@@ -148,7 +148,7 @@ add_test!(memory_limited_compression, async {
 
 // Test that, like upstream, `-h` and `-V` print the same texts as their long options, which
 // may be abbreviated, and that the first of them wins without parsing the rest.
-add_test!(help_and_version_like_upstream, async {
+add_test!(help_and_version_first_one_wins, async {
     let mut fixture = Fixture::with_files(&[], &[]);
 
     for args in [
@@ -178,7 +178,7 @@ add_test!(help_and_version_like_upstream, async {
 
 // Test that, like upstream, the options of xz that xzdec lacks, including the memory usage
 // limit, and arguments of options are reported like `getopt_long()` does, even after `-qq`.
-add_test!(invalid_options_like_upstream, async {
+add_test!(invalid_options_are_reported_like_getopt, async {
     let mut fixture = fixture_with_xz_file().await;
     let a = fixture.compressed_path("a");
 
@@ -232,7 +232,7 @@ add_test!(invalid_options_like_upstream, async {
 
 // Test that, like upstream, the BSD C library calls an unknown short option illegal rather
 // than invalid if `POSIXLY_CORRECT` is set, and words the other messages the same.
-add_test!(invalid_options_posixly_correct_like_upstream, async {
+add_test!(invalid_options_with_posixly_correct, async {
     let mut fixture = fixture_with_xz_file().await;
 
     for (args, bsd, gnu) in [
@@ -314,7 +314,7 @@ add_test!(long_options_in_short_option_clusters, async {
 
 // Test that, like upstream, the options end at `--`, or at the first file if
 // `POSIXLY_CORRECT` is set, so that the files are decompressed until one can't be opened.
-add_test!(options_end_like_upstream, async {
+add_test!(options_end_at_double_dash_or_first_file, async {
     let mut fixture = fixture_with_xz_file().await;
     let a = fixture.compressed_path("a");
 
@@ -340,7 +340,7 @@ add_test!(options_end_like_upstream, async {
 
 // Test that, like upstream, a file with an empty name fails to be opened instead of being
 // skipped like with xz.
-add_test!(empty_filename_like_upstream, async {
+add_test!(empty_filename_fails_to_open, async {
     let mut fixture = fixture_with_xz_file().await;
     let a = fixture.compressed_path("a");
 

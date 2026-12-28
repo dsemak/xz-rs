@@ -116,7 +116,7 @@ add_test!(different_compression_levels, async {
 });
 
 // `xzcat -T4` should still decode normal `.xz` inputs in auto mode.
-add_test!(threaded_auto_decompression_does_not_fail, async {
+add_test!(threaded_decompression_succeeds, async {
     const FILE_NAME: &str = "threaded_auto_decode.txt";
     let data = generate_random_data(KB);
     let mut fixture = Fixture::with_file(FILE_NAME, &data);
@@ -210,7 +210,7 @@ add_test!(combined_options, async {
 // Test that memory usage limits and numbers of threads are parsed like upstream, including
 // percentages and `max`, that the last of options given more than once wins, and that
 // invalid values are reported like upstream, the first invalid one on the command line.
-add_test!(limits_are_parsed_like_upstream, async {
+add_test!(memory_limits_and_threads_are_parsed, async {
     let data = generated_text();
     let mut fixture = Fixture::with_file("input", b"");
     let compressed = fixture

@@ -169,7 +169,7 @@ add_test!(options_after_operands, async {
 // Like upstream, whose `xz` reads its options from `XZ_DEFAULTS` and `XZ_OPT`, they apply to
 // decompression, e.g. a memory usage limit or `--single-stream`, and errors in them are
 // reported by `xz`.
-add_test!(xz_options_from_environment_apply_like_upstream, async {
+add_test!(xz_options_from_environment_apply, async {
     let (mut fixture, _, xz) = sample_fixture().await;
     let stream = std::fs::read(&xz).unwrap();
     let concatenated = fixture.path("concatenated.xz");
@@ -193,7 +193,7 @@ add_test!(xz_options_from_environment_apply_like_upstream, async {
 // Like upstream, which runs `GREP` with `eval`, the shell parses it, so that it may hold
 // quoted arguments, variable assignments or several commands.
 #[cfg(unix)]
-add_test!(grep_env_is_run_by_the_shell_like_upstream, async {
+add_test!(grep_env_is_run_by_the_shell, async {
     let (mut fixture, _, xz) = sample_fixture().await;
 
     for (grep, stdout) in [
@@ -274,7 +274,7 @@ add_test!(grep_without_label_support_gets_prefixed_output, async {
 
 // Test that the names that upstream installs as links to xzgrep are installed, and that
 // like upstream, they select the `grep` program by the name they are invoked with.
-add_test!(installed_aliases_select_grep_like_upstream, async {
+add_test!(installed_aliases_select_grep_by_name, async {
     let mut fixture = Fixture::with_file("a.txt", b"abc\na.c\naxc\nfoo|bar\nbar\n");
     let a = fixture.path("a.txt");
     let out = fixture.run_cargo("xz", &["-k", &a]).await;

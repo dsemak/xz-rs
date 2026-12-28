@@ -186,7 +186,7 @@ add_test!(no_adjust_fails_if_limit_is_too_low, async {
 
 // Test that memory usage limits and numbers of threads are parsed like upstream, including
 // percentages and `max`, and that invalid values are reported like upstream.
-add_test!(limits_are_parsed_like_upstream, async {
+add_test!(memory_limits_and_threads_are_parsed, async {
     let data = generated_text();
     let mut fixture = Fixture::with_file("input", b"");
 

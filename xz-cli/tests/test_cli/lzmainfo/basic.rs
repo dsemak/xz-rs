@@ -11,7 +11,7 @@ fn header(props: u8, dict_size: u32, size: u64) -> Vec<u8> {
 
 // Test that, like upstream, lzmainfo shows the information stored in the headers of `.lzma`
 // files, surrounded by empty lines and each one after the name of its file.
-add_test!(shows_header_of_files_like_upstream, async {
+add_test!(shows_header_of_files, async {
     let mut fixture = Fixture::with_files(
         &["default.lzma", "known.lzma", "zero.lzma", "large.lzma"],
         &[
@@ -69,7 +69,7 @@ add_test!(shows_header_of_files_like_upstream, async {
 // Test that, like upstream, lzmainfo shows the information of standard input without its name
 // and, without file arguments, without empty lines, and reads the next header from where the
 // previous one ended when standard input is given more than once.
-add_test!(shows_header_of_stdin_like_upstream, async {
+add_test!(shows_header_of_stdin, async {
     let mut fixture = Fixture::with_file("a.lzma", &header(0x5d, 1 << 20, 12));
     let a = fixture.path("a.lzma");
     let stdin = [header(0x5d, 1 << 23, u64::MAX), header(0, 1 << 24, 0)].concat();
@@ -118,7 +118,7 @@ add_test!(shows_header_of_stdin_like_upstream, async {
 
 // Test that, like upstream, lzmainfo reports the files whose header it can't show and goes
 // on with the next ones, exiting with status 1.
-add_test!(reports_errors_like_upstream, async {
+add_test!(reports_errors_and_continues, async {
     let mut fixture = Fixture::with_files(
         &["small.lzma", "props.lzma", "lclp.lzma", "a.lzma"],
         &[
@@ -186,7 +186,7 @@ add_test!(reports_errors_like_upstream, async {
 // Test that, like upstream, the non-printable characters of file names are masked both in the
 // output and in the error messages.
 #[cfg(unix)]
-add_test!(masks_file_names_like_upstream, async {
+add_test!(masks_non_printable_file_names, async {
     let mut fixture = Fixture::with_files(
         &["a\nb.lzma", "c\u{1b}d.lzma"],
         &[&header(0x5d, 1 << 23, u64::MAX), b"abc"],
@@ -213,7 +213,7 @@ add_test!(masks_file_names_like_upstream, async {
 // messages are written between such blocks when both go to the same file.
 #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
 #[test]
-fn output_is_written_in_blocks_like_upstream() {
+fn output_is_written_in_blocks() {
     use std::os::unix::fs::MetadataExt;
 
     let fixture = Fixture::with_file("a.lzma", &header(0x5d, 1 << 23, u64::MAX));

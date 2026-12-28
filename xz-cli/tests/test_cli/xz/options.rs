@@ -662,7 +662,7 @@ add_test!(robot_version_is_at_least_reference_release, async {
 
 // Test that `--help` and `--long-help` show the options like upstream, under the name of
 // the program, up to the addresses of upstream that follow them.
-add_test!(help_is_like_upstream, async {
+add_test!(help_lists_options_under_program_name, async {
     let mut fixture = fixture().await;
     for (program, option) in [("xz", "--help"), ("unxz", "-H"), ("lzcat", "--long-help")] {
         let output = fixture

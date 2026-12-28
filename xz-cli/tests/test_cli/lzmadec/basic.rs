@@ -16,7 +16,7 @@ async fn fixture_with_lzma_file(data: &[u8]) -> Fixture {
 
 // Test that, like upstream, lzmadec decompresses `.lzma` files and standard input to
 // standard output.
-add_test!(decompresses_lzma_like_upstream, async {
+add_test!(decompresses_files_and_stdin_to_stdout, async {
     let data = generate_random_data(64 * KB);
     let mut fixture = fixture_with_lzma_file(&data).await;
     let lzma = fixture.lzma_path("a");

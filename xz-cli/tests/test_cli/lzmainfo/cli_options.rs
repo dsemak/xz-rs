@@ -37,7 +37,7 @@ add_test!(help_and_version, async {
 
 // Test that, like upstream, invalid options are reported like `getopt_long()` does, without
 // showing any file.
-add_test!(invalid_options_like_upstream, async {
+add_test!(invalid_options_are_reported, async {
     let mut fixture = Fixture::with_files(&[], &[]);
 
     for args in [
@@ -58,7 +58,7 @@ add_test!(invalid_options_like_upstream, async {
 
 // Test that, like upstream, the BSD C library calls an unknown short option illegal rather
 // than invalid if `POSIXLY_CORRECT` is set, even to an empty value.
-add_test!(invalid_options_posixly_correct_like_upstream, async {
+add_test!(invalid_options_with_posixly_correct, async {
     let mut fixture = Fixture::with_files(&[], &[]);
 
     for value in ["1", ""] {
@@ -83,7 +83,7 @@ add_test!(invalid_options_posixly_correct_like_upstream, async {
 
 // Test that, like upstream, the options end at the first file name if `POSIXLY_CORRECT` is
 // set, and at `--` otherwise.
-add_test!(options_end_like_upstream, async {
+add_test!(options_end_at_first_file_or_double_dash, async {
     let mut fixture = Fixture::with_files(&[], &[]);
     let nope = fixture.path("nope");
 

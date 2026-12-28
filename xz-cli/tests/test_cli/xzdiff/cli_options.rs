@@ -31,7 +31,7 @@ add_test!(version_option_succeeds, async {
 // Like upstream, whose `xz` reads its options from `XZ_DEFAULTS` and `XZ_OPT`, they apply to
 // decompression, e.g. a memory usage limit or `--single-stream`, and errors in them are
 // reported by `xz`.
-add_test!(xz_options_from_environment_apply_like_upstream, async {
+add_test!(xz_options_from_environment_apply, async {
     let mut fixture = Fixture::with_file("a", b"a\n");
     let a = fixture.path("a");
     let (a_xz, aa_xz) = (fixture.path("a.xz"), fixture.path("aa.xz"));
@@ -63,7 +63,7 @@ add_test!(xz_options_from_environment_apply_like_upstream, async {
 // quoted arguments, variable assignments or several commands, and an empty `DIFF` selects
 // `diff`. The messages of GNU diff are translated, hence the C locale.
 #[cfg(unix)]
-add_test!(diff_env_is_run_by_the_shell_like_upstream, async {
+add_test!(diff_env_is_run_by_the_shell, async {
     let mut fixture = Fixture::with_file("b", b"a\nX\n");
     let b = fixture.path("b");
     let a_xz = fixture.path("a.xz");
@@ -120,7 +120,7 @@ Do comparisons like '{compare}' does.  OPTIONs are the same as for '{compare}'.\
 
 // Like upstream, the usage names the program by the name it is invoked with, and with the
 // two spaces after the sentences. Upstream also prints where to report bugs.
-add_test!(help_names_invoked_program_like_upstream, async {
+add_test!(help_names_invoked_program, async {
     let mut fixture = Fixture::with_files(&[], &[]);
     let env = [("DIFF", ""), ("CMP", "")];
 
@@ -147,7 +147,7 @@ add_test!(help_names_invoked_program_like_upstream, async {
 
 // Like upstream, the first of `--help` and `--version` is the one that counts, and the
 // version names `xzdiff` or `xzcmp` by how the files are compared.
-add_test!(first_of_help_and_version_wins_like_upstream, async {
+add_test!(first_of_help_and_version_wins, async {
     let mut fixture = Fixture::with_files(&[], &[]);
     let env = [("DIFF", ""), ("CMP", "")];
 
@@ -196,7 +196,7 @@ add_test!(first_of_help_and_version_wins_like_upstream, async {
 
 // Like upstream, whose messages are prefixed with `$0`, the name it is invoked with prefixes
 // the messages, and the hint to run `--help` names it without its directory.
-add_test!(messages_name_invoked_program_like_upstream, async {
+add_test!(messages_name_invoked_program, async {
     let mut fixture = Fixture::with_file("a.foo", b"a\n");
     let unknown = fixture.path("a.foo");
 
@@ -224,7 +224,7 @@ add_test!(messages_name_invoked_program_like_upstream, async {
 // contains `cmp` and like `diff` otherwise. The messages are prefixed with `argv[0]` as it
 // is given, while the shell running the upstream script takes `$0` from the link.
 #[cfg(unix)]
-add_test!(invoked_name_selects_cmp_or_diff_like_upstream, async {
+add_test!(invoked_name_selects_cmp_or_diff, async {
     use crate::common::LinkKind;
 
     let mut fixture = Fixture::with_files(&["p", "q"], &[b"x\n", b"y\n"]);

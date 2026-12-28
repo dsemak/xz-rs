@@ -82,7 +82,7 @@ add_test!(stdin_plain_passes_through_to_diff, async {
 // compressed files from /dev/fd/5, so that it names them `-` and `/dev/fd/5` instead of the
 // paths of temporary files.
 #[cfg(unix)]
-add_test!(decompressed_files_are_named_like_upstream, async {
+add_test!(decompressed_files_are_named_dash_and_dev_fd, async {
     let mut fixture = Fixture::with_files(&["a", "b"], &[b"a\n", b"b\n"]);
     let (a, b) = (fixture.path("a"), fixture.path("b"));
     let (a_xz, b_xz) = (fixture.path("a.xz"), fixture.path("b.xz"));
@@ -106,7 +106,7 @@ add_test!(decompressed_files_are_named_like_upstream, async {
 });
 
 // The decompressed contents are compared like upstream, with one or both files compressed.
-add_test!(compares_decompressed_contents_like_upstream, async {
+add_test!(compares_decompressed_contents, async {
     let mut fixture = Fixture::with_files(&["a", "b"], &[b"a\nb\nc\n", b"a\nX\nc\n"]);
     let (a, b) = (fixture.path("a"), fixture.path("b"));
     let (a_xz, b_xz) = (fixture.path("a.xz"), fixture.path("b.xz"));

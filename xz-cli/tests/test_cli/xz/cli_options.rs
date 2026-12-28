@@ -1040,7 +1040,7 @@ add_test!(custom_suffix_already_present, async {
 // Test that output file names are derived from input file names like upstream: `.txz` and
 // `.tlz` become `.tar`, `.lz` is recognized, `--suffix` is used as it is and in addition to
 // the built-in suffixes, and suffixes are compared case-sensitively.
-add_test!(suffixes_like_upstream, async {
+add_test!(output_name_is_derived_from_suffix, async {
     /// Expected outcome of a case.
     enum Outcome {
         /// The input is replaced with the file of this name.

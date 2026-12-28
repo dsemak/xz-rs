@@ -118,7 +118,7 @@ add_test!(custom_suffix_without_dot, async {
 // Test that memory usage limits and numbers of threads are parsed like upstream, including
 // percentages and `max`, that the last of options given more than once wins, and that
 // invalid values are reported like upstream, the first invalid one on the command line.
-add_test!(limits_are_parsed_like_upstream, async {
+add_test!(memory_limits_and_threads_are_parsed, async {
     let data = generated_text();
     let mut fixture = Fixture::with_file("input", b"");
     let compressed = fixture

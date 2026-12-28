@@ -148,7 +148,7 @@ add_test!(uncompressed_files_and_directories_match_upstream, async {
 });
 
 // Files in formats that xz doesn't support are decompressed with their own tools.
-add_test!(gzip_files_use_gzip_like_upstream, async {
+add_test!(gzip_files_are_decompressed_with_gzip, async {
     let (mut fixture, plain, xz) = sample_fixture().await;
     let Some(out) = fixture.run_system("gzip", &["-k", &plain]).await else {
         return;

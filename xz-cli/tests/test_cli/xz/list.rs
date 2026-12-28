@@ -628,24 +628,21 @@ add_test!(list_fails_when_totals_overflow, async {
 
 // Like upstream since 5.8.4, listing the upstream test file whose Index claims a third of
 // the 64-bit range three times is an error rather than showing totals that wrapped around.
-add_test!(
-    list_fails_when_totals_of_upstream_test_file_overflow,
-    async {
-        let name = "bad-1-index-huge-uncomp.xz";
-        let mut fixture = fixture_with(&[name]);
+add_test!(list_fails_when_huge_index_totals_overflow, async {
+    let name = "bad-1-index-huge-uncomp.xz";
+    let mut fixture = fixture_with(&[name]);
 
-        let (code, stdout, stderr) =
-            run_list(&mut fixture, &["--robot", "-l"], &[name, name, name]).await;
-        assert_eq!(code, Some(1));
-        assert_eq!(
-            stderr,
-            "xz: Error: The total compressed or uncompressed size of the files is too large\n"
-        );
-        let file = "name\tbad-1-index-huge-uncomp.xz\n\
+    let (code, stdout, stderr) =
+        run_list(&mut fixture, &["--robot", "-l"], &[name, name, name]).await;
+    assert_eq!(code, Some(1));
+    assert_eq!(
+        stderr,
+        "xz: Error: The total compressed or uncompressed size of the files is too large\n"
+    );
+    let file = "name\tbad-1-index-huge-uncomp.xz\n\
                 file\t1\t1\t72\t6148914691236517206\t0.000\tNone\t0\n";
-        assert_eq!(stdout, file.repeat(3));
-    }
-);
+    assert_eq!(stdout, file.repeat(3));
+});
 
 // Like upstream, the memory usage limit applies to the Indexes of all Streams together, so
 // a file of many Streams can need more memory than the limit although each of its Indexes

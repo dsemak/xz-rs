@@ -345,7 +345,7 @@ add_test!(dash_reads_stdin_in_middle, async {
 
 // Test that unrecognized standard input is reported like upstream xzdec: input too short
 // to hold an `.xz` stream header as truncated, longer input as in an unknown format.
-add_test!(unrecognized_stdin_like_upstream, async {
+add_test!(unrecognized_stdin_is_truncated_or_unknown_format, async {
     let mut fixture = Fixture::with_files(&[], &[]);
 
     for input in [b"".as_slice(), b"data", b"\xfd7zXZ", b"data0123456"] {
@@ -424,7 +424,7 @@ add_test!(stops_at_first_error, async {
 
 // Test that, like upstream, xzdec reports corrupt data as "File is corrupt", both in the
 // headers and in the compressed data.
-add_test!(corrupt_data_like_upstream, async {
+add_test!(corrupt_data_is_reported_as_corrupt, async {
     let data = generate_random_data(64 * 1024);
     let mut fixture = fixture_with_xz_files(&data).await;
     let compressed = std::fs::read(fixture.path("a.xz")).unwrap();
@@ -447,7 +447,7 @@ add_test!(corrupt_data_like_upstream, async {
 
 // Test that, like upstream, xzdec reports unsupported options in the headers as
 // "Unsupported compression options".
-add_test!(unsupported_options_like_upstream, async {
+add_test!(unsupported_header_options_are_reported, async {
     for name in [
         "unsupported-block_header.xz",
         "unsupported-filter_flags-1.xz",

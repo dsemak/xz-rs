@@ -67,7 +67,7 @@ add_test!(multibyte_name_without_suffix_is_error, async {
 // A single operand is compared to the file named like upstream does, with a multibyte name,
 // a suffix preceded by `-` or a `.t*z` suffix.
 #[cfg(unix)]
-add_test!(single_operand_strips_suffixes_like_upstream, async {
+add_test!(single_operand_strips_suffixes, async {
     let mut fixture = Fixture::with_file("dummy", b"");
     for (name, expected) in [("€€.xz", "€€"), ("foo-xz", "foo"), ("foo.txz", "foo.tar")] {
         let path = fixture.path(name);

@@ -248,7 +248,7 @@ add_test!(raw_format_uses_filter_chains_and_presets, async {
 });
 
 // Test that invalid filter options and filter chains are reported like upstream.
-add_test!(filter_errors_like_upstream, async {
+add_test!(invalid_filter_options_are_reported, async {
     let cases: &[(&[&str], &str)] = &[
         (
             &["--lzma2=foo"],
@@ -327,7 +327,7 @@ add_test!(filter_errors_like_upstream, async {
 
 // Test that `--filters-help` lists the filters like upstream, without the introduction if
 // `--robot` is given before it, and that filter options before it are checked.
-add_test!(filters_help_like_upstream, async {
+add_test!(filters_help_lists_filters, async {
     let mut fixture = Fixture::with_file("unused", b"");
 
     let output = fixture

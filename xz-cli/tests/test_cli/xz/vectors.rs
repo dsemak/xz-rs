@@ -228,7 +228,7 @@ add_test!(bad_xz_vectors_are_rejected, async {
 
 // The Indexes of the test files added in XZ Utils 5.8.4 are rejected like upstream, after
 // the data before them has been written, whether decompressing, testing or listing.
-add_test!(bad_index_vectors_are_rejected_like_upstream, async {
+add_test!(bad_index_vectors_are_rejected, async {
     let cases: [(&str, &[&str], &str); 5] = [
         ("bad-0-index-1.xz", &["-dc"], ""),
         ("bad-0-index-1.xz", &["-t"], ""),
