@@ -100,10 +100,8 @@
 //! ```rust
 //! use std::num::NonZeroU64;
 //!
-//! use lzma_safe::encoder::options::{Compression, IntegrityCheck};
-//!
 //! use xz_pipeline::{
-//!     options::CompressionOptions,
+//!     options::{Compression, CompressionOptions, IntegrityCheck},
 //!     Threading,
 //! };
 //!

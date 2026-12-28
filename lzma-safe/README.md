@@ -1,26 +1,30 @@
 # lzma-safe
 
-Safe, high-level bindings to the [`liblzma`](https://tukaani.org/xz/) encoder and decoder used by XZ Utils.
-The crate wraps the raw C API in resource-owning Rust types, providing idiomatic streaming compression and
-decompression without sprinkling `unsafe` throughout your codebase.
+Safe Rust bindings to liblzma, the compression library of [XZ Utils](https://tukaani.org/xz/)
+([official repository](https://github.com/tukaani-project/xz)). You get liblzma's streaming
+encoders and decoders as ordinary Rust types that clean up after themselves and return `Result`.
 
-## Features
+You feed it buffers and it hands buffers back, which gives you full control but takes some care.
+If you just want to compress a file or a stream, [`xz-pipeline`](https://crates.io/crates/xz-pipeline) is easier.
 
-- RAII management of `lzma_stream` and allocator state
-- Streaming encoder/decoder with detailed error mapping
-- Presets, multi-threaded mode, and custom filter chains
-- Optional custom memory allocators via a small trait
-- Works with XZ containers as well as legacy `.lzma` streams
+It covers:
 
-## Installation
+- `.xz` compression and decompression, with one or many threads
+- the older `.lzma` format, raw streams, and reading `.lz`
+- presets, custom filter chains and memory limits
+- reading the index of an `.xz` file
+- custom allocators
+
+## Adding it
 
 ```toml
 [dependencies]
 lzma-safe = "0.1"
 ```
 
-liblzma 5.8.5 is compiled from the sources bundled with the [`liblzma-sys`](https://crates.io/crates/liblzma-sys)
-crate and linked statically, so only a C compiler is needed.
+There's no need to install liblzma, only a C compiler. The
+[`liblzma-sys`](https://crates.io/crates/liblzma-sys) crate brings the XZ Utils 5.8.5 sources with it,
+and they're compiled and linked statically.
 
 ## Quick start
 
@@ -46,16 +50,20 @@ fn roundtrip(data: &[u8]) -> Result<Vec<u8>, lzma_safe::Error> {
 }
 ```
 
-## Customisation
+The output buffer above is big enough for a small input. For real data, call `process` in a loop
+and keep going while it still has output for you.
 
-- `Stream::multithreaded_encoder`/`Stream::mt_decoder` enable multi-threaded compression when the linked
-  liblzma supports it.
-- Configure presets, filter chains, and integrity checks through `encoder::options`.
-- Fine-tune decoder behaviour and memory limits via `decoder::options`.
-- Implement `stream::Allocator` (an `unsafe` trait: allocations must follow the `malloc`/`free` contract)
-  and pass it to `Stream::with_allocator` to track or customise allocations.
+## Going further
+
+- `Stream::multithreaded_encoder` and `Stream::mt_decoder` use several threads.
+- `encoder::options` has the presets, filters and integrity checks; `decoder::options` has the
+  decoder flags and memory limits.
+- To supply your own allocator, implement `stream::Allocator` and pass it to
+  `Stream::with_allocator`. The trait is `unsafe` because liblzma relies on it behaving like
+  `malloc` and `free`.
+
+The [API docs](https://docs.rs/lzma-safe) describe everything else.
 
 ## License
 
-`lzma-safe` is distributed under the terms of the MIT license. See [`LICENSE`](../LICENSE).
-The bundled `liblzma` is available under the BSD Zero Clause License.
+[MIT](LICENSE). liblzma itself is under the BSD Zero Clause License.
