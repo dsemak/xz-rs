@@ -26,8 +26,8 @@ impl ChildGuard {
     /// Returns a command that runs the cargo binary `name` with `args` and the environment
     /// variables `env`, without standard input and output and with standard error piped.
     ///
-    /// The action of `sig` is set to `action` (`SIG_DFL` or `SIG_IGN`) in the child, since the
-    /// tests may be run with a signal ignored, which the tools keep ignored like upstream.
+    /// The child gets `action` (`SIG_DFL` or `SIG_IGN`) for `sig`, since the test runner may
+    /// have left the signal ignored and the tools keep an inherited ignore.
     fn command(
         name: &str,
         args: &[&Path],
@@ -223,10 +223,8 @@ fn feed_until(writer: &mut impl Write, what: &str, mut done: impl FnMut() -> boo
     });
 }
 
-/// Asserts that `line` shows the progress in the columns of the progress indicator like
-/// upstream does when a signal requests it while the size of the input isn't known: an
-/// unknown percentage and the sizes in MiB, without the speed and the elapsed time before
-/// they are known, between carriage returns.
+/// Asserts that `line` is a progress line for input of unknown size: `---` percent, sizes
+/// in MiB, no speed or elapsed time yet, between carriage returns.
 fn assert_progress_columns(line: &str) {
     assert!(line.starts_with("\r  --- % "), "{line:?}");
     assert!(line.ends_with('\r'), "{line:?}");
@@ -266,8 +264,8 @@ fn write_compressed(program: &str, args: &[&str], path: &Path, data: &[u8]) {
     std::fs::write(path, output.stdout).unwrap();
 }
 
-/// Like upstream, SIGINT, SIGTERM and SIGHUP during compression remove the incomplete output,
-/// keep the input and terminate xz with the signal without an error message.
+/// SIGINT, SIGTERM and SIGHUP during compression remove the incomplete output, keep the
+/// input and kill xz with the same signal, silently.
 #[test]
 fn signal_during_compression_removes_output() {
     let dir = tempfile::tempdir().unwrap();
@@ -295,13 +293,12 @@ fn signal_during_compression_removes_output() {
     }
 }
 
-/// Like upstream, a signal stops multi-threaded compression promptly also while the encoder
-/// waits for its worker threads to compress a block, instead of once the block is complete.
+/// A signal stops multi-threaded compression promptly even while the encoder waits for a
+/// worker to finish a block.
 #[test]
 fn signal_during_multi_threaded_compression_stops_promptly() {
-    /// Upstream exits about 0.3 seconds after the signal, the timeout of its encoder. The
-    /// bound is far below the time needed to compress the block, so waiting for the block
-    /// to be completed fails the test also on fast machines.
+    /// Upstream exits about 0.3 s after the signal. The bound is far below the time needed
+    /// to compress the block, so waiting for the block fails even on fast machines.
     const MAX_DELAY: Duration = Duration::from_secs(2);
 
     let dir = tempfile::tempdir().unwrap();
@@ -337,13 +334,11 @@ fn signal_during_multi_threaded_compression_stops_promptly() {
     }
 }
 
-/// Like upstream, a signal stops multi-threaded decompression promptly also while xz neither
-/// reads nor writes, instead of once all of the input has been decompressed.
+/// A signal stops multi-threaded decompression promptly even while xz does no I/O.
 #[test]
 fn signal_during_multi_threaded_decompression_stops_promptly() {
-    /// Upstream exits about 0.1 seconds after the signal. The bound is far below the time
-    /// needed to decompress the input, so decompressing all of it fails the test also on
-    /// fast machines.
+    /// Upstream exits about 0.1 s after the signal. The bound is far below the time needed
+    /// to decompress the whole input, even on fast machines.
     const MAX_DELAY: Duration = Duration::from_secs(2);
     /// Number of copies of the compressed Stream that the input consists of.
     const STREAMS: usize = 128;
@@ -363,9 +358,8 @@ fn signal_during_multi_threaded_decompression_stops_promptly() {
     let stream = std::fs::read(&input).unwrap();
     std::fs::write(&input, stream.repeat(STREAMS)).unwrap();
 
-    // Like upstream, xz uses the multi-threaded decoder for .xz input both with the default
-    // automatic format detection and with `--format=xz`. `-t` covers the case without any
-    // I/O after the input has been read, and `-dk` checks that the partial output is removed.
+    // The multi-threaded decoder is used both with format auto-detection and `--format=xz`.
+    // `-t` does no I/O once the input is read; `-dk` checks that partial output is removed.
     for format in [None, Some("--format=xz")] {
         for operation in ["-t", "-dk"] {
             let mut args = vec![Path::new(operation)];
@@ -398,10 +392,8 @@ fn signal_during_multi_threaded_decompression_stops_promptly() {
     }
 }
 
-/// Like upstream, which calls `lzma_get_progress()` when it shows the statistics of
-/// `--verbose` after a signal has aborted decompression, they count the data that the
-/// threads of the multi-threaded decoder have decoded while xz waited for more input, as
-/// with one thread, instead of being left out as if nothing had been decoded.
+/// The `--verbose` statistics after a signal include data already decoded by the worker
+/// threads, so they match single-threaded decompression.
 #[test]
 fn verbose_statistics_after_signal_count_data_decoded_by_threads() {
     let dir = tempfile::tempdir().unwrap();
@@ -455,8 +447,8 @@ fn verbose_statistics_after_signal_count_data_decoded_by_threads() {
     assert_eq!(statistics[0], statistics[1]);
 }
 
-/// Like upstream, the statistics of `--verbose` are shown also when a signal aborts
-/// multi-threaded compression, which waits for more input to fill its Block.
+/// The `--verbose` statistics are shown when a signal aborts multi-threaded compression
+/// that is waiting for input to fill its Block.
 #[test]
 fn verbose_statistics_after_signal_during_multi_threaded_compression() {
     let mut command = ChildGuard::command(
@@ -483,7 +475,7 @@ fn verbose_statistics_after_signal_during_multi_threaded_compression() {
     assert!(line.contains(" / ") && line.contains(" = "), "{stderr:?}");
 }
 
-/// Like upstream, a signal that the parent has left ignored stays ignored.
+/// A signal that the parent left ignored stays ignored.
 #[test]
 fn ignored_signal_does_not_abort_compression() {
     let dir = tempfile::tempdir().unwrap();
@@ -540,8 +532,7 @@ fn signal_aborts_blocked_io() {
     }
 }
 
-/// Like upstream, which reads one name at a time from the list given with `--files`, each
-/// file is processed as soon as its name has been read, before the list ends, and a signal
+/// With `--files`, each file is processed as soon as its name arrives, and a signal
 /// interrupts waiting for the next name.
 #[test]
 fn files_list_is_processed_as_names_arrive() {
@@ -584,7 +575,7 @@ fn files_list_is_processed_as_names_arrive() {
     assert!(dir.path().join("b.xz").exists());
 }
 
-/// The signals that request the progress like in upstream xz.
+/// The signals that make xz print its progress.
 fn progress_signals() -> Vec<libc::c_int> {
     #[allow(unused_mut)]
     let mut signals = vec![libc::SIGUSR1, libc::SIGALRM];
@@ -599,12 +590,9 @@ fn progress_signals() -> Vec<libc::c_int> {
     signals
 }
 
-/// Like upstream, `SIGUSR1`, `SIGALRM` and `SIGINFO` don't terminate xz but make it show the
-/// progress of the file being processed once, also without `--verbose` and when the parent
-/// has left the signal ignored: the name of the file and then the progress in the columns of
-/// the progress indicator on a line of its own, as standard error isn't a terminal. With
-/// `--verbose`, the final statistics follow once the file has been processed, without its
-/// name again.
+/// `SIGUSR1`, `SIGALRM` and `SIGINFO` make xz print the file name and one progress line,
+/// even without `--verbose` or with the signal inherited as ignored. With `--verbose`, the
+/// final statistics follow without repeating the name.
 #[test]
 fn progress_signals_show_progress_once() {
     let dir = tempfile::tempdir().unwrap();
@@ -661,12 +649,11 @@ fn progress_signals_show_progress_once() {
     }
 }
 
-/// Like upstream, which handles `SIGTSTP` to stop itself with `SIGSTOP`, the time during
-/// which xz is stopped doesn't count as elapsed time in its progress.
+/// Time spent stopped by `SIGTSTP` doesn't count as elapsed time in the progress.
 #[test]
 fn stopped_time_is_not_elapsed_time() {
-    /// How long xz is kept stopped, which is longer than it usually runs in this test, so
-    /// that the elapsed time would exceed the time it has been running if it counted.
+    /// How long xz is kept stopped; longer than it otherwise runs here, so counting it
+    /// would show.
     const STOPPED: Duration = Duration::from_secs(4);
 
     let dir = tempfile::tempdir().unwrap();
@@ -723,10 +710,9 @@ fn stopped_time_is_not_elapsed_time() {
     assert!(elapsed <= running.as_secs(), "{running:?}: {progress:?}");
 }
 
-/// Like upstream, xz reads standard input and writes standard output in non-blocking mode
-/// while it processes them, so that a signal caught right before a read or write that would
-/// block isn't missed, and restores their mode afterwards. Standard output isn't changed
-/// with `--test`, which doesn't write it.
+/// xz switches stdin and stdout to non-blocking mode while it uses them, so a signal right
+/// before a blocking call isn't missed, and restores the mode afterwards. `--test` leaves
+/// stdout alone.
 #[test]
 fn stdin_and_stdout_are_nonblocking_while_processed() {
     for test in [false, true] {
@@ -766,9 +752,8 @@ fn stdin_and_stdout_are_nonblocking_while_processed() {
     }
 }
 
-/// Like upstream, xzdec and lzmadec, which don't handle signals, read standard input and
-/// write standard output in blocking mode, so that a signal that terminates them doesn't
-/// leave the open file descriptions they share with the parent in non-blocking mode.
+/// xzdec and lzmadec don't handle signals, so they keep stdin and stdout blocking; being
+/// killed then can't leave the parent's pipes non-blocking.
 #[test]
 fn xzdec_leaves_stdin_and_stdout_blocking_when_terminated_by_signal() {
     let dir = tempfile::tempdir().unwrap();
@@ -790,8 +775,7 @@ fn xzdec_leaves_stdin_and_stdout_blocking_when_terminated_by_signal() {
         command.stdin(stdin_reader).stdout(stdout_writer);
         let mut child = ChildGuard::spawn(&mut command);
         drop(command);
-        // Like upstream with stdio, the tool reads until its buffer is full or at the end of
-        // the input, which is shorter.
+        // stdio reads until its buffer is full or the input ends, whichever comes first.
         stdin_writer
             .write_all(&std::fs::read(input).unwrap())
             .unwrap();
@@ -819,15 +803,12 @@ fn xzdec_leaves_stdin_and_stdout_blocking_when_terminated_by_signal() {
     }
 }
 
-/// Files used to test the helper tools.
+/// Files used to test the wrapper scripts.
 ///
-/// The tools are run with `sh` as diff, cmp or pager, so that the first decompressed file, a
-/// script, is run by `sh` while the tool waits for it and its temporary files, if any, exist.
-/// With `sh` as grep, the pattern is the uncompressed script.
-/// The script writes its process ID to `marker` once it runs (see
-/// [`HelperFixture::script_exists`]) and then waits until `gate` has been removed,
-/// which the tests do only after sending the signal. Using `sh` avoids executing a script
-/// that the test has just written, which may fail with ETXTBSY.
+/// `sh` stands in for diff, cmp, grep or the pager and runs a script (the first decompressed
+/// file, or the xzgrep pattern) that writes its PID to `marker` and waits until `gate` is
+/// removed, so the tests can signal the wrapper while it waits. Running it via `sh` avoids
+/// ETXTBSY on a freshly written executable.
 struct HelperFixture {
     _dir: tempfile::TempDir,
     /// Compressed script
@@ -911,10 +892,8 @@ impl HelperFixture {
     }
 }
 
-/// Like upstream, which traps no signals where it compares through `/dev/fd`, a signal
-/// terminates xzdiff and xzcmp at once, also while they decompress standard input for diff or
-/// cmp and no data arrives. Like upstream, diff or cmp and the decompressors keep running
-/// unless the signal is sent to the process group too.
+/// A signal terminates xzdiff and xzcmp at once, even while stdin is being decompressed.
+/// diff or cmp and the decompressors keep running unless the whole group is signalled.
 #[test]
 fn signal_terminates_xzdiff_and_xzcmp_at_once() {
     let fixture = HelperFixture::new();
@@ -951,20 +930,17 @@ fn signal_terminates_xzdiff_and_xzcmp_at_once() {
     }
 }
 
-/// Like upstream, which traps `SIGINT`, `SIGQUIT`, `SIGTRAP`, signal 10, `SIGPIPE` and
-/// `SIGTERM` and handles them once the pager has exited, such a signal makes xzmore exit
-/// without showing further files, with status 1 since standard input is not a terminal whose
-/// settings `stty` restores, whether the signal terminated the pager or not. Other signals,
-/// such as `SIGHUP` and `SIGUSR2`, terminate it at once. This holds also when xzmore shows standard input.
+/// The signals xzmore traps (`SIGINT`, `SIGQUIT`, `SIGTRAP`, signal 10, `SIGPIPE`,
+/// `SIGTERM`) make it exit with status 1 after the pager exits, without showing further
+/// files. Other signals, such as `SIGHUP` and `SIGUSR2`, terminate it at once.
 #[test]
 fn signal_makes_xzmore_exit_once_the_pager_has_exited() {
     let fixture = HelperFixture::new();
     let output = fixture.tmp.join("output");
     let script = std::fs::read(&fixture.script).unwrap();
 
-    // The signals are given with whether they terminate xzmore at once and whether they are
-    // sent to the process group too. `SIGQUIT` and `SIGTRAP` aren't sent to the process
-    // group, where they would make the pager dump core.
+    // (signal, terminates at once, sent to the group too). `SIGQUIT` and `SIGTRAP` are not
+    // sent to the group, where they would make the pager dump core.
     let cases = [
         (libc::SIGINT, false, &[false, true][..]),
         (libc::SIGQUIT, false, &[false]),
@@ -1014,8 +990,7 @@ fn signal_makes_xzmore_exit_once_the_pager_has_exited() {
     }
 }
 
-/// Like the shell running the upstream script, a signal sent to xzgrep terminates it at once,
-/// `SIGPIPE` too, while grep keeps running.
+/// A signal, `SIGPIPE` included, terminates xzgrep at once while grep keeps running.
 #[test]
 fn signal_terminates_xzgrep_at_once() {
     let fixture = HelperFixture::new();
@@ -1045,9 +1020,8 @@ fn signal_terminates_xzgrep_at_once() {
     }
 }
 
-/// Like upstream, whose `true <"$file"` waits for a writer, xzdiff and xzcmp wait for a writer
-/// of a FIFO operand before they start diff or cmp or decompress anything, whether the FIFO
-/// is decompressed or not, and a signal terminates them meanwhile.
+/// xzdiff and xzcmp block opening a FIFO operand until it has a writer, compressed or not,
+/// and a signal terminates them meanwhile.
 #[test]
 fn signal_while_opening_fifo_terminates_xzdiff_and_xzcmp() {
     let dir = tempfile::tempdir().unwrap();
@@ -1099,8 +1073,8 @@ fn signal_while_opening_fifo_terminates_xzdiff_and_xzcmp() {
     }
 }
 
-/// xzdiff and xzcmp report the exit status of diff or cmp also if the parent process has left
-/// `SIGCHLD` ignored, which would make the kernel reap their child processes on its own.
+/// xzdiff and xzcmp report the exit status of diff or cmp even with `SIGCHLD` inherited as
+/// ignored, which makes the kernel reap children on its own.
 #[test]
 fn xzdiff_and_xzcmp_with_sigchld_ignored() {
     let dir = tempfile::tempdir().unwrap();
@@ -1131,8 +1105,8 @@ fn closed_pipe() -> Stdio {
     Stdio::from(writer)
 }
 
-/// Files for testing writing to standard output when it is a closed pipe. `missing` doesn't
-/// exist, so that processing it would be reported.
+/// Files for tests that write to a closed pipe. `missing` doesn't exist, so processing it
+/// would produce an error.
 struct BrokenPipeFixture {
     dir: tempfile::TempDir,
 }
@@ -1147,9 +1121,7 @@ impl BrokenPipeFixture {
         Self { dir }
     }
 
-    /// Runs the cargo binary `name` with `args` in the directory of the files and with
-    /// standard output being a closed pipe, after setting the action of `SIGPIPE` to
-    /// `action`.
+    /// Runs the cargo binary `name` with stdout a closed pipe and `SIGPIPE` set to `action`.
     ///
     /// Returns the exit status and standard error.
     fn run(&self, name: &str, args: &[&str], action: libc::sighandler_t) -> (ExitStatus, String) {
@@ -1160,11 +1132,9 @@ impl BrokenPipeFixture {
     }
 }
 
-/// Like upstream, writing to a closed pipe terminates the tools by `SIGPIPE` without an error
-/// message and before further files are processed: xz and the tools based on it catch it and
-/// then raise it again, while xzdec, lzmainfo and `xz --list` don't handle it. Like upstream
-/// with stdio, xzdec writes output that fits into the buffer of stdout only when exiting,
-/// after the files have been processed.
+/// Writing to a closed pipe kills the tools with `SIGPIPE`, silently and before further
+/// files are processed. xzdec buffers small output until exit, so it processes all files
+/// first.
 #[test]
 fn closed_stdout_terminates_with_sigpipe() {
     let fixture = BrokenPipeFixture::new();
@@ -1189,8 +1159,8 @@ fn closed_stdout_terminates_with_sigpipe() {
     }
 }
 
-/// Like upstream, where `exit()` writes the output of xzdec still buffered after the error
-/// has been reported, xzdec is terminated by `SIGPIPE` after reporting a missing file.
+/// xzdec reports a missing file first and is killed by `SIGPIPE` only when its buffered
+/// output is flushed at exit.
 #[test]
 fn closed_stdout_terminates_xzdec_after_error() {
     let fixture = BrokenPipeFixture::new();
@@ -1207,11 +1177,9 @@ fn closed_stdout_terminates_xzdec_after_error() {
     }
 }
 
-/// Like upstream, if the parent has left `SIGPIPE` ignored, xz and the tools based on it
-/// don't report writing to a closed pipe and process the further files, without the broken
-/// pipe affecting the exit status. `xz --list`, lzmainfo and xzdec, whose output fits into
-/// the buffer of stdout, process the further files and, like `tuklib_exit()`, report it once
-/// at the end and only if no other error has been reported.
+/// With `SIGPIPE` ignored, xz and its aliases silently ignore the broken pipe and go on.
+/// `xz --list`, lzmainfo and xzdec also go on but report the write error once at exit,
+/// unless another error was already reported.
 #[test]
 fn closed_stdout_with_sigpipe_ignored() {
     let fixture = BrokenPipeFixture::new();
@@ -1275,8 +1243,8 @@ fn closed_stdout_with_sigpipe_ignored() {
     }
 }
 
-/// Like `xz -dc file.xz | head -c 1`: once the reader has closed the pipe, xz is terminated
-/// by `SIGPIPE` without an error message and doesn't process the next file.
+/// As in `xz -dc file.xz | head -c 1`: once the reader is gone, xz is killed by `SIGPIPE`
+/// silently and doesn't process the next file.
 #[test]
 fn reader_closing_stdout_early_terminates_xz() {
     let dir = tempfile::tempdir().unwrap();
@@ -1304,9 +1272,8 @@ fn reader_closing_stdout_early_terminates_xz() {
     assert_eq!(stderr, "");
 }
 
-/// Like the upstream scripts, xzgrep, xzdiff and xzcmp exit with 128 plus the signal number
-/// if grep, diff or cmp is terminated by a signal, such as `SIGPIPE` when standard output is a
-/// closed pipe.
+/// xzgrep, xzdiff and xzcmp exit with 128 plus the signal number when grep, diff or cmp is
+/// killed by a signal, such as `SIGPIPE` on a closed stdout.
 #[test]
 fn closed_stdout_of_wrapper_children() {
     let fixture = BrokenPipeFixture::new();
@@ -1327,9 +1294,8 @@ fn closed_stdout_of_wrapper_children() {
     }
 }
 
-/// Like upstream, whose `sed` prefixes the output of a `grep` that doesn't support `--label`,
-/// xzgrep exits with 128 plus `SIGPIPE` when writing that output to a closed pipe, or with
-/// status 2 if the parent has left `SIGPIPE` ignored.
+/// When xzgrep prefixes the output itself (grep without `--label`), writing it to a closed
+/// pipe exits with 128 plus `SIGPIPE`, or with status 2 if `SIGPIPE` is ignored.
 #[test]
 fn closed_stdout_of_xzgrep_prefixed_output() {
     let fixture = BrokenPipeFixture::new();
@@ -1351,10 +1317,8 @@ fn closed_stdout_of_xzgrep_prefixed_output() {
     }
 }
 
-/// Like upstream, whose `printf` is terminated by `SIGPIPE`, `xzgrep -l` and `-L` exit with
-/// 128 plus `SIGPIPE` when writing a file name to a closed pipe, without searching the
-/// further files, and `--help` and `--version` are terminated by `SIGPIPE` like the shell
-/// running the upstream script.
+/// `xzgrep -l` and `-L` exit with 128 plus `SIGPIPE` when writing a file name to a closed
+/// pipe, without searching further files; `--help` and `--version` are killed by `SIGPIPE`.
 #[test]
 fn closed_stdout_of_xzgrep_file_names() {
     let fixture = BrokenPipeFixture::new();
@@ -1380,9 +1344,8 @@ fn closed_stdout_of_xzgrep_file_names() {
     }
 }
 
-/// Like the shell running the upstream scripts, the wrappers are terminated by `SIGPIPE` when
-/// writing the help or the version to a closed pipe, or, like `printf ... || exit 2`, report
-/// the error and exit with status 2 if the parent has left `SIGPIPE` ignored.
+/// The wrappers are killed by `SIGPIPE` when writing the help or the version to a closed
+/// pipe, or report the error and exit with status 2 if `SIGPIPE` is ignored.
 #[test]
 fn closed_stdout_of_wrapper_help() {
     let fixture = BrokenPipeFixture::new();
@@ -1409,10 +1372,8 @@ fn closed_stdout_of_wrapper_help() {
     }
 }
 
-/// Like upstream, whose trap of `SIGPIPE` turns that signal into an exit, xzmore started
-/// without files on a terminal exits with status 1 after printing its usage, also when
-/// standard output is a closed pipe and whatever the action of `SIGPIPE`. Like the shell,
-/// whose `printf` fails since the signal is trapped or ignored, the error is reported.
+/// xzmore without files on a terminal exits with status 1 after its usage, even when stdout
+/// is a closed pipe; `SIGPIPE` is trapped or ignored, so the write error is reported.
 #[test]
 fn closed_stdout_of_xzmore_usage_on_terminal() {
     let mut controller: libc::c_int = -1;
@@ -1447,10 +1408,8 @@ fn closed_stdout_of_xzmore_usage_on_terminal() {
     }
 }
 
-/// Like upstream, whose `printf` fails since `SIGPIPE` is trapped or ignored, xzmore reports
-/// writing the header of a file to a closed pipe. The trapped `SIGPIPE` then makes it exit
-/// with status 1 without showing the file, while it shows all the files if the parent has
-/// left `SIGPIPE` ignored.
+/// xzmore reports failing to write a file header to a closed pipe. The trapped `SIGPIPE`
+/// then makes it exit with status 1; with `SIGPIPE` ignored it shows all files.
 #[test]
 fn closed_stdout_of_xzmore_header() {
     let fixture = BrokenPipeFixture::new();
@@ -1473,11 +1432,9 @@ fn closed_stdout_of_xzmore_header() {
     }
 }
 
-/// Like the upstream scripts, the programs that xzgrep, xzdiff, xzcmp, xzless and xzmore run
-/// keep `SIGPIPE` ignored if the parent has left it ignored, and otherwise get its default
-/// action. Like upstream, which executes `less` in its place, xzless is terminated by the
-/// signal that terminated `less`, while xzmore exits successfully whatever the exit status of
-/// the pager, also if a signal terminated it, like upstream.
+/// Programs run by the wrappers inherit an ignored `SIGPIPE` and otherwise get the default
+/// action. xzless execs `less`, so it dies with the same signal; xzmore exits successfully
+/// whatever happened to the pager.
 #[test]
 fn wrapper_children_inherit_sigpipe_action() {
     let dir = tempfile::tempdir().unwrap();
