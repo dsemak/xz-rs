@@ -219,7 +219,10 @@ pub enum CompressionMode {
 
 impl From<CompressionMode> for liblzma_sys::lzma_mode {
     fn from(mode: CompressionMode) -> Self {
-        mode as u32
+        match mode {
+            CompressionMode::Fast => liblzma_sys::lzma_mode_LZMA_MODE_FAST,
+            CompressionMode::Normal => liblzma_sys::lzma_mode_LZMA_MODE_NORMAL,
+        }
     }
 }
 
@@ -241,7 +244,13 @@ pub enum MatchFinder {
 
 impl From<MatchFinder> for liblzma_sys::lzma_match_finder {
     fn from(mf: MatchFinder) -> Self {
-        mf as u32
+        match mf {
+            MatchFinder::Hc3 => liblzma_sys::lzma_match_finder_LZMA_MF_HC3,
+            MatchFinder::Hc4 => liblzma_sys::lzma_match_finder_LZMA_MF_HC4,
+            MatchFinder::Bt2 => liblzma_sys::lzma_match_finder_LZMA_MF_BT2,
+            MatchFinder::Bt3 => liblzma_sys::lzma_match_finder_LZMA_MF_BT3,
+            MatchFinder::Bt4 => liblzma_sys::lzma_match_finder_LZMA_MF_BT4,
+        }
     }
 }
 

@@ -416,7 +416,7 @@ impl StreamFlags {
         Some(Self {
             version: raw.version,
             backward_size,
-            check_id: raw.check,
+            check_id: ffi::check_id_from_raw(raw.check),
         })
     }
 
@@ -429,14 +429,14 @@ impl StreamFlags {
         let mut raw: liblzma_sys::lzma_stream_flags = unsafe { std::mem::zeroed() };
         raw.version = self.version;
         raw.backward_size = self.backward_size.unwrap_or(LZMA_VLI_UNKNOWN);
-        raw.check = self.check_id;
+        raw.check = ffi::check_id_to_raw(self.check_id);
         raw
     }
 
     /// Returns the integrity check used for this stream, or `None` if its Check ID is not
     /// one of those known to [`IntegrityCheck`].
     pub fn check(&self) -> Option<IntegrityCheck> {
-        IntegrityCheck::try_from(self.check_id).ok()
+        IntegrityCheck::try_from(ffi::check_id_to_raw(self.check_id)).ok()
     }
 
     /// Decode an XZ Stream Header.

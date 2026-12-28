@@ -1,5 +1,7 @@
 //! Outcomes of a decoding step.
 
+use crate::ffi::check_id_from_raw;
+
 /// Status of the decoder after a successful [`super::Decoder::process_with_status`] call.
 ///
 /// Besides `LZMA_OK` and `LZMA_STREAM_END`, liblzma reports a few informational codes when
@@ -43,7 +45,7 @@ impl Status {
     /// [`Status::UnsupportedCheck`] and [`Status::GetCheck`], and `None` otherwise.
     pub fn check_id(self) -> Option<u32> {
         match self {
-            Status::NoCheck => Some(liblzma_sys::lzma_check_LZMA_CHECK_NONE),
+            Status::NoCheck => Some(check_id_from_raw(liblzma_sys::lzma_check_LZMA_CHECK_NONE)),
             Status::UnsupportedCheck { check_id } | Status::GetCheck { check_id } => Some(check_id),
             Status::Ok | Status::StreamEnd => None,
         }

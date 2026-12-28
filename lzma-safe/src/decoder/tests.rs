@@ -1,6 +1,7 @@
 use crate::decoder::options::Flags;
 use crate::decoder::Options;
 use crate::encoder::options::{Compression, IntegrityCheck};
+use crate::ffi::check_id_from_raw;
 use crate::{Action, Error, Stream};
 
 use super::*;
@@ -805,10 +806,10 @@ fn decoder_tell_any_check_continues_to_stream_end() {
     let flags = Flags::ANY_CHECK | Flags::CONCATENATED;
     let expected_statuses = [
         Status::GetCheck {
-            check_id: liblzma_sys::lzma_check_LZMA_CHECK_CRC32,
+            check_id: check_id_from_raw(liblzma_sys::lzma_check_LZMA_CHECK_CRC32),
         },
         Status::GetCheck {
-            check_id: liblzma_sys::lzma_check_LZMA_CHECK_SHA256,
+            check_id: check_id_from_raw(liblzma_sys::lzma_check_LZMA_CHECK_SHA256),
         },
     ];
 
@@ -824,7 +825,7 @@ fn decoder_tell_any_check_continues_to_stream_end() {
         assert_eq!(statuses, expected_statuses);
         assert_eq!(
             decoder.check_id(),
-            Some(liblzma_sys::lzma_check_LZMA_CHECK_SHA256)
+            Some(check_id_from_raw(liblzma_sys::lzma_check_LZMA_CHECK_SHA256))
         );
     }
 }

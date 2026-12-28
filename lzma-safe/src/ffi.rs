@@ -33,6 +33,20 @@ pub(crate) fn lzma_code_decoder(stream: &mut Stream, action: Action) -> Result<d
     }
 }
 
+/// Converts a check ID to the C enum type, which is signed with MSVC and unsigned elsewhere.
+///
+/// An ID too large for the signed type becomes negative, and liblzma, which compares IDs as
+/// unsigned, still rejects it.
+pub(crate) fn check_id_to_raw(check_id: u32) -> liblzma_sys::lzma_check {
+    check_id as liblzma_sys::lzma_check
+}
+
+/// Converts a value of the C enum type to a check ID; the reverse of [`check_id_to_raw`].
+#[allow(clippy::unnecessary_cast)] // The cast is needed only with MSVC.
+pub(crate) fn check_id_from_raw(check: liblzma_sys::lzma_check) -> u32 {
+    check as u32
+}
+
 /// Query the integrity check type of the Stream being decoded via `lzma_get_check`.
 ///
 /// Must be called only right after `lzma_code` has returned `LZMA_UNSUPPORTED_CHECK` or
@@ -43,7 +57,8 @@ fn lzma_get_check(stream: &Stream) -> u32 {
     // `internal` pointer, which `lzma_get_check` dereferences, is non-NULL. liblzma only
     // reads the stream and returns `LZMA_CHECK_NONE` if its coder doesn't know about
     // integrity checks.
-    unsafe { liblzma_sys::lzma_get_check(stream.as_lzma_stream()) }
+    let check = unsafe { liblzma_sys::lzma_get_check(stream.as_lzma_stream()) };
+    check_id_from_raw(check)
 }
 
 /// Finalise a stream by calling `lzma_end`.
@@ -587,7 +602,7 @@ pub(crate) fn lzma_get_progress(stream: &mut Stream) -> (u64, u64) {
 /// greater than `LZMA_CHECK_ID_MAX`.
 pub(crate) fn lzma_check_size(check_id: u32) -> u32 {
     // SAFETY: `lzma_check_size` is a pure function that only inspects the passed check ID.
-    unsafe { liblzma_sys::lzma_check_size(check_id) }
+    unsafe { liblzma_sys::lzma_check_size(check_id_to_raw(check_id)) }
 }
 
 /// `LZMA_VLI_UNKNOWN`, which marks an unknown size or the end of a filter chain.
@@ -723,7 +738,7 @@ pub(crate) fn lzma_block_header_decode(
     let mut block: liblzma_sys::lzma_block = unsafe { std::mem::zeroed() };
     block.version = 0;
     block.header_size = header_size;
-    block.check = check_id;
+    block.check = check_id_to_raw(check_id);
     block.filters = filters.0.as_mut_ptr();
 
     // SAFETY: `block` is initialized and its filter array has room for
@@ -915,7 +930,7 @@ pub(crate) fn lzma_filters_update(
 pub(crate) fn lzma_check_is_supported(check_id: u32) -> bool {
     // SAFETY: `lzma_check_is_supported` is a pure function that doesn't keep the
     // pointer; it only inspects the passed check ID.
-    unsafe { liblzma_sys::lzma_check_is_supported(check_id) != 0 }
+    unsafe { liblzma_sys::lzma_check_is_supported(check_id_to_raw(check_id)) != 0 }
 }
 
 /// Returns the amount of physical memory (RAM) in bytes, or 0 if it cannot be determined.
