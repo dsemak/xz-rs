@@ -175,7 +175,9 @@ add_test!(grep_killed_by_signal_stops_processing, async {
         .run_cargo_with_env("xzgrep", &["two", &xz, &plain], &[("GREP", &grep)])
         .await;
     assert_eq!(out.status.code(), Some(128 + libc::SIGTERM));
-    assert_eq!(out.stderr, "started\n");
+    // The shell that runs `GREP` may report the signal too, like dash with `Terminated`.
+    assert!(out.stderr.starts_with("started\n"), "{}", out.stderr);
+    assert_eq!(out.stderr.matches("started").count(), 1, "{}", out.stderr);
 });
 
 // When an external decompressor is killed by a signal other than `SIGPIPE`, xzgrep exits with

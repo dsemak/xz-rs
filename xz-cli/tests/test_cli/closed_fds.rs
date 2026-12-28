@@ -91,6 +91,17 @@ fn setup(dir: &Path) {
     );
 }
 
+/// What `xzdec` reports when output that exactly fills the stdout buffer can't be written.
+///
+/// `xzdec` writes in `BUFSIZ` pieces. On Linux a piece is as large as the buffer or larger, so
+/// libc writes it straight through and `xzdec` itself sees the error. Elsewhere pieces are
+/// smaller, and the buffer is written only at exit.
+const FULL_BUFFER_STDERR: &str = if cfg!(target_os = "linux") {
+    "xzdec: Cannot write to standard output: Bad file descriptor\n"
+} else {
+    "xzdec: Writing to standard output failed: Bad file descriptor\n"
+};
+
 /// Script in the case directory that runs `grep` but fails if `--label` is given.
 const GREP_WITHOUT_LABEL: &str = "grep-without-label";
 
@@ -359,14 +370,14 @@ const CASES: &[Case] = &[
         stderr: "lzmadec: Writing to standard output failed: Bad file descriptor\n",
         status: 1,
     },
-    // The input file takes fd 1, so the stdout buffer is sized for that file; a buffer that
-    // is exactly full is still written only at exit.
+    // The input file takes fd 1, so the stdout buffer is sized for that file. The output fills
+    // it exactly, and libc decides whether that is written at once or only at exit.
     Case {
         program: "xzdec",
         args: &["full.xz"],
         closed: &[STDOUT],
         stdout: None,
-        stderr: "xzdec: Writing to standard output failed: Bad file descriptor\n",
+        stderr: FULL_BUFFER_STDERR,
         status: 1,
     },
     Case {
@@ -619,6 +630,9 @@ add_test!(wrappers_fail_to_write_closed_stdout, async {
 
 // Test that xzdiff and xzcmp still run the comparison with stdout closed, so `diff` or `cmp`
 // reports the write error. Upstream fails earlier on `exec 3>&1` under bash.
+//
+// The closed stdout is `/dev/null` opened for reading. GNU cmp prints nothing to `/dev/null`,
+// so nothing fails and the status just says that the files differ.
 add_test!(wrappers_compare_with_closed_stdout, async {
     let dir = tempfile::tempdir().unwrap();
     setup(dir.path());
@@ -626,10 +640,13 @@ add_test!(wrappers_compare_with_closed_stdout, async {
         let mut command = BinaryType::cargo(program).command();
         command.args(["b.xz", "full.xz"]);
         let ours = run_closed(command, &[STDOUT], dir.path()).await;
-        assert_eq!(ours.status, Some(2), "{program}: {}", ours.stderr);
+        let is_silent_cmp = program == "xzcmp" && ours.status == Some(1) && ours.stderr.is_empty();
+        let is_write_error =
+            ours.status == Some(2) && ours.stderr.ends_with("Bad file descriptor\n");
         assert!(
-            ours.stderr.ends_with("Bad file descriptor\n"),
-            "{program}: {}",
+            is_silent_cmp || is_write_error,
+            "{program}: {:?} {}",
+            ours.status,
             ours.stderr
         );
 

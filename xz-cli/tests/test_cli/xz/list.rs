@@ -6,6 +6,22 @@
 use crate::add_test;
 use crate::common::{Fixture, Vector};
 
+/// Memory that liblzma needs to decode LZMA2 with a 64 KiB dictionary, in bytes.
+///
+/// On x86 with SSE2, liblzma copies matches in 32-byte pieces and allocates as many spare
+/// bytes after the dictionary.
+const LZMA2_64KIB_MEMUSAGE: u64 = if cfg!(all(
+    any(target_arch = "x86", target_arch = "x86_64"),
+    target_feature = "sse2"
+)) {
+    131_736
+} else {
+    131_704
+};
+
+/// Memory that the ARM64 filter adds to [`LZMA2_64KIB_MEMUSAGE`], in bytes.
+const ARM64_FILTER_MEMUSAGE: u64 = 1024;
+
 /// Creates a fixture with the bundled test vectors `names`.
 fn fixture_with(names: &[&str]) -> Fixture {
     let vectors: Vec<Vector> = names.iter().map(|name| Vector::bundled(name)).collect();
@@ -319,19 +335,23 @@ add_test!(list_robot_very_verbose_shows_block_details, async {
     assert_eq!(code, Some(0));
     assert_eq!(
         stdout,
-        concat!(
-            "name\tgood-2-lzma2.xz\n",
-            "file\t1\t2\t92\t13\t7.077\tCRC32\t0\n",
-            "stream\t1\t2\t0\t0\t92\t13\t7.077\tCRC32\t0\n",
-            "block\t1\t1\t1\t12\t0\t28\t6\t4.667\tCRC32\t31963516\t12\t--\t10\t131704\t--lzma2=dict=64KiB\n",
-            "block\t1\t2\t2\t40\t6\t28\t7\t4.000\tCRC32\t53cad1dd\t12\t--\t11\t131704\t--lzma2=dict=64KiB\n",
-            "summary\t131704\tno\t50000002\n",
-            "name\tgood-1-arm64-lzma2-1.xz\n",
-            "file\t1\t1\t512\t8576\t0.060\tCRC32\t0\n",
-            "stream\t1\t1\t0\t0\t512\t8576\t0.060\tCRC32\t0\n",
-            "block\t1\t1\t1\t12\t0\t476\t8576\t0.056\tCRC32\td4e17ca0\t12\t--\t459\t132728\t--arm64 --lzma2=dict=64KiB\n",
-            "summary\t132728\tno\t50040002\n",
-            "totals\t2\t3\t604\t8589\t0.070\tCRC32\t0\t2\t132728\tno\t50040002\n",
+        format!(
+            concat!(
+                "name\tgood-2-lzma2.xz\n",
+                "file\t1\t2\t92\t13\t7.077\tCRC32\t0\n",
+                "stream\t1\t2\t0\t0\t92\t13\t7.077\tCRC32\t0\n",
+                "block\t1\t1\t1\t12\t0\t28\t6\t4.667\tCRC32\t31963516\t12\t--\t10\t{lzma2}\t--lzma2=dict=64KiB\n",
+                "block\t1\t2\t2\t40\t6\t28\t7\t4.000\tCRC32\t53cad1dd\t12\t--\t11\t{lzma2}\t--lzma2=dict=64KiB\n",
+                "summary\t{lzma2}\tno\t50000002\n",
+                "name\tgood-1-arm64-lzma2-1.xz\n",
+                "file\t1\t1\t512\t8576\t0.060\tCRC32\t0\n",
+                "stream\t1\t1\t0\t0\t512\t8576\t0.060\tCRC32\t0\n",
+                "block\t1\t1\t1\t12\t0\t476\t8576\t0.056\tCRC32\td4e17ca0\t12\t--\t459\t{arm64}\t--arm64 --lzma2=dict=64KiB\n",
+                "summary\t{arm64}\tno\t50040002\n",
+                "totals\t2\t3\t604\t8589\t0.070\tCRC32\t0\t2\t{arm64}\tno\t50040002\n",
+            ),
+            lzma2 = LZMA2_64KIB_MEMUSAGE,
+            arm64 = LZMA2_64KIB_MEMUSAGE + ARM64_FILTER_MEMUSAGE,
         )
     );
     assert_eq!(stderr, "");
@@ -444,13 +464,16 @@ add_test!(list_verbose_lists_unsupported_check, async {
     assert_eq!(code, Some(0));
     assert_eq!(
         stdout,
-        concat!(
-            "name\tunsupported-check.xz\n",
-            "file\t1\t1\t68\t13\t5.231\tUnknown-2\t0\n",
-            "stream\t1\t1\t0\t0\t68\t13\t5.231\tUnknown-2\t0\n",
-            "block\t1\t1\t1\t12\t0\t36\t13\t2.769\tUnknown-2\t15a2a343\t12\t--\t20\t131704\t--lzma2=dict=64KiB\n",
-            "summary\t131704\tno\t50000002\n",
-            "totals\t1\t1\t68\t13\t5.231\tUnknown-2\t0\t1\t131704\tno\t50000002\n",
+        format!(
+            concat!(
+                "name\tunsupported-check.xz\n",
+                "file\t1\t1\t68\t13\t5.231\tUnknown-2\t0\n",
+                "stream\t1\t1\t0\t0\t68\t13\t5.231\tUnknown-2\t0\n",
+                "block\t1\t1\t1\t12\t0\t36\t13\t2.769\tUnknown-2\t15a2a343\t12\t--\t20\t{lzma2}\t--lzma2=dict=64KiB\n",
+                "summary\t{lzma2}\tno\t50000002\n",
+                "totals\t1\t1\t68\t13\t5.231\tUnknown-2\t0\t1\t{lzma2}\tno\t50000002\n",
+            ),
+            lzma2 = LZMA2_64KIB_MEMUSAGE,
         )
     );
     assert_eq!(stderr, "");

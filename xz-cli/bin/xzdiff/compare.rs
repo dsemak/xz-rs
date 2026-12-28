@@ -9,7 +9,9 @@
 //! - With two compressed operands, a second `-` is the decompressed stdin, as with `- FILE`.
 //!   The script runs that decompressor with `</dev/null`, comparing against empty input.
 //! - With stdout closed, the files are still compared and the failed write of `diff` or `cmp`
-//!   gives status 2. The script fails on `exec 3>&1` first, in a shell-dependent way.
+//!   gives status 2, except that GNU `cmp` takes the closed stdout for `/dev/null`, writes
+//!   nothing and gives status 1. The script fails on `exec 3>&1` first, in a shell-dependent
+//!   way.
 
 use std::ffi::{OsStr, OsString};
 #[cfg(not(unix))]
