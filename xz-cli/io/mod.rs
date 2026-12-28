@@ -718,16 +718,9 @@ fn open_input_nofollow(path: &Path, _follow_symlinks: bool, _nonblocking: bool) 
 /// - The output file already exists and `config.force` is `false`
 /// - The file cannot be created due to permissions, disk space, etc.
 pub fn open_output(path: Option<&Path>, config: &CliConfig) -> Result<Box<dyn io::Write>> {
-    // Determine if we should write to stdout
-    let use_stdout = config.stdout || path.is_none_or(|p| p.as_os_str().is_empty());
-
-    if use_stdout {
-        Ok(Box::new(AbortOnSignal::nonblocking(stdout())))
-    } else if let Some(path) = path {
-        Ok(Box::new(open_output_file(path, config)?))
-    } else {
-        // Fallback to stdout if no path is provided
-        Ok(Box::new(AbortOnSignal::nonblocking(stdout())))
+    match path.filter(|path| !config.stdout && !path.as_os_str().is_empty()) {
+        Some(path) => Ok(Box::new(open_output_file(path, config)?)),
+        None => Ok(Box::new(AbortOnSignal::nonblocking(stdout()))),
     }
 }
 
@@ -843,6 +836,11 @@ pub(crate) fn stderr_failed() -> bool {
 #[cfg(unix)]
 pub(crate) struct RawStdio(libc::c_int);
 
+/// Largest length passed to one `read()`/`write()`; some platforms reject more than
+/// `c_int::MAX`, as std also accounts for.
+#[cfg(unix)]
+const MAX_RW_LEN: usize = libc::c_int::MAX.unsigned_abs() as usize;
+
 #[cfg(unix)]
 impl std::os::fd::AsRawFd for RawStdio {
     fn as_raw_fd(&self) -> std::os::fd::RawFd {
@@ -853,8 +851,7 @@ impl std::os::fd::AsRawFd for RawStdio {
 #[cfg(unix)]
 impl io::Read for RawStdio {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        // Like std, don't pass more than `c_int::MAX` bytes, which some platforms reject.
-        let len = buf.len().min(libc::c_int::MAX.unsigned_abs() as usize);
+        let len = buf.len().min(MAX_RW_LEN);
         // SAFETY: `buf` is valid for writing `len` bytes.
         let read = unsafe { libc::read(self.0, buf.as_mut_ptr().cast(), len) };
         usize::try_from(read).map_err(|_| io::Error::last_os_error())
@@ -864,8 +861,7 @@ impl io::Read for RawStdio {
 #[cfg(unix)]
 impl io::Write for RawStdio {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        // Like std, don't pass more than `c_int::MAX` bytes, which some platforms reject.
-        let len = buf.len().min(libc::c_int::MAX.unsigned_abs() as usize);
+        let len = buf.len().min(MAX_RW_LEN);
         // SAFETY: `buf` is valid for reading `len` bytes.
         let written = unsafe { libc::write(self.0, buf.as_ptr().cast(), len) };
         usize::try_from(written).map_err(|_| io::Error::last_os_error())
