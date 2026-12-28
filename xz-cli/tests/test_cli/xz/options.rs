@@ -1,7 +1,5 @@
-//! Parsing of the options of `xz` and of the programs that are `xz` under another name, like
-//! upstream: repeated and clustered options, `-v` and `-q` counters, the options in
-//! `XZ_DEFAULTS` and `XZ_OPT`, the errors of `getopt_long()` and the debugging output of
-//! `-vv`.
+//! Option parsing of `xz` and its aliases: repeated and clustered options, the `-v`/`-q`
+//! counters, `XZ_DEFAULTS` and `XZ_OPT`, `getopt_long()` errors and the `-vv` debug output.
 
 use crate::add_test;
 use crate::common::{
@@ -21,8 +19,7 @@ const NOTHING: &[u8] = b"";
 /// Beginning of an `.xz` Stream.
 const XZ_MAGIC: &[u8] = b"\xfd7zXZ\0";
 
-/// Returns a fixture with the test file, compressed into `plain.txt.xz` and `plain.txt.lzma`
-/// too.
+/// Returns a fixture with the test file and its `plain.txt.xz` and `plain.txt.lzma`.
 async fn fixture() -> Fixture {
     let mut fixture = Fixture::with_file(PLAIN, DATA);
     let plain = fixture.path(PLAIN);
@@ -33,11 +30,8 @@ async fn fixture() -> Fixture {
     fixture
 }
 
-/// Whether upstream uses the `getopt_long()` of the BSD C library on this platform, which is
-/// that of macOS and the BSDs, rather than that of GNU.
-///
-/// The same platforms as `BSD_MESSAGES` in `xz-cli/utils/getopt.rs`, which an integration
-/// test can't import.
+/// Whether `getopt_long()` messages follow the BSD C library (macOS and the BSDs) rather
+/// than GNU. Mirrors `BSD_MESSAGES` in `xz-cli/utils/getopt.rs`, which tests can't import.
 pub(super) const BSD_GETOPT: bool = cfg!(any(
     target_os = "macos",
     target_os = "ios",
@@ -47,15 +41,12 @@ pub(super) const BSD_GETOPT: bool = cfg!(any(
     target_os = "openbsd"
 ));
 
-/// Whether a `-` in a cluster of short options starts a long option on this platform, like
-/// with the `getopt_long()` of the C library of Apple.
-///
-/// The same platforms as `LONG_OPTIONS_IN_CLUSTERS` in `xz-cli/utils/getopt.rs`, which an
-/// integration test can't import.
+/// Whether a `-` in a cluster of short options starts a long option, as with Apple's
+/// `getopt_long()`. Mirrors `LONG_OPTIONS_IN_CLUSTERS` in `xz-cli/utils/getopt.rs`.
 pub(crate) const LONG_OPTIONS_IN_CLUSTERS: bool = cfg!(any(target_os = "macos", target_os = "ios"));
 
-/// Returns the message of `getopt_long()` of the platform prefixed with `program`: `bsd` on
-/// macOS and the BSDs, whose C library upstream uses there, and `gnu` elsewhere.
+/// Returns the platform's `getopt_long()` message prefixed with `program`: `bsd` on macOS and
+/// the BSDs, `gnu` elsewhere.
 pub(crate) fn getopt(program: &str, bsd: &str, gnu: &str) -> String {
     let message = if BSD_GETOPT { bsd } else { gnu };
     format!("{program}: {message}\n")
@@ -66,12 +57,11 @@ pub(super) fn try_help(program: &str) -> String {
     format!("{program}: Try '{program} --help' for more information.\n")
 }
 
-/// Runs `program` with `args`, where `{}` stands for the directory of `fixture`, and the
-/// environment variables `env`, checks the exit status, standard output and diagnostics, and
-/// compares them with those of upstream if it is installed.
+/// Runs `program` with `args` (where `{}` stands for the fixture directory) and `env`, checks
+/// the exit status, stdout and stderr, and compares them with upstream if installed.
 ///
-/// Upstream names itself as it is invoked, by its path, also within its messages, which is
-/// replaced with the name of the program.
+/// Upstream is run by path and names itself so in messages; the path is replaced with
+/// `program` before comparing.
 async fn check(
     fixture: &mut Fixture,
     program: &str,
@@ -113,9 +103,8 @@ async fn check(
     }
 }
 
-// Test that, like upstream, the last of the options that set the operation mode wins, that
-// flags may be repeated, and that the programs that are `xz` under another name accept all
-// of its options.
+// The last operation mode option wins, flags may be repeated, and the aliases accept all
+// options of `xz`.
 add_test!(last_mode_wins_and_flags_repeat, async {
     let mut fixture = fixture().await;
     let missing = "{}/missing: No such file or directory\n";
@@ -182,8 +171,8 @@ add_test!(last_mode_wins_and_flags_repeat, async {
     }
 });
 
-// Test that, like upstream, `--format=lzip` decompresses only lzip files, and that it is
-// refused for compression before any file is processed and with `--list`.
+// `--format=lzip` decompresses only lzip files and is refused for compression (before any
+// file is processed) and with `--list`.
 add_test!(lzip_format_only_decompresses, async {
     let mut fixture = fixture().await;
     Vector::bundled("good-1-v1.lz").copy_to(fixture.root_dir_path());
@@ -234,8 +223,7 @@ add_test!(lzip_format_only_decompresses, async {
     assert!(!fixture.file_exists("good-1-v1"));
 });
 
-// Test that, like upstream, `-d --format=lzip` writes the output without the `.lz` suffix,
-// and also decodes an lzip file whose name has the `.xz` suffix.
+// `-d --format=lzip` strips the `.lz` suffix, and also decodes an lzip file named `.xz`.
 add_test!(lzip_format_decompresses_to_files, async {
     let expected: &[u8] = b"Hello\nWorld!\n";
     let vector = Vector::bundled("good-1-v1.lz");
@@ -264,10 +252,9 @@ add_test!(lzip_format_decompresses_to_files, async {
     }
 });
 
-// Test that `--format=lzip` handles the data after an lzip member like the automatic format
-// detection of upstream: it decodes further members, ignores trailing garbage, reports
-// trailing data that starts with the lzip magic as truncated, and ignores everything after
-// the first member with `--single-stream`.
+// After an lzip member, `--format=lzip` decodes further members, ignores trailing garbage,
+// reports trailing data starting with the lzip magic as truncated, and with
+// `--single-stream` ignores everything after the first member.
 add_test!(lzip_format_handles_trailing_data, async {
     let mut fixture = fixture().await;
     for name in [
@@ -318,8 +305,8 @@ add_test!(lzip_format_handles_trailing_data, async {
     }
 });
 
-// Test that `-v` and `-q` raise and lower the verbosity like upstream, so that `-qv` cancels
-// out, and that errors are reported with the verbosity of the options before them.
+// `-v` and `-q` raise and lower the verbosity, so `-qv` cancels out, and an error is
+// reported with the verbosity set by the options before it.
 add_test!(verbose_and_quiet_are_counters, async {
     let mut fixture = fixture().await;
     let missing = "xz: {}/missing: No such file or directory\n";
@@ -344,8 +331,8 @@ add_test!(verbose_and_quiet_are_counters, async {
     }
 });
 
-// Test that options that `getopt_long()` rejects are reported with its message followed by
-// the hint to try `--help`, which `-q` suppresses, like upstream.
+// Options rejected by `getopt_long()` get its message and the `--help` hint, which `-q`
+// suppresses.
 add_test!(usage_errors_are_reported_like_upstream, async {
     let mut fixture = fixture().await;
     let cases = [
@@ -406,10 +393,9 @@ add_test!(usage_errors_are_reported_like_upstream, async {
     }
 });
 
-// Test that, like upstream with the C library of Apple, a `-` in a cluster of short options
-// starts a long option named by the rest of the cluster, and that one that ends the cluster
-// is rejected with only the hint to try `--help`. Elsewhere, like with GNU, it is an invalid
-// short option.
+// With Apple's C library, a `-` in a cluster of short options starts a long option named by
+// the rest of the cluster, and a trailing `-` gets only the `--help` hint. Elsewhere it is an
+// invalid short option.
 add_test!(long_options_in_short_option_clusters, async {
     let mut fixture = fixture().await;
     let error = |program: &str, message: &str| format!("{program}: {message}\n");
@@ -477,9 +463,9 @@ add_test!(long_options_in_short_option_clusters, async {
     }
 });
 
-// Test that the options in `XZ_DEFAULTS` and then `XZ_OPT` are parsed before those on the
-// command line, that the operands in them are ignored, that they may set memory usage limits
-// the way the man page of upstream suggests, and that `POSIXLY_CORRECT` is honoured.
+// `XZ_DEFAULTS` and then `XZ_OPT` are parsed before the command line, operands in them are
+// ignored, they can set memory limits as the man page suggests, and `POSIXLY_CORRECT` is
+// honoured.
 add_test!(environment_options_are_parsed_first, async {
     let mut fixture = fixture().await;
     let too_low = "xz: Memory usage limit is too low for the given filter setup.\n\
@@ -593,7 +579,7 @@ add_test!(environment_options_are_parsed_first, async {
     }
 });
 
-// Test that `--info-memory` shows the limits set by the options before it like upstream.
+// `--info-memory` shows the limits set by the options before it.
 add_test!(info_memory_shows_limits_like_upstream, async {
     let mut fixture = fixture().await;
     let output = fixture
@@ -629,9 +615,8 @@ add_test!(info_memory_shows_limits_like_upstream, async {
     );
 });
 
-// The vendored liblzma is that of the reference release of upstream XZ Utils, and a system
-// liblzma is only used if it isn't older, so `--robot --version` reports at least that
-// release as the version of both `xz` and liblzma.
+// Both the bundled liblzma and any system liblzma used instead are at least the reference
+// XZ Utils release, so `--robot --version` reports at least that for `xz` and liblzma.
 add_test!(robot_version_is_at_least_reference_release, async {
     let mut parts = UPSTREAM_VERSION
         .split('.')
@@ -660,8 +645,8 @@ add_test!(robot_version_is_at_least_reference_release, async {
     }
 });
 
-// Test that `--help` and `--long-help` show the options like upstream, under the name of
-// the program, up to the addresses of upstream that follow them.
+// `--help` and `--long-help` show the options under the program's name; upstream's text
+// matches ours up to the addresses it appends.
 add_test!(help_lists_options_under_program_name, async {
     let mut fixture = fixture().await;
     for (program, option) in [("xz", "--help"), ("unxz", "-H"), ("lzcat", "--long-help")] {
@@ -707,8 +692,7 @@ fn program_lines(output: &Output, programs: &[&str]) -> Vec<String> {
         .collect()
 }
 
-// Test that `-vv` shows the filter chain, the number of threads and the memory usage like
-// upstream before compressing.
+// `-vv` shows the filter chain, the thread count and the memory usage before compressing.
 add_test!(debug_output_shows_compression_settings, async {
     let mut fixture = fixture().await;
     let plain = fixture.path(PLAIN);
@@ -744,8 +728,7 @@ add_test!(debug_output_shows_compression_settings, async {
                  of 1500 MiB",
             ],
         ),
-        // Like upstream, explicit numbers of threads aren't limited by the processors of the
-        // host, only by the memory usage limit.
+        // An explicit thread count is limited only by memory, not by the processor count.
         (
             &["-vvc", "-T64", "-M", "8GiB"],
             &[
@@ -821,7 +804,7 @@ add_test!(debug_output_shows_compression_settings, async {
         assert_eq!(lines.get(1), upstream_lines.get(1), "differs from upstream");
     }
 
-    // Like upstream, the settings are reported before a memory usage limit that is too low.
+    // The settings are reported before the error about a too-low memory limit.
     let output = fixture
         .run_cargo_like_upstream(
             "xz",

@@ -1,9 +1,8 @@
-//! Numbers in the output and the messages of `xz`, which like upstream `xz` 5.8 are
-//! formatted in the conventions of the locale (`LC_NUMERIC`): with the thousands separator
-//! and the decimal point of the locale, except with `--robot`.
+//! Numbers in the output and messages of `xz`, which use the thousands separator and decimal
+//! point of `LC_NUMERIC`, except with `--robot`.
 //!
-//! The locale is set explicitly, and the tests of a locale that doesn't exist are skipped.
-//! If upstream `xz` is installed, the output is also compared with it.
+//! Locales that don't exist on the system are skipped. If upstream `xz` is installed, its
+//! output is compared too.
 
 use crate::add_test;
 use crate::common::Fixture;
@@ -47,12 +46,10 @@ fn locale_exists(name: &std::ffi::CStr) -> bool {
     true
 }
 
-/// Runs `xz` with `args`, in which `@` stands for the directory of `fixture`, like upstream
-/// with the environment variables `env_vars`, and returns its exit code, standard output and
-/// diagnostics with the directory of the fixture removed.
+/// Runs `xz` with `args` (where `@` stands for the fixture directory) and `env_vars`, and
+/// returns its exit code, stdout and stderr with the fixture directory stripped.
 ///
-/// Unless `like_upstream` is `false`, the results are also compared with upstream, if it is
-/// installed.
+/// If `like_upstream` is set, the results are also compared with upstream when installed.
 async fn run_xz_with_env(
     fixture: &mut Fixture,
     env_vars: &[(&str, &str)],
@@ -76,8 +73,7 @@ async fn run_xz_with_env(
     )
 }
 
-/// Runs `xz` with `args` like [`run_xz_with_env`] in the locale `locale`, and compares the
-/// results with upstream.
+/// Runs [`run_xz_with_env`] in `locale`, comparing with upstream.
 async fn run_xz(
     fixture: &mut Fixture,
     locale: &str,
@@ -86,9 +82,8 @@ async fn run_xz(
     run_xz_with_env(fixture, &[("LC_ALL", locale)], args, true).await
 }
 
-// Like upstream, the sizes and counts are grouped with the thousands separator of the
-// locale, and the decimal numbers have its decimal point, in the listing, in the final
-// statistics of --verbose and in the messages about the memory usage limit.
+// The listing, the --verbose statistics and the memory limit messages use the locale's
+// thousands separator and decimal point.
 add_test!(numbers_are_formatted_in_the_locale, async {
     let mut fixture = fixture().await;
     let cases = [
@@ -149,8 +144,8 @@ add_test!(numbers_are_formatted_in_the_locale, async {
         assert_eq!(code, Some(0), "{locale}");
         assert!(stdout.contains(verbose_list), "{locale}: {stdout}");
 
-        // The final statistics are followed by the elapsed time if it is at least a second,
-        // so they are neither compared with upstream nor with the time.
+        // The elapsed time is appended after a second, so it is cut off and upstream isn't
+        // compared.
         let (code, _, stderr) = run_xz_with_env(
             &mut fixture,
             &[("LC_ALL", locale)],
@@ -174,9 +169,8 @@ add_test!(numbers_are_formatted_in_the_locale, async {
     }
 });
 
-// Like upstream, the numbers of the totals of the listing are padded to a width in bytes
-// instead of characters, which differs if the thousands separator isn't ASCII, such as the
-// no-break space of the French and the Russian locales.
+// The listing totals are padded to a width in bytes, not characters, which shows with a
+// non-ASCII thousands separator such as the no-break space of French and Russian.
 add_test!(totals_are_padded_to_bytes, async {
     let mut fixture = fixture().await;
     let Some(locale) = [c"fr_FR.UTF-8", c"ru_RU.UTF-8"]
@@ -213,7 +207,7 @@ add_test!(totals_are_padded_to_bytes, async {
     );
 });
 
-// Like upstream, numbers are formatted as in the C locale with --robot.
+// With --robot, numbers are formatted as in the C locale.
 add_test!(robot_numbers_are_formatted_in_c_locale, async {
     let mut fixture = fixture().await;
     for locale in [c"en_US.UTF-8", c"de_DE.UTF-8"] {
@@ -248,10 +242,9 @@ add_test!(robot_numbers_are_formatted_in_c_locale, async {
     }
 });
 
-// Like upstream, whose setlocale(LC_ALL, "") fails as a whole, numbers are formatted as in the
-// C locale if the locale of another category in the environment doesn't exist, as it may on
-// a server reached with SSH from macOS, which passes LC_CTYPE=UTF-8. Of the locales, en_US is
-// the one most likely to exist, such as on CI runners.
+// If any locale category in the environment is invalid, `setlocale(LC_ALL, "")` fails as a
+// whole and numbers stay in the C locale. This happens over SSH from macOS, which passes
+// LC_CTYPE=UTF-8. en_US is the locale most likely to exist on CI runners.
 add_test!(invalid_locale_category_keeps_c_locale, async {
     let mut fixture = fixture().await;
     for (locale, localized) in [

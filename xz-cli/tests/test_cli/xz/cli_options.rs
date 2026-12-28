@@ -9,7 +9,7 @@ use crate::common::{
 };
 use crate::{KB, MB};
 
-// Test all compression levels (0-9)
+// Every preset level from 0 to 9 round-trips.
 add_test!(compression_levels, async {
     const FILE_NAME: &str = "levels_test.txt";
     let data = generate_random_data(MB);
@@ -20,7 +20,6 @@ add_test!(compression_levels, async {
         let file_path = fixture.path(FILE_NAME);
         let compressed_path = fixture.compressed_path(FILE_NAME);
 
-        // Compress with specific level
         let output = fixture
             .run_cargo("xz", &[&format!("-{level}"), "-k", &file_path])
             .await;
@@ -28,7 +27,6 @@ add_test!(compression_levels, async {
 
         fixture.remove_file(FILE_NAME);
 
-        // Decompress and verify
         let output = fixture.run_cargo("xz", &["-d", &compressed_path]).await;
         assert!(output.status.success());
 
@@ -36,7 +34,7 @@ add_test!(compression_levels, async {
     }
 });
 
-// Test -T (threads) option
+// Data compressed with various thread counts round-trips.
 add_test!(thread_option, async {
     const FILE_NAME: &str = "thread_test.txt";
     let data = generate_random_data(MB);
@@ -52,7 +50,6 @@ add_test!(thread_option, async {
             .await;
         assert!(output.status.success());
 
-        // Verify decompression works
         let output = fixture
             .run_cargo("xz", &["-d", "-f", &compressed_path])
             .await;
@@ -62,7 +59,7 @@ add_test!(thread_option, async {
     }
 });
 
-// Test -M (memory limit) option
+// Compression succeeds under a memory limit by shrinking the dictionary.
 add_test!(memory_limit_option, async {
     const FILE_NAME: &str = "memory_test.txt";
     let data = generate_random_data(4 * MB);
@@ -72,13 +69,12 @@ add_test!(memory_limit_option, async {
     let file_path = fixture.path(FILE_NAME);
     let compressed_path = fixture.compressed_path(FILE_NAME);
 
-    // Test with a memory limit that the default preset meets only with a smaller dictionary.
+    // The default preset fits this limit only with a smaller dictionary.
     let output = fixture
         .run_cargo("xz", &["-M", "50MiB", "-k", &file_path])
         .await;
     assert!(output.status.success());
 
-    // Verify decompression works
     let output = fixture
         .run_cargo("xz", &["-d", "-f", &compressed_path])
         .await;
@@ -87,22 +83,28 @@ add_test!(memory_limit_option, async {
     fixture.assert_files(&[FILE_NAME], &[&data]);
 });
 
+// The generated `abc` data of the upstream test suite round-trips with every preset and
+// filter chain of that suite.
 add_test!(upstream_generated_abc_roundtrip, async {
     let data = generated_abc();
     assert_generated_roundtrip("compress_generated_abc", &data).await;
 });
 
+// The generated `random` data of the upstream test suite round-trips with every preset and
+// filter chain of that suite.
 add_test!(upstream_generated_random_roundtrip, async {
     let data = generated_random();
     assert_generated_roundtrip("compress_generated_random", &data).await;
 });
 
+// The generated `text` data of the upstream test suite round-trips with every preset and
+// filter chain of that suite.
 add_test!(upstream_generated_text_roundtrip, async {
     let data = generated_text();
     assert_generated_roundtrip("compress_generated_text", &data).await;
 });
 
-// `--lzma1` is only meaningful with `--format=lzma`, but it should be accepted and work.
+// `--lzma1` with `--format=lzma` round-trips.
 add_test!(lzma1_options_roundtrip, async {
     const FILE_NAME: &str = "lzma1.txt";
 
@@ -134,7 +136,7 @@ add_test!(lzma1_options_roundtrip, async {
     fixture.assert_files(&[FILE_NAME], &[data]);
 });
 
-// Test invalid `--lzma1` option.
+// An out-of-range `--lzma1` option is rejected.
 add_test!(lzma1_options_invalid_rejected, async {
     const FILE_NAME: &str = "lzma1_invalid.txt";
 
@@ -154,7 +156,7 @@ add_test!(lzma1_options_invalid_rejected, async {
     );
 });
 
-// Test -v (verbose) option
+// -v prints something when compressing and decompressing.
 add_test!(verbose_option, async {
     const FILE_NAME: &str = "verbose_test.txt";
     let data = generate_random_data(KB);
@@ -164,16 +166,13 @@ add_test!(verbose_option, async {
     let file_path = fixture.path(FILE_NAME);
     let compressed_path = fixture.compressed_path(FILE_NAME);
 
-    // Compress with verbose
     let output = fixture.run_cargo("xz", &["-v", "-k", &file_path]).await;
     assert!(output.status.success());
 
-    // Verbose output should contain information
     assert!(!output.stderr.is_empty() || !output.stdout.is_empty());
 
     fixture.remove_file(FILE_NAME);
 
-    // Decompress with verbose
     let output = fixture
         .run_cargo("xz", &["-v", "-d", &compressed_path])
         .await;
@@ -181,7 +180,7 @@ add_test!(verbose_option, async {
     assert!(!output.stderr.is_empty() || !output.stdout.is_empty());
 });
 
-// Test -q (quiet) option
+// -q prints nothing on success.
 add_test!(quiet_option, async {
     const FILE_NAME: &str = "quiet_test.txt";
     let data = generate_random_data(KB);
@@ -190,15 +189,13 @@ add_test!(quiet_option, async {
 
     let file_path = fixture.path(FILE_NAME);
 
-    // Compress with quiet
     let output = fixture.run_cargo("xz", &["-q", &file_path]).await;
     assert!(output.status.success());
 
-    // No output expected (unless there's an error)
     assert!(output.stderr.is_empty());
 });
 
-// Test -qq (double quiet) option suppresses errors too
+// -qq prints nothing on success.
 add_test!(double_quiet_option, async {
     const FILE_NAME: &str = "double_quiet_test.txt";
     let data = generate_random_data(KB);
@@ -207,16 +204,14 @@ add_test!(double_quiet_option, async {
 
     let file_path = fixture.path(FILE_NAME);
 
-    // Compress with double quiet (-qq)
     let output = fixture.run_cargo("xz", &["-qq", &file_path]).await;
     assert!(output.status.success());
 
-    // No output expected at all
     assert!(output.stderr.is_empty());
     assert!(output.stdout.is_empty());
 });
 
-// Test -q doesn't suppress runtime errors (but does suppress warnings elsewhere)
+// -q still prints errors.
 add_test!(quiet_does_not_suppress_errors, async {
     let mut fixture = Fixture::with_file("dummy.txt", b"dummy");
 
@@ -227,7 +222,7 @@ add_test!(quiet_does_not_suppress_errors, async {
     assert!(!output.stderr.is_empty());
 });
 
-// Test -qq suppresses runtime error messages like upstream xz
+// -qq suppresses error messages but not the failure status.
 add_test!(double_quiet_suppresses_errors, async {
     let mut fixture = Fixture::with_file("dummy.txt", b"dummy");
 
@@ -238,7 +233,7 @@ add_test!(double_quiet_suppresses_errors, async {
     assert!(output.stderr.is_empty());
 });
 
-// Test -q suppresses warning-like messages ("already has .xz suffix, skipping")
+// -q suppresses warnings such as "already has .xz suffix, skipping".
 add_test!(quiet_suppresses_already_has_suffix_warning, async {
     const FILE_NAME: &str = "already_warning.xz";
     let data = generate_random_data(KB);
@@ -251,8 +246,8 @@ add_test!(quiet_suppresses_already_has_suffix_warning, async {
     assert!(output.stderr.is_empty());
 });
 
-// Test that -Q/--no-warn keeps warnings from affecting the exit status but still reports
-// them, while errors still make xz exit with status 1, like upstream.
+// -Q/--no-warn still prints warnings but keeps them from affecting the exit status; errors
+// still exit with status 1.
 add_test!(no_warn_keeps_warnings_from_affecting_exit_status, async {
     let mut fixture = Fixture::with_file("already.xz", b"data");
     std::fs::create_dir(fixture.path("dir")).unwrap();
@@ -302,7 +297,7 @@ add_test!(no_warn_keeps_warnings_from_affecting_exit_status, async {
     }
 });
 
-// Test multiple files compression
+// Several files named on the command line are all compressed.
 add_test!(multiple_files, async {
     const FILE_1: &str = "file1.txt";
     const FILE_2: &str = "file2.txt";
@@ -318,19 +313,17 @@ add_test!(multiple_files, async {
     let file_path_2 = fixture.path(FILE_2);
     let file_path_3 = fixture.path(FILE_3);
 
-    // Compress all files at once
     let output = fixture
         .run_cargo("xz", &["-k", &file_path_1, &file_path_2, &file_path_3])
         .await;
     assert!(output.status.success());
 
-    // All compressed files should exist
     assert!(fixture.file_exists(&format!("{FILE_1}.xz")));
     assert!(fixture.file_exists(&format!("{FILE_2}.xz")));
     assert!(fixture.file_exists(&format!("{FILE_3}.xz")));
 });
 
-// Test --files[=FILE] reads newline-delimited file names from a file.
+// --files=FILE reads newline-delimited file names from a file.
 add_test!(files_option_reads_list_from_file, async {
     use std::fs;
 
@@ -359,7 +352,7 @@ add_test!(files_option_reads_list_from_file, async {
     assert!(!fixture.file_exists(&format!("{LIST_FILE}.xz")));
 });
 
-// Test --files reads newline-delimited file names from stdin when FILE is omitted.
+// --files without FILE reads newline-delimited file names from stdin.
 add_test!(files_option_reads_list_from_stdin, async {
     const FILE_1: &str = "files_stdin_input_1.txt";
     const FILE_2: &str = "files_stdin_input_2.txt";
@@ -385,7 +378,7 @@ add_test!(files_option_reads_list_from_stdin, async {
     assert!(fixture.file_exists(&format!("{FILE_2}.xz")));
 });
 
-// Test --files0[=FILE] reads NUL-delimited file names from a file.
+// --files0=FILE reads NUL-delimited file names from a file.
 add_test!(files0_option_reads_list_from_file, async {
     use std::fs;
 
@@ -419,7 +412,7 @@ add_test!(files0_option_reads_list_from_file, async {
     assert!(!fixture.file_exists(&format!("{LIST_FILE}.xz")));
 });
 
-// Test --files0 reads NUL-delimited file names from stdin when FILE is omitted.
+// --files0 without FILE reads NUL-delimited file names from stdin.
 add_test!(files0_option_reads_list_from_stdin, async {
     const FILE_1: &str = "files0_stdin_input_1.txt";
     const FILE_2: &str = "files0_stdin_input_2.txt";
@@ -445,11 +438,9 @@ add_test!(files0_option_reads_list_from_stdin, async {
     assert!(fixture.file_exists(&format!("{FILE_2}.xz")));
 });
 
-/// Runs our `xz` with `args` in `dir`, writing `stdin` to its standard input, and returns its
-/// exit status and output.
+/// Runs `xz` with `args` in `dir` and `stdin` as standard input.
 ///
-/// All of `stdin` is written before the output is read, so the input and the output must be
-/// small enough to fit in a pipe buffer.
+/// All of `stdin` is written before the output is read, so both must fit in a pipe buffer.
 fn run_xz_in(dir: &Path, args: &[&str], stdin: &[u8]) -> process::Output {
     let mut child = BinaryType::cargo("xz")
         .command()
@@ -469,8 +460,7 @@ fn run_xz_in(dir: &Path, args: &[&str], stdin: &[u8]) -> process::Output {
     child.wait_with_output().unwrap()
 }
 
-/// Like upstream, a `-` read from the list given with `--files` or `--files0` names a file,
-/// unlike on the command line, where it stands for standard input.
+/// A `-` in a `--files`/`--files0` list names a file, not standard input.
 #[test]
 fn dash_in_file_list_is_a_file_name() {
     let dir = tempfile::tempdir().unwrap();
@@ -487,7 +477,7 @@ fn dash_in_file_list_is_a_file_name() {
         assert_eq!(decompressed.stdout, SAMPLE_TEXT.as_bytes(), "{args:?}");
     }
 
-    // Standard input is not read even though the list is not read from it.
+    // Standard input isn't read even when the list comes from a file.
     std::fs::write(dir.path().join("list"), b"-\n").unwrap();
     let output = run_xz_in(dir.path(), &["-k", "--files=list"], b"standard input");
     assert_eq!(output.status.code(), Some(0));
@@ -506,9 +496,8 @@ fn dash_in_file_list_is_a_file_name() {
     );
 }
 
-/// Like upstream, standard input named with `-` on the command line is refused if the list
-/// given with `--files` or `--files0` is read from it, and the other files are processed.
-/// The list is read from standard input only if the option is given without `=FILE`.
+/// A `-` operand is refused while the `--files`/`--files0` list is read from standard input,
+/// and the other files are still processed.
 #[test]
 fn stdin_is_refused_when_file_list_is_read_from_it() {
     let dir = tempfile::tempdir().unwrap();
@@ -516,8 +505,7 @@ fn stdin_is_refused_when_file_list_is_read_from_it() {
     let refused = "xz: Cannot read data from standard input when reading filenames from \
                    standard input\n";
 
-    // Like upstream, which declares the options with an optional argument, a `-` after them
-    // is not their value.
+    // The argument of these options is optional, so a separate `-` is an operand.
     for (args, list) in [
         (&["-c", "-", "--files"][..], &b"file\n"[..]),
         (&["-c", "-", "--files0"][..], &b"file\0"[..]),
@@ -549,8 +537,8 @@ fn stdin_is_refused_when_file_list_is_read_from_it() {
     assert_eq!(decompressed.stdout, SAMPLE_TEXT.repeat(2).as_bytes());
 }
 
-/// Like upstream, `--files=-` and `--files0=-` read the list from a file named `-`, so
-/// standard input may be named with `-` on the command line.
+/// `--files=-` and `--files0=-` read the list from a file named `-`, leaving standard input
+/// free for a `-` operand.
 #[test]
 fn file_list_named_dash_is_a_file() {
     let dir = tempfile::tempdir().unwrap();
@@ -573,9 +561,8 @@ fn file_list_named_dash_is_a_file() {
     }
 }
 
-/// Like upstream, which reads one name at a time from the list given with `--files` or
-/// `--files0`, a last name that isn't terminated is reported after the names before it are
-/// processed, and is not processed.
+/// An unterminated last name in a file list is reported and skipped after the names before it
+/// have been processed.
 #[test]
 fn unterminated_last_name_in_file_list_is_an_error() {
     let dir = tempfile::tempdir().unwrap();
@@ -627,8 +614,8 @@ fn unterminated_last_name_in_file_list_is_an_error() {
     );
 }
 
-/// Like upstream, a NUL byte in the list given with `--files` ends the list with an error
-/// that suggests `--files0`, after the names before it are processed.
+/// A NUL byte in a `--files` list ends it with an error suggesting `--files0`, after the names
+/// before it have been processed.
 #[test]
 fn nul_byte_in_files_list_is_an_error() {
     let dir = tempfile::tempdir().unwrap();
@@ -654,9 +641,8 @@ fn nul_byte_in_files_list_is_an_error() {
     }
 }
 
-/// Like upstream, which reads the list given with `--files` or `--files0` after it processes
-/// the files named on the command line, an error in reading the list is reported after they
-/// are processed.
+/// The file list is read after the command-line operands, so a read error in it comes after
+/// they are processed.
 #[cfg(unix)]
 #[test]
 fn file_list_read_error_is_reported_after_operands() {
@@ -689,8 +675,7 @@ fn file_list_read_error_is_reported_after_operands() {
     }
 }
 
-/// Like upstream, an error in reading the list given with `--files` is reported after the
-/// files named on the command line are listed with `--list`.
+/// With `--list`, a read error in the `--files` list comes after the operands are listed.
 #[cfg(unix)]
 #[test]
 fn file_list_read_error_is_reported_after_listed_operands() {
@@ -715,8 +700,7 @@ fn file_list_read_error_is_reported_after_listed_operands() {
     }
 }
 
-/// Like upstream on POSIX systems, a CR before the LF that ends a name in the list given with
-/// `--files` is part of the name.
+/// On POSIX systems a CR before the LF ending a name in a `--files` list is part of the name.
 #[cfg(unix)]
 #[test]
 fn files_list_keeps_carriage_return() {
@@ -739,8 +723,7 @@ fn files_list_keeps_carriage_return() {
     }
 }
 
-/// Like upstream, standard input is not processed if no files are named on the command line
-/// but a list is given with `--files` or `--files0`, even if the list is empty.
+/// Standard input isn't processed when a file list is given, even an empty one.
 #[test]
 fn stdin_is_not_read_with_empty_file_list() {
     let dir = tempfile::tempdir().unwrap();
@@ -758,11 +741,9 @@ fn stdin_is_not_read_with_empty_file_list() {
     }
 }
 
-/// Like upstream, which opens the list given with `--files` or `--files0` as soon as it
-/// parses the option, an error in opening the list is reported instead of the errors of the
-/// options after it and of the checks of the settings, but not instead of the error of an
-/// invalid option before it. An empty name of the list is not a usage error but fails to
-/// open.
+/// The file list is opened as soon as its option is parsed, so a failure to open it hides
+/// errors in later options and settings but not in earlier ones. An empty list name simply
+/// fails to open.
 #[test]
 fn file_list_is_opened_when_its_option_is_parsed() {
     let dir = tempfile::tempdir().unwrap();
@@ -797,8 +778,7 @@ fn file_list_is_opened_when_its_option_is_parsed() {
     }
 }
 
-/// Like upstream, diagnostics about standard input named with `-` on the command line name
-/// it `(stdin)`.
+/// Diagnostics call standard input `(stdin)`, also when it is given as `-`.
 #[test]
 fn stdin_operand_is_named_stdin_in_diagnostics() {
     let dir = tempfile::tempdir().unwrap();
@@ -814,8 +794,8 @@ fn stdin_operand_is_named_stdin_in_diagnostics() {
     }
 }
 
-// Like upstream, an empty file name is skipped with an error before anything else is done
-// with it, instead of standard input being read, and the remaining files are processed.
+// An empty file name is skipped with an error rather than treated as standard input, and the
+// remaining files are processed.
 add_test!(empty_file_name_is_skipped, async {
     let mut fixture = Fixture::with_file("file", SAMPLE_TEXT.as_bytes());
     let plain = fixture.path("file");
@@ -848,7 +828,7 @@ add_test!(empty_file_name_is_skipped, async {
     assert_eq!(output.stdout, SAMPLE_TEXT);
     assert_eq!(output.stderr, skipped.repeat(2));
 
-    // Like upstream, the file is numbered in the list of `--verbose`.
+    // The skipped name still counts in the `--verbose` file numbering.
     let output = fixture
         .run_cargo_like_upstream("xz", &["-lv", "", &compressed], b"")
         .await;
@@ -874,7 +854,7 @@ add_test!(empty_file_name_is_skipped, async {
     }
 });
 
-// Test -e (extreme) option
+// -e -9 round-trips.
 add_test!(extreme_option, async {
     const FILE_NAME: &str = "extreme_test.txt";
     let data = generate_random_data(MB);
@@ -884,7 +864,6 @@ add_test!(extreme_option, async {
     let file_path = fixture.path(FILE_NAME);
     let compressed_path = fixture.compressed_path(FILE_NAME);
 
-    // Compress with extreme mode
     let output = fixture
         .run_cargo("xz", &["-e", "-9", "-k", &file_path])
         .await;
@@ -892,14 +871,13 @@ add_test!(extreme_option, async {
 
     fixture.remove_file(FILE_NAME);
 
-    // Verify decompression works
     let output = fixture.run_cargo("xz", &["-d", &compressed_path]).await;
     assert!(output.status.success());
 
     fixture.assert_files(&[FILE_NAME], &[&data]);
 });
 
-// Test --stdout option (long form)
+// --stdout writes to standard output and keeps the input.
 add_test!(stdout_long_option, async {
     const FILE_NAME: &str = "stdout_long_test.txt";
     let data = generate_random_data(KB);
@@ -911,12 +889,11 @@ add_test!(stdout_long_option, async {
     let output = fixture.run_cargo("xz", &["--stdout", &file_path]).await;
     assert!(output.status.success());
 
-    // Original file should still exist
     assert!(fixture.file_exists(FILE_NAME));
     assert!(!output.stdout.is_empty());
 });
 
-// `xz -d -T4` should still succeed with the default auto-detect format.
+// `xz -d -T4` works with the default auto-detected format.
 add_test!(threaded_auto_decompression_does_not_fail, async {
     const FILE_NAME: &str = "threaded_auto_decode.txt";
     let data = generate_random_data(KB);
@@ -935,7 +912,7 @@ add_test!(threaded_auto_decompression_does_not_fail, async {
     assert!(output.stdout_raw == data);
 });
 
-// Test -S/--suffix option
+// -S appends the suffix as given and is accepted when decompressing.
 add_test!(custom_suffix_option, async {
     const FILE_NAME: &str = "suffix_test.txt";
     const CUSTOM_SUFFIX: &str = "custom";
@@ -943,36 +920,30 @@ add_test!(custom_suffix_option, async {
 
     let mut fixture = Fixture::with_file(FILE_NAME, &data);
     let file_path = fixture.path(FILE_NAME);
-    // Like upstream, the suffix is appended as it is, without adding a dot.
+    // No dot is added.
     let custom_compressed_name = format!("{FILE_NAME}{CUSTOM_SUFFIX}");
     let custom_compressed = fixture.path(&custom_compressed_name);
 
-    // Compress with custom suffix
     let output = fixture
         .run_cargo("xz", &["-S", CUSTOM_SUFFIX, "-k", &file_path])
         .await;
     assert!(output.status.success());
 
-    // Check that the file with custom suffix was created
     assert!(fixture.file_exists(&custom_compressed_name));
 
-    // Original file should still exist (we used -k)
     assert!(fixture.file_exists(FILE_NAME));
 
-    // Remove original before decompression
     fixture.remove_file(FILE_NAME);
 
-    // Decompress with custom suffix
     let output = fixture
         .run_cargo("xz", &["-d", "-S", CUSTOM_SUFFIX, &custom_compressed])
         .await;
     assert!(output.status.success());
 
-    // Verify decompressed content
     fixture.assert_files(&[FILE_NAME], &[&data]);
 });
 
-// Test --suffix with dot prefix
+// --suffix with a leading dot works both ways.
 add_test!(custom_suffix_with_dot, async {
     const FILE_NAME: &str = "suffix_dot_test.txt";
     const CUSTOM_SUFFIX: &str = ".myext";
@@ -983,29 +954,24 @@ add_test!(custom_suffix_with_dot, async {
     let custom_compressed_name = format!("{FILE_NAME}{CUSTOM_SUFFIX}");
     let custom_compressed = fixture.path(&custom_compressed_name);
 
-    // Compress with custom suffix (with leading dot)
     let output = fixture
         .run_cargo("xz", &["--suffix", CUSTOM_SUFFIX, "-k", &file_path])
         .await;
     assert!(output.status.success());
 
-    // Check that the file with custom suffix was created
     assert!(fixture.file_exists(&custom_compressed_name));
 
-    // Remove original before decompression
     fixture.remove_file(FILE_NAME);
 
-    // Decompress with custom suffix
     let output = fixture
         .run_cargo("xz", &["-d", "--suffix", CUSTOM_SUFFIX, &custom_compressed])
         .await;
     assert!(output.status.success());
 
-    // Verify decompressed content
     fixture.assert_files(&[FILE_NAME], &[&data]);
 });
 
-// Test that compressing a file that already has the suffix produces a warning
+// A file that already has the target suffix, or `.xz`, is skipped.
 add_test!(custom_suffix_already_present, async {
     const FILE_NAME: &str = "already.xz";
     const CUSTOM_SUFFIX: &str = "custom";
@@ -1016,9 +982,7 @@ add_test!(custom_suffix_already_present, async {
     let file_path = fixture.path(FILE_NAME);
     let custom_path = fixture.path(CUSTOM_FILE);
 
-    // Try to compress a file that already has .xz extension
     let output = fixture.run_cargo("xz", &["-k", &file_path]).await;
-    // Should fail with a warning
     assert!(!output.status.success());
 
     let output = fixture
@@ -1026,7 +990,7 @@ add_test!(custom_suffix_already_present, async {
         .await;
     assert!(!output.status.success());
 
-    // File with .xz extension should be rejected even with a different custom suffix.
+    // `.xz` is rejected even when a different suffix is in use.
     let output = fixture
         .run_cargo("xz", &["-S", "newxz", "-k", &file_path])
         .await;
@@ -1037,9 +1001,8 @@ add_test!(custom_suffix_already_present, async {
     assert!(!fixture.file_exists("already.xz.newxz"));
 });
 
-// Test that output file names are derived from input file names like upstream: `.txz` and
-// `.tlz` become `.tar`, `.lz` is recognized, `--suffix` is used as it is and in addition to
-// the built-in suffixes, and suffixes are compared case-sensitively.
+// Output names: `.txz` and `.tlz` become `.tar`, `.lz` is recognized, `--suffix` is used
+// as given and alongside the built-in suffixes, and matching is case-sensitive.
 add_test!(output_name_is_derived_from_suffix, async {
     /// Expected outcome of a case.
     enum Outcome {
@@ -1123,8 +1086,7 @@ add_test!(output_name_is_derived_from_suffix, async {
             Output(output_name) => {
                 assert!(output.status.success(), "{context}: {}", output.stderr);
                 assert!(!fixture.file_exists(name), "{context}");
-                // Decompressed files must contain the original data, and compressed ones
-                // must decompress back to it.
+                // Compressed outputs must decompress back to the original data.
                 if *contents == data {
                     let output_path = fixture.path(output_name);
                     let decompressed = fixture.run_cargo("xz", &["-dc", &output_path]).await;
@@ -1147,7 +1109,7 @@ add_test!(output_name_is_derived_from_suffix, async {
     }
 });
 
-// Test --single-stream option decompresses only the first stream
+// --single-stream decompresses only the first Stream.
 add_test!(single_stream_option, async {
     use std::io::Write;
 
@@ -1164,13 +1126,11 @@ add_test!(single_stream_option, async {
     let compressed_path = fixture.compressed_path(FILE_NAME);
     let compressed_path_2 = fixture2.compressed_path(FILE_NAME_2);
 
-    // Compress both files
     let output = fixture.run_cargo("xz", &["-k", &file_path]).await;
     assert!(output.status.success());
     let output = fixture2.run_cargo("xz", &["-k", &file_path_2]).await;
     assert!(output.status.success());
 
-    // Create a concatenated stream by appending the two compressed files
     let concat_path = fixture.path("concatenated.xz");
     let compressed1 = std::fs::read(&compressed_path).unwrap();
     let compressed2 = std::fs::read(&compressed_path_2).unwrap();
@@ -1179,27 +1139,23 @@ add_test!(single_stream_option, async {
     concat_file.write_all(&compressed2).unwrap();
     drop(concat_file);
 
-    // Decompress with --single-stream (should only decompress first stream)
     let output = fixture
         .run_cargo("xz", &["-d", "--single-stream", "-c", &concat_path])
         .await;
     assert!(output.status.success());
 
-    // Output should only contain first stream data
     assert_eq!(output.stdout_raw, data1);
 
-    // Decompress without --single-stream (should decompress both streams)
+    // Without it, both Streams are decompressed.
     let output = fixture.run_cargo("xz", &["-d", "-c", &concat_path]).await;
     assert!(output.status.success());
 
-    // Output should contain both stream data concatenated
     let expected_both = [data1.as_slice(), data2.as_slice()].concat();
     assert_eq!(output.stdout_raw, expected_both);
 });
 
-// Test that `--single-stream` implies `--keep` like upstream since 5.7.1alpha, in every
-// binary that writes its output to a file and also when given in `XZ_OPT`: the input is
-// not removed, and like with `--keep`, an input with more than one hard link is accepted.
+// `--single-stream` implies `--keep` (as in upstream since 5.7.1alpha) in every binary and
+// via `XZ_OPT`: the input stays, and an input with several hard links is accepted.
 add_test!(single_stream_implies_keep, async {
     const FILE_NAME: &str = "single_stream_keep.txt";
     let data = SAMPLE_TEXT.as_bytes();
@@ -1218,9 +1174,8 @@ add_test!(single_stream_implies_keep, async {
     let xz_data = std::fs::read(&xz_path).expect("read the .xz file");
     let lzma_data = std::fs::read(&lzma_path).expect("read the .lzma file");
 
-    // Binary, options, input, output name and the expected output contents: the
-    // compression cases must recreate the files that `-k` wrote above, and the
-    // decompression cases must restore the original data.
+    // Binary, options, input, output name and expected contents. Compression must recreate
+    // what `-k` wrote above.
     type Case<'a> = (&'a str, &'a [&'a str], &'a str, &'a str, &'a [u8]);
     let cases: [Case; 6] = [
         ("xz", &["--single-stream"], &file_path, &xz_name, &xz_data),
@@ -1284,7 +1239,7 @@ add_test!(single_stream_implies_keep, async {
     );
 });
 
-// Test --ignore-check option skips integrity verification
+// --ignore-check still decompresses correctly.
 add_test!(ignore_check_option, async {
     const FILE_NAME: &str = "ignore_check_test.txt";
     let data = b"Test data for integrity check";
@@ -1293,29 +1248,25 @@ add_test!(ignore_check_option, async {
     let file_path = fixture.path(FILE_NAME);
     let compressed_path = fixture.compressed_path(FILE_NAME);
 
-    // Compress the file
     let output = fixture.run_cargo("xz", &["-k", &file_path]).await;
     assert!(output.status.success());
 
-    // Decompress with --ignore-check should work
     fixture.remove_file(FILE_NAME);
     let output = fixture
         .run_cargo("xz", &["-d", "--ignore-check", &compressed_path])
         .await;
     assert!(output.status.success());
 
-    // Verify data is correct
     fixture.assert_files(&[FILE_NAME], &[data]);
 });
 
-// Test --no-sparse option disables sparse output when decompressing to a file.
+// --no-sparse output allocates no fewer blocks than the default sparse output.
 add_test!(no_sparse_option_affects_output_allocation, async {
     use std::fs;
     use std::path::Path;
 
     const FILE_NAME: &str = "no_sparse_test.bin";
 
-    // Create a file with a large zero run that is a good candidate for sparseness.
     let mut data = Vec::new();
     data.extend_from_slice(b"ABC");
     data.extend(std::iter::repeat_n(0u8, 2 * MB));
@@ -1325,14 +1276,11 @@ add_test!(no_sparse_option_affects_output_allocation, async {
     let file_path = fixture.path(FILE_NAME);
     let compressed_path = fixture.compressed_path(FILE_NAME);
 
-    // Compress and keep the original and .xz so we can decompress twice.
     let output = fixture.run_cargo("xz", &["-k", &file_path]).await;
     assert!(output.status.success());
 
-    // Remove original before decompression (like upstream usage patterns).
     fixture.remove_file(FILE_NAME);
 
-    // First decompression: default behavior (sparse enabled).
     let output = fixture
         .run_cargo("xz", &["-d", "-k", "-f", &compressed_path])
         .await;
@@ -1345,7 +1293,6 @@ add_test!(no_sparse_option_affects_output_allocation, async {
     });
     assert_eq!(meta_sparse.len(), data.len() as u64);
 
-    // Remove output and decompress again with --no-sparse.
     fixture.remove_file(FILE_NAME);
     let output = fixture
         .run_cargo("xz", &["-d", "-k", "-f", "--no-sparse", &compressed_path])
@@ -1358,8 +1305,7 @@ add_test!(no_sparse_option_affects_output_allocation, async {
     });
     assert_eq!(meta_dense.len(), data.len() as u64);
 
-    // On filesystems that support sparse files, the default output should allocate
-    // fewer (or equal) blocks compared to --no-sparse.
+    // Equal is allowed for filesystems without sparse files.
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -1373,7 +1319,7 @@ add_test!(no_sparse_option_affects_output_allocation, async {
     }
 });
 
-// Test that invalid --suffix values are rejected before any file is touched.
+// Invalid --suffix values are rejected before any file is touched.
 add_test!(invalid_suffix_is_rejected, async {
     const FILE_NAME: &str = "invalid_suffix.txt";
 
@@ -1403,8 +1349,8 @@ add_test!(invalid_suffix_is_rejected, async {
     }
 });
 
-// Test that --no-sync is accepted and that the input is still replaced by the output, with
-// and without it. Whether the output was actually synchronized cannot be observed here.
+// --no-sync is accepted and the input is still replaced by the output. Whether syncing was
+// skipped can't be observed.
 add_test!(no_sync_option_is_accepted, async {
     const FILE_NAME: &str = "no_sync.txt";
 
@@ -1460,8 +1406,7 @@ add_test!(no_sync_option_is_accepted, async {
     assert_eq!(output.stdout_raw, data);
 });
 
-// Test that `-F`, `-C` and `-S` may be given more than once, the last one being used like
-// upstream, while every value must be valid.
+// For repeated `-F`, `-C` and `-S` the last one wins, but every value must be valid.
 add_test!(last_format_check_and_suffix_win, async {
     const FILE_NAME: &str = "repeated.txt";
 

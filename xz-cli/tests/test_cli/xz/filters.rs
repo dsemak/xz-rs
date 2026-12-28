@@ -29,9 +29,8 @@ fn test_data() -> Vec<u8> {
     data
 }
 
-// Test that the filter options build the filter chain in command line order like upstream,
-// with byte-identical output, that a preset after them makes the preset be used, and that
-// the output decompresses to the input.
+// Filter options build the chain in command-line order with output identical to upstream,
+// a later preset replaces the chain, and the output round-trips.
 add_test!(filter_options_build_chain_in_order, async {
     let data = test_data();
     let cases: &[(&[&str], &str)] = &[
@@ -108,8 +107,7 @@ add_test!(filter_options_build_chain_in_order, async {
     }
 });
 
-// Test that each Block of `--block-list` is compressed with its filter chain from
-// `--filters1` to `--filters9` like upstream, in single-threaded and multi-threaded mode.
+// Each `--block-list` Block uses its `--filtersN` chain, in single- and multi-threaded mode.
 add_test!(block_list_uses_filter_chains, async {
     let data = generate_random_data(30_000);
     let delta = "--delta=dist=2 --lzma2=dict=1MiB";
@@ -142,8 +140,8 @@ add_test!(block_list_uses_filter_chains, async {
     }
 });
 
-// Test that like upstream, the memory usage limit reduces the dictionary size of each filter
-// chain separately, naming the chains of `--filters1` to `--filters9`.
+// The memory limit shrinks the dictionary of each filter chain separately, naming the
+// `--filtersN` chain in the message.
 add_test!(block_filter_chains_fit_memlimit, async {
     let mut fixture = Fixture::with_file("unused", b"");
     let args = [
@@ -167,8 +165,7 @@ add_test!(block_filter_chains_fit_memlimit, async {
     );
 });
 
-// Test that the `.lzma` format accepts only LZMA1, whose options are used, and that `.xz`
-// refuses LZMA1, like upstream.
+// `.lzma` accepts only LZMA1 and uses its options; `.xz` refuses LZMA1.
 add_test!(lzma_format_uses_lzma1_options, async {
     let data = test_data();
     let mut fixture = Fixture::with_file("unused", b"");
@@ -214,8 +211,8 @@ add_test!(lzma_format_uses_lzma1_options, async {
     }
 });
 
-// Test that raw data is compressed with the filter chain, or with the preset after a warning,
-// and decompressed with the same options, like upstream.
+// Raw mode uses the filter chain, or the preset after a warning, and decompresses with the
+// same options.
 add_test!(raw_format_uses_filter_chains_and_presets, async {
     const WARNING: &str = "xz: Using a preset in raw mode is discouraged.\n\
                            xz: The exact options of the presets may vary between software \
@@ -247,7 +244,7 @@ add_test!(raw_format_uses_filter_chains_and_presets, async {
     }
 });
 
-// Test that invalid filter options and filter chains are reported like upstream.
+// Invalid filter options and chains are rejected with a specific message.
 add_test!(invalid_filter_options_are_reported, async {
     let cases: &[(&[&str], &str)] = &[
         (
@@ -325,8 +322,8 @@ add_test!(invalid_filter_options_are_reported, async {
     }
 });
 
-// Test that `--filters-help` lists the filters like upstream, without the introduction if
-// `--robot` is given before it, and that filter options before it are checked.
+// `--filters-help` lists the filters, without the introduction if `--robot` comes first,
+// and filter options before it are still checked.
 add_test!(filters_help_lists_filters, async {
     let mut fixture = Fixture::with_file("unused", b"");
 
@@ -385,9 +382,8 @@ add_test!(filters_help_lists_filters, async {
     }
 });
 
-// Test that the error of the first invalid option on the command line is reported like
-// upstream, whether it is a filter option or another option whose value upstream checks as
-// soon as it reads it.
+// Only the first invalid option is reported, whether it is a filter option or another
+// option whose value is checked while parsing.
 add_test!(first_invalid_option_is_reported, async {
     let not_integer = "xz: foo: Value is not a non-negative decimal integer\n";
     let not_pairs = "xz: foo: Options must be 'name=value' pairs separated with commas\n";
@@ -431,9 +427,8 @@ add_test!(first_invalid_option_is_reported, async {
     }
 });
 
-// Like upstream since 5.8.4, non-printable characters in a filter chain string with an
-// error are printed as question marks, so that a newline does not split the string over
-// lines.
+// Non-printable characters in a bad filter chain string are shown as `?` so that a newline
+// can't split the message (upstream does this since 5.8.4).
 add_test!(filter_chain_string_masks_nonprint, async {
     let cases: &[(&str, &str)] = &[
         (
@@ -458,9 +453,9 @@ add_test!(filter_chain_string_masks_nonprint, async {
     }
 });
 
-// Test that, like upstream, the output that the encoder has produced before failing is
-// written: the multi-threaded encoder rejects the options of a filter only once it starts
-// a Block, after it has written the Stream Header, and further files are still processed.
+// Output produced before an encoder error is still written: the multi-threaded encoder
+// rejects filter options only when it starts a Block, after the Stream Header. Later files
+// are still processed.
 add_test!(encoder_error_writes_output_before_it, async {
     let mut fixture = Fixture::with_files(&["small", "empty"], &[b"hello world\n", b""]);
     let output = fixture
@@ -499,10 +494,9 @@ add_test!(encoder_error_writes_output_before_it, async {
     }
 });
 
-// Test that, like upstream, failing to change to the filter chain of the next Block of
-// `--block-list` is a fatal error: no statistics follow it and no further files are
-// processed, and the output file is left as far as the output buffer has been written,
-// while the input file is kept.
+// Failing to switch to the next `--block-list` filter chain is fatal: no statistics or
+// further files follow, the output keeps only the buffers already written, and the input
+// is kept.
 add_test!(filter_chain_change_error_is_fatal, async {
     const ARGS: [&str; 3] = [
         "-T1",
@@ -552,7 +546,7 @@ add_test!(filter_chain_change_error_is_fatal, async {
         let compressed = std::fs::read(fixture.compressed_path("s1")).unwrap();
         assert_eq!(compressed.len(), stdout.len(), "upstream: {upstream}");
         assert!(compressed == stdout, "upstream: {upstream}");
-        // The attributes of the input file are never copied to the output file.
+        // A failed output never gets the input's attributes.
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;

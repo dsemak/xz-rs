@@ -1,6 +1,5 @@
-//! The program that `xz` runs as, selected by the name it is invoked with, and that name in
-//! its messages, like upstream, which installs `unxz`, `xzcat`, `lzma`, `unlzma` and
-//! `lzcat` as links to `xz`.
+//! The program `xz` runs as, selected by the name it is invoked with (`unxz`, `xzcat`, `lzma`,
+//! `unlzma` and `lzcat` are installed as links to it), and that name in its messages.
 
 use super::options::{getopt, try_help, BSD_GETOPT};
 use crate::add_test;
@@ -28,9 +27,8 @@ async fn fixture() -> Fixture {
     fixture
 }
 
-/// Runs our `xz` through a link of kind `kind` named `link` with `argv0` as `argv[0]`, and
-/// upstream `xz` the same way if it is installed in the reference release, which must behave
-/// identically. Returns the output of our `xz`.
+/// Runs `xz` through a `kind` link named `link` with `argv0` as `argv[0]`, checks that
+/// upstream `xz`, if installed, behaves identically, and returns our output.
 async fn run_xz_link(
     fixture: &mut Fixture,
     kind: LinkKind,
@@ -59,9 +57,8 @@ async fn run_xz_link(
     ours
 }
 
-// Test that `xz` invoked through a symbolic or hard link runs as the program whose full name
-// is part of the file name of the link, looked for in the order `xzcat`, `unxz`, `lzcat`,
-// `unlzma` and `lzma` and case-sensitively like upstream, and as `xz` otherwise.
+// Through a symbolic or hard link, `xz` runs as the first of `xzcat`, `unxz`, `lzcat`,
+// `unlzma` and `lzma` contained in the link name (case-sensitively), and as `xz` otherwise.
 add_test!(link_name_selects_program, async {
     let mut fixture = fixture().await;
     for (link, args, stdin, expected) in [
@@ -97,8 +94,7 @@ add_test!(link_name_selects_program, async {
     }
 });
 
-// Test that the program is selected by the file name in `argv[0]`, without the directories,
-// rather than by the name of the executable file.
+// The program is selected by the base name in `argv[0]`, not by the executable's file name.
 add_test!(argv0_selects_program, async {
     let mut fixture = fixture().await;
     for (link, argv0, args, stdin, expected) in [
@@ -124,9 +120,8 @@ add_test!(argv0_selects_program, async {
     }
 });
 
-// Test that the messages are prefixed with `argv[0]` as it is given, path included, like
-// upstream, except for those of `getopt_long()`, which the BSD C library prefixes with the
-// file name of the program.
+// Messages are prefixed with `argv[0]` as given, path included, except `getopt_long()`
+// errors, which the BSD C library prefixes with the base name.
 add_test!(messages_name_program_like_argv0, async {
     let mut fixture = fixture().await;
 
@@ -166,8 +161,8 @@ add_test!(messages_name_program_like_argv0, async {
     .await;
     assert_eq!(output.stderr, "./unxz: foo: Unknown file format type\n");
 
-    // Only the first line is compared, since our help leaves out the bug report address and
-    // the home page of upstream.
+    // Only the first line is compared: our help omits upstream's bug report address and
+    // home page.
     let output = fixture
         .run_link(
             &BinaryType::cargo("xz"),
@@ -223,8 +218,7 @@ add_test!(messages_name_program_like_argv0, async {
     );
 });
 
-// Test that the binaries of the other names of `xz` are `xz` too, which runs as the program
-// selected by the name it is invoked with.
+// The alias binaries are `xz` as well and run as whatever name they are invoked with.
 add_test!(alias_binaries_run_as_invoked_name, async {
     let mut fixture = fixture().await;
     for (binary, link, args, stdin, expected) in [
