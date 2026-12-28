@@ -9,21 +9,19 @@ use xz_core::pipeline::FlushTimeout;
 
 use crate::signals;
 
-/// Reader of the input of compression with `--flush-timeout`, which times out like upstream
-/// `io_read()` does.
+/// Compression input reader for `--flush-timeout`.
 ///
-/// Once input has been read, a read fails with the error of [`FlushTimeout`] if no more input
-/// is available when the timeout has passed since then, which makes the encoder flush (see
-/// [`xz_core::options::CompressionOptions::with_flush_on_timeout`]). The timeout starts
-/// again with the next input read after that. Until then, a read waits for input as long as
-/// it takes, as there would be nothing to flush. The file may be in non-blocking mode, in
-/// which case such a read fails with [`io::ErrorKind::WouldBlock`] instead (see
+/// After some input has been read, a read fails with [`FlushTimeout`] if nothing more
+/// arrives within the timeout, which makes the encoder flush (see
+/// [`xz_core::options::CompressionOptions::with_flush_on_timeout`]). The timer restarts with
+/// the next input; until then reads wait indefinitely since there is nothing to flush. In
+/// non-blocking mode such a read fails with [`io::ErrorKind::WouldBlock`] instead (see
 /// [`signals::AbortOnSignal::nonblocking`]).
 pub(crate) struct FlushTimeoutReader {
     file: File,
     timeout: Duration,
-    /// When reading times out, or `None` if no input has been read since the last timeout
-    /// (or the timeout is too long to ever pass)
+    /// When reading times out; `None` if nothing was read since the last timeout or the
+    /// timeout is too long to ever pass
     deadline: Option<Instant>,
 }
 
@@ -45,11 +43,11 @@ impl FlushTimeoutReader {
     ///
     /// # Errors
     ///
-    /// Returns the errors of [`signals::wait_until_ready`], which is
-    /// [`io::ErrorKind::Interrupted`] if a signal that doesn't abort the operation was caught.
+    /// The errors of [`signals::wait_until_ready`], including [`io::ErrorKind::Interrupted`]
+    /// for a non-aborting signal.
     fn wait_readable(&self, deadline: Instant) -> io::Result<bool> {
         loop {
-            // Rounded up, so that the deadline has passed once poll() times out.
+            // Round up so the deadline has passed when poll() times out.
             let remaining = deadline.saturating_duration_since(Instant::now());
             let millis = remaining.as_nanos().div_ceil(1_000_000);
             let timeout = libc::c_int::try_from(millis).unwrap_or(libc::c_int::MAX);

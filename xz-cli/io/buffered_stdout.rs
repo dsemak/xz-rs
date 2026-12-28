@@ -9,27 +9,22 @@ use crate::utils::std_streams::closed_at_start;
 
 use super::stdout;
 
-/// Standard output, buffered like that of the C library that upstream `xzdec` and `lzmainfo`
-/// write to: by lines on a terminal, and otherwise in blocks of the size that the C library
-/// chooses for the file, which are written once they are full, so that the output is
-/// interleaved with the error messages like that of upstream.
+/// Stdout buffered like C stdio, as used by `xzdec` and `lzmainfo`: by lines on a terminal,
+/// otherwise in blocks of the size libc would pick. This keeps output and error messages
+/// interleaved the same way as the C tools.
 ///
-/// The output still buffered is written by [`Self::finish`], like the C library writes it
-/// when the program exits. Like with the C library, nothing more is written once writing has
-/// failed.
+/// [`Self::finish`] writes what is left, as libc does at exit. After a write error nothing
+/// more is written.
 pub struct BufferedStdout {
     /// Output not written yet
     buffer: Vec<u8>,
     /// Whether each complete line is written as soon as it is buffered
     line_buffered: bool,
-    /// Whether upstream writes the output in pieces of `BUFSIZ` bytes (see
-    /// [`Self::for_xzdec`])
+    /// Whether output arrives in `BUFSIZ` pieces (see [`Self::for_xzdec`])
     bufsiz_writes: bool,
-    /// Size of the blocks in which the output is written, which is chosen when output is
-    /// first buffered, like the C library allocates the buffer then
+    /// Block size, chosen on the first write as libc allocates its buffer then
     block_size: Option<usize>,
-    /// Preferred block size of the input file that upstream reads as file descriptor 1, if
-    /// any (see [`Self::set_input`])
+    /// Preferred block size of an input that ends up as fd 1 (see [`Self::set_input`])
     #[cfg(unix)]
     input_block_size: Option<u64>,
     /// Whether writing has failed
@@ -37,8 +32,7 @@ pub struct BufferedStdout {
 }
 
 impl BufferedStdout {
-    /// Creates the buffered standard output, for output that upstream writes in pieces much
-    /// smaller than the buffer, like `lzmainfo` prints its lines.
+    /// Creates a buffered stdout for output written in small pieces, like `lzmainfo` lines.
     #[must_use]
     pub fn new() -> Self {
         Self {
@@ -52,12 +46,10 @@ impl BufferedStdout {
         }
     }
 
-    /// Creates the buffered standard output for upstream `xzdec`, which writes the output of
-    /// each file in pieces of `BUFSIZ` bytes, apart from the last one.
+    /// Creates a buffered stdout for `xzdec`, which writes `BUFSIZ`-byte pieces.
     ///
-    /// The C library writes such a piece at once if the buffer isn't larger, so that each
-    /// full buffer is written as soon as it is, rather than once more output doesn't fit
-    /// into it.
+    /// libc writes such a piece straight through when the buffer isn't larger, so a full
+    /// buffer is written immediately instead of when the next byte doesn't fit.
     #[must_use]
     pub fn for_xzdec() -> Self {
         Self {
@@ -66,12 +58,10 @@ impl BufferedStdout {
         }
     }
 
-    /// Tells that the input file `path`, or standard input if it is `None`, is read next.
+    /// Announces that `path` (or stdin if `None`) is read next.
     ///
-    /// If standard output was closed when the program was started, upstream leaves it
-    /// closed, so that the input file it opens gets file descriptor 1 unless standard input
-    /// was closed too. The C library then chooses the size of the buffer of standard output
-    /// for the input file that is open when output is first written, which is done likewise.
+    /// If stdout was closed at startup, the C tools' next opened input gets fd 1 (unless stdin
+    /// was closed too), and libc sizes the stdout buffer from that file. This mirrors that.
     pub fn set_input(&mut self, path: Option<&Path>) {
         #[cfg(unix)]
         if self.block_size.is_none()
@@ -88,13 +78,12 @@ impl BufferedStdout {
         let _ = path;
     }
 
-    /// Writes the output that is still buffered, like the C library does when the program
-    /// exits.
+    /// Writes the remaining buffered output, as libc does at exit.
     ///
     /// # Errors
     ///
-    /// Returns the error that writing fails with. Nothing is written if writing has failed
-    /// before, which has been reported by [`Write::write`] then.
+    /// Returns the write error. After an earlier failure (already returned by
+    /// [`Write::write`]) nothing is written.
     pub fn finish(&mut self) -> io::Result<()> {
         if self.failed || self.buffer.is_empty() {
             return Ok(());
@@ -102,9 +91,8 @@ impl BufferedStdout {
         self.write_out(self.buffer.len())
     }
 
-    /// Returns the size of the buffer that the C library would use for standard output: for
-    /// the file open as standard output, or, if it was closed when the program was started,
-    /// for the input file that upstream reads as file descriptor 1 (see [`Self::set_input`]).
+    /// Returns the stdout buffer size libc would use: from stdout's file, or from the input
+    /// that took fd 1 if stdout was closed at startup (see [`Self::set_input`]).
     #[cfg(unix)]
     fn stdout_buffer_size(&self) -> usize {
         buffer_size_for(if closed_at_start(libc::STDOUT_FILENO) {
@@ -114,17 +102,17 @@ impl BufferedStdout {
         })
     }
 
-    /// Returns the size of the buffer of standard output of the C library of Windows.
+    /// Returns the stdout buffer size of the Windows C runtime.
     #[cfg(not(unix))]
     #[allow(clippy::unused_self)]
     fn stdout_buffer_size(&self) -> usize {
         4096
     }
 
-    /// Returns how much of the buffered output the C library would write now: the complete
-    /// lines if it is buffered by lines, or else the full blocks that are followed by more
-    /// output, as a full buffer is written only once more output doesn't fit into it, or all
-    /// full blocks if upstream writes pieces that aren't smaller (see [`Self::for_xzdec`]).
+    /// Returns how many buffered bytes libc would write now: complete lines when line
+    /// buffered, otherwise full blocks followed by more data (a full buffer is written only
+    /// when the next byte doesn't fit), or all full blocks with `BUFSIZ` pieces (see
+    /// [`Self::for_xzdec`]).
     fn complete_len(&self, block_size: usize) -> usize {
         let lines = if self.line_buffered {
             self.buffer
@@ -134,7 +122,7 @@ impl BufferedStdout {
         } else {
             0
         };
-        // Like the C library, a full buffer is written also if it is buffered by lines.
+        // A full buffer is written even when line buffered.
         let full = if self.bufsiz_writes && block_size <= libc::BUFSIZ as usize {
             self.buffer.len()
         } else {
@@ -144,11 +132,9 @@ impl BufferedStdout {
         lines.max(blocks)
     }
 
-    /// Writes the first `len` bytes of the buffered output, or discards all of it if writing
-    /// fails.
+    /// Writes the first `len` buffered bytes, or discards everything if writing fails.
     fn write_out(&mut self, len: usize) -> io::Result<()> {
-        // Standard output may be in non-blocking mode if it shares its open file description
-        // with standard input, which the shared pipeline reads in non-blocking mode.
+        // Stdout may be non-blocking if it shares its open file description with stdin.
         let mut stdout = AbortOnSignal::nonblocking(stdout());
         let result = stdout
             .write_all(&self.buffer[..len])
@@ -174,8 +160,8 @@ impl Default for BufferedStdout {
 }
 
 impl Write for BufferedStdout {
-    /// Buffers `buf` and writes the complete lines on a terminal, and the full blocks,
-    /// like the C library does. Once writing has failed, `buf` is discarded.
+    /// Buffers `buf` and writes what libc would: complete lines on a terminal and full
+    /// blocks. After a failure, `buf` is discarded.
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         if self.failed || buf.is_empty() {
             return Ok(buf.len());
@@ -192,18 +178,18 @@ impl Write for BufferedStdout {
         Ok(buf.len())
     }
 
-    /// Does nothing, as the buffered output is written only once it is complete, or by
-    /// [`BufferedStdout::finish`], like upstream never flushes `stdout` explicitly.
+    /// Does nothing: the C tools never flush `stdout` explicitly, so output is written only
+    /// when complete or by [`BufferedStdout::finish`].
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
     }
 }
 
-/// Returns the size of the buffer that the C library chooses for a file whose preferred
-/// block size is `block_size`, or `None` if the file isn't open.
+/// Returns the buffer size libc picks for a file with preferred `block_size` (`None` if the
+/// file isn't open).
 ///
-/// Like glibc, the preferred block size is used if it is smaller than `BUFSIZ`; musl always
-/// uses `BUFSIZ`, and the other C libraries use the preferred block size if there is one.
+/// glibc uses the block size only below `BUFSIZ`, musl always uses `BUFSIZ`, and other libcs
+/// use the block size when there is one.
 #[cfg(unix)]
 fn buffer_size_for(block_size: Option<u64>) -> usize {
     let default = libc::BUFSIZ as usize;
@@ -216,8 +202,7 @@ fn buffer_size_for(block_size: Option<u64>) -> usize {
     }
 }
 
-/// Returns the preferred block size of the file open as standard output, or `None` if
-/// `fstat()` fails.
+/// Returns stdout's preferred block size, or `None` if `fstat()` fails.
 #[cfg(unix)]
 fn stdout_block_size() -> Option<u64> {
     let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
@@ -249,8 +234,7 @@ mod tests {
         }
     }
 
-    /// Test that only full blocks followed by more output are written if the output isn't
-    /// buffered by lines.
+    /// Without line buffering only full blocks followed by more data are written.
     #[test]
     fn full_blocks_are_complete() {
         assert_eq!(output(false, b"").complete_len(4), 0);
@@ -261,8 +245,7 @@ mod tests {
         assert_eq!(output(false, b"a\nbcdefghi").complete_len(4), 8);
     }
 
-    /// Test that all full blocks are written if upstream writes pieces of `BUFSIZ` bytes that
-    /// aren't smaller than the buffer, and otherwise those followed by more output.
+    /// With `BUFSIZ` pieces no smaller than the buffer, all full blocks are written.
     #[test]
     fn full_blocks_are_complete_with_bufsiz_writes() {
         let bufsiz = libc::BUFSIZ as usize;
@@ -273,8 +256,7 @@ mod tests {
         assert_eq!(stdout.complete_len(2 * bufsiz), 0);
     }
 
-    /// Test that the complete lines are written if the output is buffered by lines, and full
-    /// blocks too.
+    /// With line buffering complete lines and full blocks are written.
     #[test]
     fn lines_are_complete_if_line_buffered() {
         assert_eq!(output(true, b"abc").complete_len(4), 0);
@@ -284,7 +266,7 @@ mod tests {
         assert_eq!(output(true, b"abcde\nf").complete_len(4), 6);
     }
 
-    /// Test that the buffer has the preferred block size of the file like with the C library.
+    /// The buffer size follows the file's preferred block size as libc does.
     #[cfg(unix)]
     #[test]
     fn buffer_size_follows_block_size() {

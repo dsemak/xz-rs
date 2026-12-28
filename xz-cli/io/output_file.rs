@@ -12,37 +12,31 @@ use crate::error::{
 
 use super::{copy_attributes, open_output_file, SeekError, SparseFileWriter};
 
-/// An output file that is being written.
+/// An output file being written.
 ///
-/// Once all data has been written, [`OutputFile::finish`] must be called to copy the
-/// attributes of the input, synchronize the file to permanent storage if requested and
-/// close it, checking for errors at every step. If the operation writing the file fails,
-/// [`OutputFile::abort`] must be called instead to remove the incomplete output. If neither
-/// is called (e.g. when unwinding from a panic), the incomplete output is removed when the
-/// [`OutputFile`] is dropped.
+/// Call [`OutputFile::finish`] after the last write to copy attributes, sync and close with
+/// error checks, or [`OutputFile::abort`] on failure to remove the partial output. If neither
+/// is called (e.g. during a panic), dropping it removes the file.
 pub(crate) struct OutputFile {
     writer: OutputFileWriter,
     directory: Option<OutputDirectory>,
     write_error: Option<io::Error>,
-    /// Declared last, so that the file is closed before it is removed when dropped.
+    /// Declared last so the file is closed before it is removed on drop.
     created: CreatedFile,
 }
 
 impl OutputFile {
-    /// Creates the output file at `path`, applying `--force` overwrite semantics.
+    /// Creates the output file at `path` (see [`open_output_file`]).
     ///
     /// # Parameters
     ///
-    /// * `path` - Path to the output file
-    /// * `config` - CLI configuration
-    /// * `sparse` - Attempt to create a sparse file by turning long runs of zeros into holes
-    /// * `synchronous` - Synchronize the file and its directory to permanent storage in
-    ///   [`OutputFile::finish`]. Like upstream xz, the directory is opened before the file is
-    ///   created, so that there is nothing to clean up if that fails.
+    /// * `sparse` - Turn long runs of zeros into holes
+    /// * `synchronous` - Sync the file and its directory in [`OutputFile::finish`]. The
+    ///   directory is opened first so a failure there leaves nothing to clean up.
     ///
     /// # Errors
     ///
-    /// Returns an error if the directory cannot be opened or if [`open_output_file`] fails.
+    /// Returns an error if the directory can't be opened or the file can't be created.
     pub(crate) fn create(
         path: &Path,
         config: &CliConfig,
@@ -71,24 +65,21 @@ impl OutputFile {
         })
     }
 
-    /// Completes the output file after all data has been written to it.
+    /// Completes the file: flushes pending data, copies the input's attributes, syncs if
+    /// requested and closes it.
     ///
-    /// Mirrors `io_close()` from upstream xz: pending data is written out, the attributes
-    /// of the input are copied, the file and its directory are synchronized if requested and
-    /// the file is closed. The input must not be removed unless this succeeds, so if any step
-    /// fails the output file is removed, since its contents cannot be trusted.
+    /// If any step fails the output can't be trusted and is removed; the input must then be
+    /// kept.
     ///
     /// # Parameters
     ///
-    /// * `input_metadata` - Metadata of the input file, taken when it was opened
-    /// * `warnings` - Receives warnings about attributes that could not be copied (see
-    ///   [`copy_attributes`]) as they are produced. Like upstream, they are reported even if a
-    ///   later step fails.
+    /// * `input_metadata` - Input metadata taken when it was opened
+    /// * `warnings` - Receives attribute warnings (see [`copy_attributes`]), even if a later
+    ///   step fails
     ///
     /// # Errors
     ///
-    /// Returns an error if writing, synchronizing or closing the file fails, together with
-    /// warnings about removing the output file.
+    /// The write, sync or close error, with any warnings about removing the output.
     pub(crate) fn finish(
         self,
         input_metadata: &Metadata,
@@ -113,19 +104,14 @@ impl OutputFile {
         }
     }
 
-    /// Removes the incomplete output file after the operation writing it has failed.
+    /// Removes the partial output after the operation failed with `error`.
     ///
-    /// Mirrors `io_close()` from upstream xz for an unsuccessful operation. If writing to
-    /// this file failed, the operation failed because of that, so like upstream a write error
-    /// about the output file (see [`output_error`]) is reported instead of `error`.
-    ///
-    /// # Parameters
-    ///
-    /// * `error` - The error that made the operation fail
+    /// If a write to this file failed, that is the real cause, so it is reported (see
+    /// [`output_error`]) instead of `error`.
     ///
     /// # Returns
     ///
-    /// The error to report, together with warnings about removing the output file.
+    /// The error to report, with any warnings about removing the output.
     pub(crate) fn abort(self, error: DiagnosticCause) -> FileFailure {
         let Self {
             writer,
@@ -134,8 +120,7 @@ impl OutputFile {
             created,
         } = self;
 
-        // Close the files before removing the output; there is no point in writing out
-        // pending data that is going to be removed.
+        // Close before removing; pending data would be removed anyway.
         writer.discard();
         drop(directory);
 
@@ -150,12 +135,11 @@ impl OutputFile {
         }
     }
 
-    /// Closes the incomplete output file without removing it after the operation writing it
-    /// has failed with a fatal error (see [`Error::is_fatal`]).
+    /// Closes the partial output without removing it after a fatal error (see
+    /// [`Error::is_fatal`]).
     ///
-    /// Like upstream xz, which exits at once then, the data written so far is left in the
-    /// file as it is: pending data, such as a hole at the end of sparse output, isn't written
-    /// out, and the attributes of the input aren't copied.
+    /// The file is left as written: pending data such as a trailing hole isn't flushed and no
+    /// attributes are copied.
     pub(crate) fn abandon(self) {
         let Self {
             writer, created, ..
@@ -164,15 +148,13 @@ impl OutputFile {
         created.keep();
     }
 
-    /// Opens the existing file `path` like [`OutputFile::create`] would create sparse output,
-    /// but only for reading, so that writing to it fails.
+    /// Opens existing `path` as sparse output, but read-only so writes fail.
     #[cfg(test)]
     pub(crate) fn open_read_only_for_test(path: &Path) -> Self {
         Self::sparse_for_test(path, File::open(path).unwrap())
     }
 
-    /// Writes sparse output to `file` as if it were the file `path` that
-    /// [`OutputFile::create`] has created.
+    /// Wraps `file` as sparse output created at `path`.
     #[cfg(test)]
     pub(crate) fn sparse_for_test(path: &Path, file: File) -> Self {
         Self {
@@ -183,8 +165,7 @@ impl OutputFile {
         }
     }
 
-    /// Remembers the first error from writing to the file, so that [`OutputFile::abort`] can
-    /// report it.
+    /// Remembers the first write error for [`OutputFile::abort`].
     fn track<T>(&mut self, result: io::Result<T>) -> io::Result<T> {
         if let Err(err) = &result {
             if self.write_error.is_none() && err.kind() != io::ErrorKind::Interrupted {
@@ -212,7 +193,7 @@ impl Write for OutputFile {
     }
 }
 
-/// Returns an equivalent of `err`, which cannot be cloned but is also returned to the caller.
+/// Returns a copy of `err`, since [`io::Error`] isn't `Clone`.
 fn copy_io_error(err: &io::Error) -> io::Error {
     if let Some(source) = SeekError::inner_of(err) {
         return SeekError::wrap(copy_io_error(source));
@@ -223,9 +204,8 @@ fn copy_io_error(err: &io::Error) -> io::Error {
     }
 }
 
-/// Performs the steps of [`OutputFile::finish`] except removing the output on failure.
-///
-/// The files are closed when this returns, so the output can then be removed.
+/// The steps of [`OutputFile::finish`] except removal on failure. All files are closed on
+/// return, so the output can then be removed.
 fn finish_file(
     writer: OutputFileWriter,
     path: &Path,
@@ -249,11 +229,8 @@ fn finish_file(
     close_output(file, path)
 }
 
-/// Returns the error to report about the output file `path` after writing to it has failed
-/// with `err`.
-///
-/// Like upstream, a failed seek over a hole of sparse output (see [`SeekError`]) is reported
-/// differently from a failed write.
+/// Returns the error for a failed write to `path`; a failed sparse seek (see [`SeekError`])
+/// gets its own message.
 fn output_error(path: &Path, err: io::Error) -> Error {
     match err.downcast::<SeekError>() {
         Ok(seek) => Error::SeekSparseOutput {
@@ -267,19 +244,18 @@ fn output_error(path: &Path, err: io::Error) -> Error {
     }
 }
 
-/// The output file that was created, which is removed when this is dropped unless it is
-/// kept.
+/// A created output file, removed on drop unless kept.
 struct CreatedFile {
     path: PathBuf,
     identity: FileIdentity,
-    /// Whether `--force` was used, which makes the removal follow a symbolic link
+    /// `--force`, which makes removal follow a symlink
     force: bool,
     /// Whether the file is removed when this is dropped
     remove_on_drop: bool,
 }
 
 impl CreatedFile {
-    /// Remembers the file `path` with the identity `identity` that has just been created.
+    /// Remembers the just-created file `path`.
     fn new(path: &Path, identity: FileIdentity, force: bool) -> Self {
         Self {
             path: path.to_path_buf(),
@@ -302,8 +278,7 @@ impl CreatedFile {
 }
 
 impl Drop for CreatedFile {
-    /// Removes the file if it was neither kept nor removed. There is nobody to report
-    /// warnings to then, so they are ignored.
+    /// Removes the file if it was neither kept nor removed. Warnings have nowhere to go here.
     fn drop(&mut self) {
         if self.remove_on_drop {
             let _ = self.identity.remove(&self.path, self.force);
@@ -311,8 +286,8 @@ impl Drop for CreatedFile {
     }
 }
 
-/// Identifies a file that was created or opened, so that a file that has replaced it under
-/// the same name is not removed.
+/// Identifies a created or opened file so that a replacement under the same name isn't
+/// removed.
 pub(crate) struct FileIdentity {
     /// Device and inode numbers, or `None` if they could not be determined
     #[cfg(unix)]
@@ -328,8 +303,7 @@ impl FileIdentity {
         }
     }
 
-    /// Returns the identity of the file whose metadata, taken from the open file, is
-    /// `metadata`.
+    /// Returns the identity from metadata of an open file.
     #[cfg(unix)]
     pub(crate) fn of_metadata(metadata: &Metadata) -> Self {
         Self {
@@ -337,23 +311,20 @@ impl FileIdentity {
         }
     }
 
-    /// Files are not identified on non-Unix platforms, like upstream does on Windows.
+    /// Files aren't identified on non-Unix platforms.
     #[cfg(not(unix))]
     fn of(_file: &File) -> Self {
         Self {}
     }
 
-    /// Files are not identified on non-Unix platforms, like upstream does on Windows.
+    /// Files aren't identified on non-Unix platforms.
     #[cfg(not(unix))]
     pub(crate) fn of_metadata(_metadata: &Metadata) -> Self {
         Self {}
     }
 
-    /// Removes the (closed) file `path` if it still is the file that was identified.
-    ///
-    /// Mirrors `io_unlink()` from upstream xz, which removes both the incomplete output file
-    /// and the input file, including following a symbolic link with `--force`. Failures are
-    /// only warnings.
+    /// Removes the closed file `path` if it is still the identified file. With `--force` a
+    /// symlink is followed for the check. Failures are only warnings.
     #[cfg_attr(not(unix), allow(unused_variables))]
     pub(crate) fn remove(&self, path: &Path, force: bool) -> Vec<Warning> {
         #[cfg(unix)]
@@ -364,8 +335,7 @@ impl FileIdentity {
                 std::fs::symlink_metadata(path)
             };
             let current = current.ok().map(|metadata| dev_ino(&metadata));
-            // If the identity of the file is unknown, it cannot be verified, so the file is
-            // not removed.
+            // An unknown identity can't be verified, so don't remove.
             if current.is_none() || current != self.dev_ino {
                 return vec![Warning::FileMoved {
                     path: path.to_path_buf(),
@@ -373,8 +343,7 @@ impl FileIdentity {
             }
         }
 
-        // Like upstream, there is a race condition between checking the file and removing
-        // it, but at least an attempt has been made to avoid removing the wrong file.
+        // Racy between the check and the removal, but it catches the common case.
         match std::fs::remove_file(path) {
             Ok(()) => Vec::new(),
             Err(source) => vec![Warning::CannotRemove {
@@ -385,7 +354,7 @@ impl FileIdentity {
     }
 }
 
-/// Returns the device and inode numbers of the file whose metadata is `metadata`.
+/// Returns the device and inode numbers from `metadata`.
 #[cfg(unix)]
 fn dev_ino(metadata: &Metadata) -> (u64, u64) {
     use std::os::unix::fs::MetadataExt;
@@ -393,10 +362,8 @@ fn dev_ino(metadata: &Metadata) -> (u64, u64) {
     (metadata.dev(), metadata.ino())
 }
 
-/// Writer for an output file that gives the file back once the output is complete.
-///
-/// Like upstream, each write reaches the file before it returns, so that the progress
-/// indicator counts no output that a write error would lose.
+/// Unbuffered output file writer that returns the file once complete, so the progress
+/// indicator never counts data a write error would lose.
 enum OutputFileWriter {
     /// Writes all data as is.
     Plain(File),
@@ -445,11 +412,9 @@ impl Write for OutputFileWriter {
     }
 }
 
-/// `O_SEARCH` where it is available and usable with `fsync()`, like upstream xz.
-///
-/// It allows synchronizing a directory that lacks read permission. On Linux it is not
-/// defined by glibc and musl defines it as `O_PATH`, which cannot be used with `fsync()`,
-/// so `O_RDONLY` is used instead.
+/// `O_SEARCH` where it works with `fsync()`, so a directory without read permission can be
+/// synced. On Linux glibc lacks it and musl maps it to `O_PATH`, which `fsync()` rejects, so
+/// `O_RDONLY` is used there.
 #[cfg(any(
     target_vendor = "apple",
     target_os = "freebsd",
@@ -474,10 +439,8 @@ const O_SEARCH: libc::c_int = libc::O_SEARCH;
 ))]
 const O_SEARCH: libc::c_int = libc::O_RDONLY;
 
-/// The directory of an output file, kept open so that it can be synchronized after the file
-/// has been written.
-///
-/// Like upstream xz, only the file itself is synchronized on non-Unix platforms.
+/// The output file's directory, kept open to sync it after the file. Non-Unix platforms sync
+/// only the file.
 struct OutputDirectory {
     #[cfg(unix)]
     dir: File,
@@ -495,9 +458,9 @@ impl OutputDirectory {
             _ => Path::new("."),
         };
 
-        // O_NOCTTY and O_NONBLOCK are there in case O_DIRECTORY is ignored and the path no
-        // longer refers to a directory. Read access is requested only because the standard
-        // library requires an access mode; O_RDONLY is zero, so it doesn't affect O_SEARCH.
+        // O_NOCTTY and O_NONBLOCK matter if O_DIRECTORY is ignored and the path is no
+        // longer a directory. `read(true)` only satisfies std; O_RDONLY is zero, so
+        // it doesn't disturb O_SEARCH.
         OpenOptions::new()
             .read(true)
             .custom_flags(O_SEARCH | libc::O_DIRECTORY | libc::O_NOCTTY | libc::O_NONBLOCK)
@@ -511,16 +474,14 @@ impl OutputDirectory {
             })
     }
 
-    /// Directories are not synchronized on non-Unix platforms, so nothing is opened.
+    /// Directories aren't synced on non-Unix platforms, so nothing is opened.
     #[cfg(not(unix))]
     #[allow(clippy::unnecessary_wraps)]
     fn open(_dest_path: &Path) -> Result<Self> {
         Ok(Self {})
     }
 
-    /// Synchronizes the output file `dest` and this directory to permanent storage.
-    ///
-    /// Mirrors `io_sync_dest()` from upstream xz.
+    /// Syncs the output file `dest`, then this directory.
     #[cfg_attr(not(unix), allow(clippy::unused_self))]
     fn sync(self, dest: &File, dest_path: &Path) -> Result<()> {
         fsync(dest).map_err(|source| {
@@ -542,10 +503,9 @@ impl OutputDirectory {
     }
 }
 
-/// Calls `fsync()` like upstream xz.
+/// Calls plain `fsync()`.
 ///
-/// [`File::sync_all`] is not used because on Apple platforms it requests `F_FULLFSYNC`,
-/// which upstream does not do and which is much slower.
+/// [`File::sync_all`] uses the much slower `F_FULLFSYNC` on Apple platforms, which xz doesn't.
 #[cfg(unix)]
 fn fsync(file: &File) -> io::Result<()> {
     use std::os::unix::io::AsRawFd;
@@ -558,24 +518,22 @@ fn fsync(file: &File) -> io::Result<()> {
     }
 }
 
-/// Flushes the file to permanent storage like `_commit()` does in upstream xz.
+/// Flushes the file to permanent storage.
 #[cfg(not(unix))]
 fn fsync(file: &File) -> io::Result<()> {
     file.sync_all()
 }
 
-/// Closes the output file, reporting errors that dropping a [`File`] would ignore.
+/// Closes the output, reporting the error that dropping a [`File`] would ignore.
 ///
-/// Some file systems (e.g. NFS) report write errors only when the file is closed, so the
-/// output cannot be trusted if closing fails. Errors are not detected on non-Unix platforms.
+/// Some file systems (e.g. NFS) report write errors only on close. Not checked on non-Unix.
 #[cfg_attr(not(unix), allow(unused_variables, clippy::unnecessary_wraps))]
 fn close_output(dest: File, dest_path: &Path) -> Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::io::IntoRawFd;
 
-        // SAFETY: into_raw_fd() transfers the ownership of the open file descriptor, so it
-        // is closed exactly once.
+        // SAFETY: into_raw_fd() transfers ownership, so the descriptor is closed exactly once.
         if unsafe { libc::close(dest.into_raw_fd()) } != 0 {
             return Err(DiagnosticCause::from(Error::CloseOutput {
                 path: dest_path.to_path_buf(),
@@ -634,8 +592,7 @@ mod tests {
         }
     }
 
-    /// Like upstream, the directory is opened before the output is created only when
-    /// synchronizing, and an error about it is attributed to the directory.
+    /// The directory is opened only when syncing, and its error names the directory.
     #[cfg(unix)]
     #[test]
     fn create_reports_directory_that_cannot_be_opened() {
@@ -722,9 +679,8 @@ mod tests {
         );
     }
 
-    /// If the operation fails, the incomplete output is removed and the error of the
-    /// operation is reported, unless writing to the output failed, which is then reported as
-    /// a write error about the output file like upstream does.
+    /// Abort removes the output and reports the operation's error, or the write error about
+    /// the output file if a write failed.
     #[test]
     fn abort_removes_output_and_reports_write_error() {
         let dir = tempfile::tempdir().unwrap();
@@ -762,9 +718,7 @@ mod tests {
         assert!(!path.exists());
     }
 
-    /// Like upstream, a failed seek over a hole of sparse output is reported as such about the
-    /// output file, both when it fails before data that follows the hole, which makes the
-    /// operation fail, and when it fails at the end of the output.
+    /// A failed sparse seek is reported about the output file, both mid-stream and at the end.
     #[cfg(unix)]
     #[test]
     fn failed_seek_in_sparse_output_is_reported() {
@@ -834,8 +788,7 @@ mod tests {
         }
     }
 
-    /// Like upstream, the incomplete output is not removed if its name no longer refers to
-    /// the file that was created, which is reported as a warning about the output file.
+    /// A replaced partial output is not removed, with a warning about the output file.
     #[cfg(unix)]
     #[test]
     fn abort_keeps_output_that_has_been_replaced() {
@@ -870,8 +823,7 @@ mod tests {
         );
     }
 
-    /// Errors about synchronizing and closing the output are attributed to the output file
-    /// with the messages of upstream xz.
+    /// Sync and close errors are attributed to the output file with xz's messages.
     #[test]
     fn output_errors_are_attributed_to_output_file() {
         let source = || crate::error::IoErrorNoCode::new(std::io::Error::other("I/O error"));

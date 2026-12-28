@@ -16,6 +16,7 @@ use super::output_mode;
 use super::{copy_attributes, open_input_file, open_output, open_output_file};
 use super::{SeekError, SparseFileWriter};
 
+/// Returns a fresh temporary directory and the path of `name` inside it.
 fn temp_file(name: &str) -> io::Result<(TempDir, PathBuf)> {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join(name);
@@ -122,9 +123,8 @@ impl Seek for Recorder {
     }
 }
 
-/// Returns the operations that `SparseFileWriter` performs on its output for the `writes`,
-/// followed by flushing it unless `incomplete`, in which case
-/// [`SparseFileWriter::write_incomplete_block`] is called instead.
+/// Returns what `SparseFileWriter` does with `writes`, finishing with a flush, or with
+/// [`SparseFileWriter::write_incomplete_block`] if `incomplete`.
 fn sparse_ops(writes: &[&[u8]], incomplete: bool) -> Vec<Op> {
     let mut w = SparseFileWriter::new(Recorder::default());
     for data in writes {
@@ -151,9 +151,7 @@ const fn literal_zeros(len: usize) -> Op {
     Op::Write { len, zeros: true }
 }
 
-/// Like in upstream, the output is divided into blocks of 8 KiB from its start, and only the
-/// blocks that contain only zeros become holes. The zeros in a block with other data are
-/// written as they are.
+/// Only all-zero 8 KiB blocks, counted from the start, become holes.
 #[test]
 fn sparse_writer_turns_blocks_of_zeros_into_holes() {
     let mut buf = b"ABC".to_vec();
@@ -195,8 +193,7 @@ fn sparse_writer_finds_blocks_across_writes() {
     );
 }
 
-/// Like in upstream, the zeros of an incomplete last block are written, and a hole at the
-/// end is created by seeking over all of it but its last byte, which is written.
+/// Flushing writes an incomplete last block and ends a trailing hole with one written byte.
 #[test]
 fn sparse_writer_completes_output_on_flush() {
     assert_eq!(
@@ -220,8 +217,7 @@ fn sparse_writer_completes_output_on_flush() {
     assert_eq!(sparse_ops(&[], false), []);
 }
 
-/// When the output is left incomplete, like upstream when decoding fails, the zeros of the
-/// incomplete last block are written, but a hole at the end is left out.
+/// An incomplete finish writes the last partial block but leaves out a trailing hole.
 #[test]
 fn sparse_writer_writes_incomplete_block() {
     assert_eq!(
@@ -239,8 +235,7 @@ fn sparse_writer_writes_incomplete_block() {
     );
 }
 
-/// The output is written at the position of the file, like upstream writes sparse output to
-/// standard output, so that it can be appended to existing data.
+/// Output starts at the file's current position, so it can be appended to existing data.
 #[test]
 fn sparse_writer_writes_at_file_position() {
     let (_dir, path) = temp_file("appended.tmp").unwrap();
@@ -278,8 +273,7 @@ impl Seek for Unseekable {
     }
 }
 
-/// Seeking over a hole fails with a [`SeekError`], so that it can be reported like upstream
-/// does, both before data that follows the hole and at the end of the output.
+/// A failed seek is returned as a [`SeekError`], both mid-stream and at the end.
 #[test]
 fn sparse_writer_reports_failed_seek() {
     let check = |err: io::Error| {
@@ -297,8 +291,7 @@ fn sparse_writer_reports_failed_seek() {
     check(w.flush().unwrap_err());
 }
 
-/// Like upstream, an empty input file name is refused in every mode, and with `--force`, before
-/// it is opened.
+/// An empty input name is refused in every mode, with or without `--force`.
 #[test]
 fn open_input_file_refuses_empty_name() {
     for mode in [
@@ -408,8 +401,7 @@ fn open_output_file_creates_owner_only_file() {
     assert_eq!(mode & 0o7777, 0o600);
 }
 
-/// Like upstream on Windows, where creating a file exclusively still opens a device, an
-/// output file that is a device is refused.
+/// A device opened as the output file is refused.
 #[cfg(windows)]
 #[test]
 fn open_output_file_refuses_device() {
@@ -428,12 +420,8 @@ fn open_output_file_refuses_device() {
     }
 }
 
-/// Like upstream, a symlink as the final component of an input file name is skipped unless it
-/// is followed, but `O_NOFOLLOW` failing because of a symlink loop in the directory part is
-/// reported as an error.
-///
-/// This covers the `ELOOP` errno that most Unix systems report, which is confirmed with
-/// `lstat()`; the errnos that FreeBSD, DragonFly and NetBSD report are trusted directly.
+/// A final-component symlink is skipped unless followed, but an `ELOOP` from a loop in the
+/// directory part is an error. (FreeBSD, DragonFly and NetBSD use unambiguous errnos.)
 #[cfg(unix)]
 #[test]
 fn open_input_file_skips_only_final_symlink() {
@@ -471,8 +459,7 @@ fn open_input_file_skips_only_final_symlink() {
     assert_eq!(data, b"data");
 }
 
-/// Like upstream on Windows, which has no `O_NOFOLLOW`, a symlinked input file is always
-/// followed.
+/// Without `O_NOFOLLOW`, a symlinked input is always followed.
 #[cfg(windows)]
 #[test]
 fn open_input_file_follows_symlink() {
