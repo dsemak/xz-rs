@@ -215,7 +215,11 @@ pub fn read_block_details<R: Read + Seek>(
 
     let mut check = vec![0u8; usize::try_from(check_size).map_err(|_| corrupt())?];
     if !check.is_empty() {
-        let check_offset = block.compressed_file_offset + block.total_size - check_size;
+        let check_offset = block
+            .compressed_file_offset
+            .checked_add(block.total_size)
+            .and_then(|end| end.checked_sub(check_size))
+            .ok_or_else(corrupt)?;
         read_exact_at(reader, check_offset, &mut check)?;
     }
 
