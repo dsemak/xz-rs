@@ -58,6 +58,7 @@ fn custom_deallocator_is_invoked_on_drop() {
                     *released += len;
                 });
 
+            // SAFETY: The memory comes from a zero-filled vector that is released as a vector.
             let buffer = unsafe { Buffer::from_raw_parts(ptr, len, deallocator) };
             Ok(buffer)
         }
@@ -104,8 +105,7 @@ fn buffer_from_vec_with_reserved_capacity() {
 }
 
 #[test]
-/// Test that the spare capacity of a converted Vec is zero-filled, so that no
-/// uninitialized memory is exposed through the buffer's slices.
+/// Test that the spare capacity of a converted Vec is zero-filled.
 fn buffer_from_vec_zero_fills_spare_capacity() {
     let mut vec = Vec::with_capacity(4096);
     vec.extend_from_slice(&[0xAA; 4096]);
@@ -139,7 +139,7 @@ fn buffer_default_has_zero_capacity() {
 /// Verify that default buffer can be safely dropped without panicking.
 fn buffer_default_can_be_dropped_safely() {
     let buffer = Buffer::default();
-    drop(buffer); // Should not panic
+    drop(buffer);
 }
 
 #[test]
@@ -149,7 +149,6 @@ fn empty_buffer_slice_operations() {
     assert!(buffer.is_empty());
     assert_eq!(buffer.len(), 0);
 
-    // Test iterator
     assert_eq!(buffer.iter().count(), 0);
 }
 
@@ -158,11 +157,9 @@ fn empty_buffer_slice_operations() {
 fn buffer_deref_provides_slice_access() {
     let mut buf = Buffer::new(10).unwrap();
 
-    // Test Deref
     let slice: &[u8] = &buf;
     assert_eq!(slice.len(), 10);
 
-    // Test DerefMut
     let slice_mut: &mut [u8] = &mut buf;
     slice_mut[0] = 42;
     slice_mut[9] = 99;
@@ -181,7 +178,6 @@ fn buffer_slice_methods_work() {
     buf[3] = 4;
     buf[4] = 5;
 
-    // Test slice operations through Deref
     assert_eq!(buf.len(), 5);
     assert_eq!(&buf[1..4], &[2, 3, 4]);
     assert_eq!(buf.first(), Some(&1));
@@ -193,7 +189,6 @@ fn buffer_slice_methods_work() {
 fn buffer_mutable_slice_operations() {
     let mut buf = Buffer::new(3).unwrap();
 
-    // Test as_mut_slice
     {
         let slice = buf.as_mut_slice();
         slice[0] = 10;
@@ -203,7 +198,6 @@ fn buffer_mutable_slice_operations() {
 
     assert_eq!(buf.as_slice(), &[10, 20, 30]);
 
-    // Test through DerefMut
     buf.fill(255);
     assert_eq!(buf.as_slice(), &[255, 255, 255]);
 }
@@ -260,24 +254,19 @@ fn buffer_can_be_shared_between_threads() {
 #[test]
 /// Test that extremely large allocation requests are handled gracefully.
 fn global_allocator_handles_large_allocation() {
-    // Test allocation that might fail on some systems
     let result = Buffer::new(usize::MAX);
     assert!(result.is_err());
-
-    // Just verify it's an error, don't check the specific message
-    // as it may vary between systems and allocator implementations
 }
 
 #[test]
 #[cfg(target_pointer_width = "64")]
-/// Test that an allocation that the global allocator can't satisfy returns an
-/// error instead of aborting the process.
+/// Test that an allocation the global allocator can't satisfy returns an error instead of
+/// aborting.
 fn global_allocator_reports_allocation_failure() {
     use crate::error::Error;
 
-    // The largest size accepted by `Layout`, which no allocator can provide. Some system
-    // allocators (such as macOS libmalloc) print a diagnostic to stderr when it fails, which
-    // is expected.
+    // The largest size `Layout` accepts, which no allocator can provide. Some allocators
+    // (e.g. macOS libmalloc) print a diagnostic to stderr on the failure.
     let capacity = usize::MAX / 2;
     let result = Buffer::new(capacity);
     assert!(matches!(
@@ -291,7 +280,6 @@ fn global_allocator_reports_allocation_failure() {
 fn allocation_overflow_is_handled() {
     use super::GlobalAllocator;
 
-    // Try to allocate more than possible
     let result = Buffer::with_allocator(&GlobalAllocator, usize::MAX);
     assert!(result.is_err());
 }
@@ -303,7 +291,6 @@ fn zero_allocation_succeeds() {
     assert_eq!(buf.capacity(), 0);
     assert!(buf.is_empty());
 
-    // Should be safe to drop
     drop(buf);
 }
 
@@ -329,7 +316,6 @@ fn vec_deallocator_works() {
     let mut vec = ManuallyDrop::new(vec);
     let ptr = NonNull::new(vec.as_mut_ptr()).unwrap();
 
-    // This should not panic or leak memory
     vec_deallocator(ptr, capacity);
 }
 
@@ -339,7 +325,6 @@ fn noop_deallocator_does_nothing() {
     use super::deallocator::noop_deallocator;
     use std::ptr::NonNull;
 
-    // Should not panic even with invalid pointer
     noop_deallocator(NonNull::dangling(), 1000);
 }
 
@@ -358,7 +343,6 @@ fn custom_closure_deallocator() {
             *count += size;
         });
 
-    // Test the deallocator
     deallocator.deallocate(NonNull::dangling(), 100);
     assert_eq!(*counter.lock().unwrap(), 100);
 
@@ -369,12 +353,10 @@ fn custom_closure_deallocator() {
 #[test]
 /// Test allocation and access of reasonably large buffer (1MB).
 fn large_buffer_allocation() {
-    // Test allocation of reasonably large buffer (1MB)
     let size = 1024 * 1024;
     let buf = Buffer::new(size).unwrap();
     assert_eq!(buf.capacity(), size);
 
-    // Test that we can write to the entire buffer
     let slice = buf.as_slice();
     assert_eq!(slice.len(), size);
 }
@@ -382,7 +364,6 @@ fn large_buffer_allocation() {
 #[test]
 /// Stress test with multiple large buffer allocations.
 fn stress_test_multiple_large_buffers() {
-    // Test multiple large allocations
     let sizes = [1024, 4096, 16384, 65536];
     let mut buffers = Vec::new();
 
@@ -392,7 +373,6 @@ fn stress_test_multiple_large_buffers() {
         buffers.push(buf);
     }
 
-    // All buffers should still be valid
     for (i, buf) in buffers.iter().enumerate() {
         assert_eq!(buf.capacity(), sizes[i]);
     }
@@ -403,12 +383,10 @@ fn stress_test_multiple_large_buffers() {
 fn buffer_data_integrity() {
     let mut buf = Buffer::new(1000).unwrap();
 
-    // Fill with pattern
     for (i, byte) in buf.iter_mut().enumerate() {
         *byte = u8::try_from(i % 256).unwrap();
     }
 
-    // Verify pattern
     for (i, &byte) in buf.iter().enumerate() {
         assert_eq!(byte, u8::try_from(i % 256).unwrap());
     }
@@ -417,10 +395,8 @@ fn buffer_data_integrity() {
 #[test]
 /// Test that `GlobalAllocator` zero-initializes memory.
 fn buffer_zero_initialization() {
-    // GlobalAllocator should zero-initialize memory
     let buf = Buffer::new(100).unwrap();
 
-    // All bytes should be zero
     for &byte in buf.iter() {
         assert_eq!(byte, 0);
     }

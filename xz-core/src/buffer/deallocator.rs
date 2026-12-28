@@ -2,26 +2,18 @@
 
 use std::ptr::NonNull;
 
-/// Trait defining deallocation logic for buffers produced by a custom allocator.
+/// Releases the memory of a [`Buffer`](super::Buffer) when it is dropped.
 pub trait Deallocator: Send + Sync {
-    /// Deallocates a buffer at the specified pointer with the given capacity.
-    ///
-    /// # Parameters
-    ///
-    /// * `ptr` - Non-null pointer to the buffer to deallocate
-    /// * `capacity` - Original capacity of the buffer in bytes
+    /// Releases `capacity` bytes at `ptr`.
     ///
     /// # Safety
     ///
-    /// The caller must ensure that:
-    ///
-    /// - The pointer was allocated by the corresponding allocator
-    /// - The capacity matches the original allocation size
-    /// - The pointer is not used after this call
+    /// `ptr` and `capacity` must describe an allocation made by the matching allocator, and
+    /// the memory must not be used afterwards.
     fn deallocate(&self, ptr: NonNull<u8>, capacity: usize);
 }
 
-/// Blanket implementation allowing closures to act as deallocators.
+/// Lets closures act as deallocators.
 impl<T> Deallocator for T
 where
     T: Fn(NonNull<u8>, usize) + Send + Sync,
@@ -31,29 +23,21 @@ where
     }
 }
 
-/// Deallocator that reconstructs and drops a `Vec<u8>` to release memory.
-///
-/// # Parameters
-///
-/// * `ptr` - Non-null pointer to the buffer to deallocate.
-/// * `capacity` - Original capacity of the buffer in bytes.
+/// Releases memory of a `Vec<u8>` by rebuilding and dropping the vector.
 ///
 /// # Safety
 ///
-/// The pointer must have been allocated by `Vec<u8>` with the specified capacity.
+/// `ptr` must come from a `Vec<u8>` with exactly this capacity.
 pub fn vec_deallocator(ptr: NonNull<u8>, capacity: usize) {
-    // SAFETY: The caller guarantees that ptr was allocated by Vec<u8> with
-    // the specified capacity. Reconstructing with zero length ensures no
-    // invalid memory access while preserving the allocation metadata.
+    // SAFETY: The caller guarantees that `ptr` comes from a `Vec<u8>` of this capacity.
+    // Length 0 means no elements are dropped.
     unsafe {
         let _ = Vec::from_raw_parts(ptr.as_ptr(), 0, capacity);
     }
 }
 
-/// No-operation deallocator that performs no cleanup.
-pub fn noop_deallocator(_ptr: NonNull<u8>, _capacity: usize) {
-    // Intentionally empty - no deallocation performed
-}
+/// Deallocator that does nothing, for buffers that own no memory.
+pub fn noop_deallocator(_ptr: NonNull<u8>, _capacity: usize) {}
 
-/// Type alias for trait objects implementing the `Deallocator` trait.
+/// Trait object of a [`Deallocator`].
 pub type DeallocatorFn = dyn Deallocator;
