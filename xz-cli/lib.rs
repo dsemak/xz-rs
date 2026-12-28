@@ -1,18 +1,13 @@
-//! Common CLI utilities and shared functionality for XZ command-line tools.
+//! Shared implementation of the XZ Utils command line tools: argument parsing, file
+//! processing, diagnostics and signal handling.
 //!
-//! This module provides high-level abstractions for XZ compression and decompression
-//! operations, file I/O handling, and CLI configuration management. It serves as the
-//! primary interface between command-line tools and the core XZ functionality.
+//! On Unix, linking this library installs a constructor that runs before `main()` and opens
+//! `/dev/null` in place of any closed standard stream, exiting with status 1 if that fails.
+//! See [`exit_success`].
 //!
-//! Linking this library into an executable on Unix installs a constructor that runs before
-//! `main()`: like upstream `tuklib_open_stdxxx()`, it opens `/dev/null` as each of the
-//! standard streams that is closed, in the direction opposite to its use, and exits with
-//! status 1 if that fails. See [`exit_success`].
-//!
-//! The man pages of the programs of this package are those of upstream XZ Utils 5.8.4, in
-//! `man/man1` at the root of the repository. Some man(1) implementations, such as the one on
-//! macOS, do not resolve a relative `-M` path, so pass the absolute path of the `man`
-//! directory, for example `man -M "$PWD/man" xz` from the root of the repository.
+//! The man pages are the XZ Utils 5.8.4 ones in `man/man1` at the repository root. Some
+//! man(1) implementations, such as macOS's, don't resolve a relative `-M` path, so pass an
+//! absolute one, e.g. `man -M "$PWD/man" xz` from the repository root.
 
 mod args;
 mod config;

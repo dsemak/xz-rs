@@ -83,9 +83,8 @@ fn assert_output_name(
     }
 }
 
-/// Output file names when compressing match those of upstream xz: the suffix of the format or
-/// the custom suffix is appended as it is, and files that already have a suffix of the format
-/// or the custom suffix are refused.
+/// Compressing appends the format or custom suffix as is, and refuses files that already
+/// have it.
 #[test]
 fn generate_output_filename_compress() {
     use DecodeMode::{Auto, Lzma, Raw, Xz};
@@ -148,9 +147,8 @@ fn generate_output_filename_compress_raw_requires_suffix() {
     ));
 }
 
-/// Output file names when decompressing match those of upstream xz: the suffixes of all
-/// formats are recognized whatever the format (except for raw data) before the custom suffix,
-/// `.txz` and `.tlz` are replaced with `.tar`, and the custom suffix is removed as it is.
+/// Decompressing recognizes all built-in suffixes (except for raw data) before the custom
+/// one, maps `.txz` and `.tlz` to `.tar`, and strips the custom suffix as is.
 #[test]
 fn generate_output_filename_decompress() {
     use DecodeMode::{Auto, Lzma, Raw, Xz};
@@ -203,7 +201,7 @@ fn generate_output_filename_decompress() {
     }
 }
 
-/// Non-UTF-8 names are handled byte by byte, like upstream.
+/// Non-UTF-8 names are handled byte by byte.
 #[cfg(unix)]
 #[test]
 fn generate_output_filename_non_utf8_names() {
@@ -229,8 +227,7 @@ fn generate_output_filename_non_utf8_names() {
     .unwrap();
     assert_eq!(output, path(b"n\xff"));
 
-    // Like upstream, the bytes of a suffix that isn't valid UTF-8 are used as they are, also
-    // in the middle of a character of the name.
+    // Invalid UTF-8 suffix bytes are used as is, even if they split a character of the name.
     let suffix = Some(OsStr::from_bytes(b"\xa9\xff"));
     let output = generate_output_filename(
         &path(b"n\xc3"),
@@ -310,11 +307,9 @@ fn operation_mode_traits() {
     assert_eq!(mode1, mode2);
     assert_ne!(mode1, mode3);
 
-    // Test Copy
     let mode_copy = mode1;
     assert_eq!(mode1, mode_copy);
 
-    // Test Debug
     let debug_str = format!("{mode1:?}");
     assert!(debug_str.contains("Compress"));
 }
@@ -327,7 +322,6 @@ fn compress_decompress_roundtrip() {
     let original_data = b"The quick brown fox jumps over the lazy dog";
     let mut compressed = Vec::new();
 
-    // Compress
     let compress_config = CliConfig {
         mode: OperationMode::Compress,
         level: Some(6),
@@ -346,7 +340,6 @@ fn compress_decompress_roundtrip() {
         "Compressed data should not be empty"
     );
 
-    // Decompress
     let mut decompressed = Vec::new();
     let decompress_config = CliConfig {
         mode: OperationMode::Decompress,
@@ -458,7 +451,6 @@ fn verbose_output() {
         ..Default::default()
     };
 
-    // This should not panic even with verbose enabled
     compress_file(Cursor::new(data), &mut output_vec, &config)
         .expect("Compression with verbose should succeed");
 }
@@ -480,7 +472,6 @@ fn extreme_mode_default_level() {
 
     assert!(!output.is_empty());
 
-    // Verify decompression works
     let mut decompressed = Vec::new();
     decompress_file(
         Cursor::new(&output),
@@ -499,7 +490,6 @@ fn extreme_mode_is_modifier_not_level9() {
 
     let data = b"Lorem ipsum dolor sit amet, consectetur adipiscing elit. ".repeat(50);
 
-    // Compress with -0e (extreme level 0)
     let mut output_0e = Vec::new();
     compress_file(
         Cursor::new(&data),
@@ -512,7 +502,6 @@ fn extreme_mode_is_modifier_not_level9() {
     )
     .unwrap();
 
-    // Compress with -9e (extreme level 9)
     let mut output_9e = Vec::new();
     compress_file(
         Cursor::new(&data),
@@ -525,8 +514,7 @@ fn extreme_mode_is_modifier_not_level9() {
     )
     .unwrap();
 
-    // If extreme was just "level 9", both outputs would be byte-identical.
-    // Extreme is a modifier of the selected level, so -0e and -9e should differ.
+    // If extreme meant "level 9", both outputs would be identical.
     assert!(output_0e != output_9e);
 }
 
@@ -538,7 +526,6 @@ fn thread_count_edge_cases() {
     let data = b"test";
     let mut output_vec = Vec::new();
 
-    // Test thread count 1
     let config = CliConfig {
         mode: OperationMode::Compress,
         threads: Some(1),
@@ -554,7 +541,6 @@ fn thread_count_edge_cases() {
 fn memory_limit_decompression() {
     use std::io::Cursor;
 
-    // First compress some data
     let data = b"test data";
     let mut compressed = Vec::new();
     let compress_config = CliConfig::default();
@@ -562,11 +548,10 @@ fn memory_limit_decompression() {
     compress_file(Cursor::new(data), &mut compressed, &compress_config)
         .expect("Compression should succeed");
 
-    // Then decompress with a reasonable memory limit
     let mut output_vec = Vec::new();
     let decompress_config = CliConfig {
         mode: OperationMode::Decompress,
-        memory_limit: Some(64 * 1024 * 1024), // 64MB
+        memory_limit: Some(64 * 1024 * 1024),
         ..Default::default()
     };
 
@@ -594,7 +579,8 @@ fn zero_memory_limit() {
     let mut output = Vec::new();
     let config = CliConfig {
         mode: OperationMode::Decompress,
-        memory_limit: Some(0), // Zero limit - should be ignored
+        // Zero means the default limit.
+        memory_limit: Some(0),
         ..Default::default()
     };
 
@@ -610,6 +596,7 @@ fn constants_have_expected_values() {
     assert_eq!(DEFAULT_BUFFER_SIZE, 512 * 1024);
 }
 
+/// Compresses `plain` into a single `.xz` Stream with default options.
 fn compress_to_xz_bytes(plain: &[u8]) -> Vec<u8> {
     let opts = CompressionOptions::default();
     let mut out = Vec::new();
@@ -636,7 +623,7 @@ fn default_decodes_concatenated_xz_streams() {
     concatenated.extend_from_slice(&xz_b);
 
     let config = CliConfig {
-        single_stream: false, // default, but make it explicit for test clarity
+        single_stream: false,
         ..Default::default()
     };
 
@@ -679,19 +666,17 @@ fn single_stream_ignores_trailing_stream() {
     assert_eq!(decoded, plain_a);
 }
 
-/// `.xz` file of the upstream test suite whose Check ID 0x02 isn't supported by liblzma.
+/// XZ Utils test file whose Check ID 0x02 isn't supported by liblzma.
 const UNSUPPORTED_CHECK_XZ: &[u8] =
     include_bytes!("../lzma-safe/liblzma-sys/xz/tests/files/unsupported-check.xz");
 
-/// `.xz` file of the upstream test suite whose CRC32 doesn't match its uncompressed contents.
+/// XZ Utils test file whose CRC32 doesn't match its contents.
 const BAD_CRC32_CHECK_XZ: &[u8] =
     include_bytes!("../lzma-safe/liblzma-sys/xz/tests/files/bad-1-check-crc32.xz");
 
-/// Test that decompressing warns once per Stream whose integrity check isn't supported,
-/// except with `--ignore-check`, and only about the decoded Streams, also with the
-/// multi-threaded decoder. Like upstream, `--no-warn` doesn't hide the warnings: it only
-/// keeps them from affecting the exit status, which `run_cli_with_listed_files` takes care
-/// of.
+/// Test that decompression warns once per decoded Stream with an unsupported check (not
+/// with `--ignore-check`), also multi-threaded. `--no-warn` doesn't hide the warnings; it
+/// only affects the exit status, which `run_cli_with_listed_files` handles.
 #[test]
 fn decompress_warns_once_per_unsupported_check_stream() {
     let input = [UNSUPPORTED_CHECK_XZ, UNSUPPORTED_CHECK_XZ].concat();
@@ -783,13 +768,10 @@ impl std::io::Write for DecompressionEvents {
     }
 }
 
-/// Test that, like upstream warns as soon as it reaches the Stream Header of a Stream whose
-/// integrity check isn't supported, the warning is passed on before the data decompressed
-/// after it is written, also with the multi-threaded decoder. The warning about the first
-/// Stream comes before the data is processed, and the later ones are passed with the input
-/// consumed up to the end of the Stream Header and the output produced before it. Like with
-/// upstream, the data that the decoder has produced in the step that reaches the Stream
-/// Header, here that of the first Stream, follows the warning.
+/// Test that an unsupported-check warning is emitted when its Stream Header is reached,
+/// before later output is written, also multi-threaded. Later warnings carry the input
+/// consumed through the Stream Header and the output produced so far; output from the
+/// decoding step that reached the header follows the warning.
 #[test]
 fn decompress_reports_unsupported_check_before_later_output() {
     let input = [UNSUPPORTED_CHECK_XZ, UNSUPPORTED_CHECK_XZ].concat();
@@ -825,8 +807,7 @@ fn decompress_reports_unsupported_check_before_later_output() {
     }
 }
 
-/// Test that the warnings about the Streams whose integrity check isn't supported are kept
-/// when decompression fails afterwards, like upstream reports them before the error.
+/// Test that unsupported-check warnings are kept when decompression fails afterwards.
 #[test]
 fn decompress_keeps_unsupported_check_warnings_on_error() {
     let input = [UNSUPPORTED_CHECK_XZ, BAD_CRC32_CHECK_XZ].concat();
@@ -848,7 +829,7 @@ fn decompress_keeps_unsupported_check_warnings_on_error() {
     assert_eq!(warnings, [Warning::UnsupportedCheck]);
 }
 
-/// Test that warnings about the output file are reported for the output path, like upstream.
+/// Test that warnings about the output file name the output path.
 #[test]
 fn diagnostic_for_output_warning_names_output_file() {
     let warning = Warning::CannotSetPermissions {
@@ -896,8 +877,8 @@ impl std::io::Read for FailingReader {
     }
 }
 
-/// Like upstream, failing to write the output is a write error about standard output, which
-/// a broken pipe is kept as too, so that it can be handled like upstream `xz` and `xzdec` do.
+/// A failed output write is a write error about standard output; a broken pipe is kept as
+/// such so callers can treat it specially.
 #[test]
 fn write_errors_are_reported_about_stdout() {
     let compressed = compress_to_xz_bytes(b"data");
@@ -929,7 +910,7 @@ fn write_errors_are_reported_about_stdout() {
     }
 }
 
-/// Like upstream, failing to read the input is a read error about the input.
+/// A failed input read is a read error about the input.
 #[test]
 fn read_errors_are_reported_about_input() {
     let reader = FailingReader {

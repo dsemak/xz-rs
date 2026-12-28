@@ -1,4 +1,4 @@
-//! Program of `lzmainfo`, which shows the information stored in the headers of `.lzma` files.
+//! The `lzmainfo` program: shows the header information of `.lzma` files.
 
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
@@ -15,13 +15,13 @@ use crate::utils::nonprint::{init_locale, mask_nonprint};
 use crate::utils::progname::progname;
 use crate::utils::std_streams::exit_success;
 
-/// Name of the program if the arguments of the process lack it.
+/// Program name used when `argv[0]` is missing.
 const PROGRAM_NAME: &str = "lzmainfo";
 
 /// Name of standard input in the messages.
 const STDIN_NAME: &str = "(stdin)";
 
-/// The options of `lzmainfo`, which has only long ones.
+/// Options of `lzmainfo` (long only).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Opt {
     /// `--help`
@@ -30,7 +30,7 @@ enum Opt {
     Version,
 }
 
-/// The long options of `lzmainfo`, like those of upstream.
+/// Long options of `lzmainfo`.
 const LONG_OPTIONS: &[LongOption<Opt>] = &[
     LongOption {
         name: "help",
@@ -44,20 +44,18 @@ const LONG_OPTIONS: &[LongOption<Opt>] = &[
     },
 ];
 
-/// Runs `lzmainfo` with the command line arguments and the environment of this process, like
-/// upstream `lzmainfo`, and exits with status 1 if it fails.
+/// Runs `lzmainfo` with this process's arguments and environment; exits with status 1 on
+/// failure.
 ///
-/// For each `.lzma` file, and for standard input if no file or `-` is given, the uncompressed
-/// size and the LZMA1 options stored in its header are printed. Like upstream, the output is
-/// surrounded by empty lines only when files are given, and the name of the file is printed
-/// before its information only for files other than standard input.
+/// Prints the uncompressed size and LZMA1 options from the header of each file (standard
+/// input if none or `-`). Blank lines surround the output and file names are printed only
+/// for named files, matching the established output format.
 pub fn lzmainfo_main() {
-    // Like upstream, the locale is selected first, which decides what is masked in messages.
+    // The locale decides what gets masked in messages, so set it first.
     init_locale();
-    // Like upstream, the messages are prefixed with the name the program is invoked with.
     let name = progname(PROGRAM_NAME);
     let program = name.as_str();
-    // Like upstream, signals are not handled, so a closed pipe on stdout terminates lzmainfo.
+    // Signals aren't handled, so a closed stdout pipe should just terminate the program.
     restore_default_sigpipe();
 
     let args = std::env::args_os().skip(1).collect();
@@ -115,10 +113,8 @@ enum Command {
     Version,
 }
 
-/// Parses the arguments `args` of `lzmainfo` like `getopt_long()`, where the options end at
-/// the first operand if `stop_at_operand` is `true`.
-///
-/// Like upstream, the first `--help` or `--version` is acted upon without parsing the rest.
+/// Parses `args` like `getopt_long()`; options end at the first operand if
+/// `stop_at_operand`. The first `--help` or `--version` wins without parsing the rest.
 ///
 /// # Errors
 ///
@@ -135,9 +131,8 @@ fn parse_args(args: Vec<OsString>, stop_at_operand: bool) -> Result<Command, get
     Ok(Command::Show(files))
 }
 
-/// Returns the text of `--help` of the program `program`, like that of upstream without the
-/// addresses for reporting bugs and of the home page of XZ Utils, which are left out
-/// deliberately, as `xz --help` leaves them out.
+/// Returns the `--help` text. The XZ Utils bug-report and home page addresses are left out
+/// on purpose, as in `xz --help`.
 fn help(program: &str) -> String {
     format!(
         "Usage: {program} [--help] [--version] [FILE]...\n\
@@ -146,21 +141,22 @@ fn help(program: &str) -> String {
     )
 }
 
-/// Returns the text of `--version`, which like `xz --version` deliberately names this
-/// implementation and its version number, where upstream prints `lzmainfo (XZ Utils) 5.8.4`.
+/// Returns the `--version` text, which names this implementation rather than XZ Utils.
 fn version() -> String {
     format!("{PROGRAM_NAME} (xz-rs) {}\n", env!("CARGO_PKG_VERSION"))
 }
 
-/// Shows the information of standard input, like [`show`].
+/// Runs [`show`] on standard input.
 fn show_stdin(program: &str, out: &mut Output) -> bool {
     show(program, &mut stdin(), None, out)
 }
 
-/// Shows the information stored in the header of the `.lzma` file `input` named `name`, or
-/// of standard input if `name` is `None`, or reports why it can't be shown.
+/// Shows the header information of `input` (standard input if `name` is `None`), or reports
+/// why it can't.
 ///
-/// Returns `true` if the information has been shown.
+/// # Returns
+///
+/// `true` if the information was shown.
 fn show(program: &str, input: &mut impl Read, name: Option<&OsStr>, out: &mut Output) -> bool {
     let display_name = name.unwrap_or(OsStr::new(STDIN_NAME));
     let mut header = [0_u8; LZMA_ALONE_HEADER_SIZE];
@@ -205,12 +201,10 @@ fn show(program: &str, input: &mut impl Read, name: Option<&OsStr>, out: &mut Ou
     true
 }
 
-/// Returns the information of an `.lzma` file whose header stores the uncompressed size
-/// `uncompressed_size`, or `u64::MAX` if it is unknown, and the LZMA1 options `props`.
+/// Formats the header information; `uncompressed_size` is `u64::MAX` when unknown.
 ///
-/// Like upstream, which keeps the output of LZMA Utils for scripts that parse it, the sizes
-/// are in MB that are MiB, rounded to the nearest, and the dictionary size is shown as the
-/// power of two that it rounds down to.
+/// The format is kept from LZMA Utils for scripts that parse it: "MB" means MiB rounded to
+/// nearest, and the dictionary size is shown as the power of two it rounds down to.
 fn info(uncompressed_size: u64, props: &Lzma1Properties) -> String {
     let uncompressed = if uncompressed_size == u64::MAX {
         "Unknown".to_owned()
@@ -234,10 +228,11 @@ fn info(uncompressed_size: u64, props: &Lzma1Properties) -> String {
     )
 }
 
-/// Reads the header of an `.lzma` file from `input` into `header`.
+/// Reads an `.lzma` header from `input` into `header`, retrying on `EINTR`.
 ///
-/// Returns `false` if `input` ends before the header does. Reads interrupted by a signal are
-/// retried.
+/// # Returns
+///
+/// `false` if `input` ends before the header does.
 ///
 /// # Errors
 ///
@@ -255,34 +250,30 @@ fn read_header(input: &mut impl Read, header: &mut [u8]) -> io::Result<bool> {
     Ok(true)
 }
 
-/// Returns the error that memory allocation fails with, which upstream reports with
-/// `strerror(ENOMEM)`.
+/// Returns the out-of-memory error, worded like `strerror(ENOMEM)`.
 fn out_of_memory() -> io::Error {
     #[cfg(unix)]
     {
         io::Error::from_raw_os_error(libc::ENOMEM)
     }
-    // Elsewhere, raw OS error codes are not errno values, so the text of the C library of
-    // Windows is spelled out.
+    // Raw OS errors aren't errno values here, so spell out the Windows C library text.
     #[cfg(not(unix))]
     {
         io::Error::other("Not enough space")
     }
 }
 
-/// Reports the error `error` of the file `name` of the program `program`.
+/// Reports `error` for the file `name`.
 fn report_error(program: &str, name: &OsStr, error: impl std::fmt::Display) {
     eprintln!("{program}: {}: {error}", mask_nonprint(name));
 }
 
-/// Standard output, buffered like that of the C library that upstream writes to (see
-/// [`BufferedStdout`]).
-///
-/// The failure to write is reported when the program exits (see [`Output::finish`]).
+/// Buffered standard output (see [`BufferedStdout`]). Write errors are reported on exit by
+/// [`Output::finish`].
 struct Output {
-    /// The buffered standard output
+    /// Buffered standard output
     stdout: BufferedStdout,
-    /// The error that writing failed with, if it has
+    /// First write error, if any
     error: Option<io::Error>,
 }
 
@@ -302,12 +293,8 @@ impl Output {
         }
     }
 
-    /// Writes the buffered output and exits the program `program` with status 0 if
-    /// `succeeded` is `true` and the output has been written, or else with status 1.
-    ///
-    /// Like upstream `tuklib_exit()`, a failure to write is reported only if the program
-    /// has succeeded otherwise, and so is a failure to close stdout or stderr (see
-    /// [`exit_success`]).
+    /// Flushes the output and exits: status 0 if `succeeded` and the output was written,
+    /// otherwise 1. Write and close errors are reported only if nothing else failed.
     fn finish(&mut self, program: &str, succeeded: bool) -> ! {
         let result = self.stdout.finish();
         if !succeeded {
@@ -321,12 +308,12 @@ impl Output {
 mod tests {
     use super::*;
 
-    /// Returns the command that the arguments `args` ask for.
+    /// Parses `args` into a command.
     fn parse(args: &[&str], stop_at_operand: bool) -> Result<Command, getopt::Error> {
         parse_args(args.iter().map(OsString::from).collect(), stop_at_operand)
     }
 
-    /// Returns the operands `files` as the command to show their information.
+    /// Builds a [`Command::Show`] for `files`.
     fn show_files(files: &[&str]) -> Command {
         Command::Show(files.iter().map(OsString::from).collect())
     }
@@ -359,7 +346,7 @@ mod tests {
         );
     }
 
-    /// Test that like with `POSIXLY_CORRECT`, the options may end at the first operand.
+    /// Test that options may end at the first operand, as with `POSIXLY_CORRECT`.
     #[test]
     fn options_may_end_at_first_operand() {
         assert_eq!(
@@ -369,8 +356,7 @@ mod tests {
         assert_eq!(parse(&[], false), Ok(show_files(&[])));
     }
 
-    /// Test that the sizes are rounded to the nearest MiB and that the dictionary size is
-    /// shown as the power of two it rounds down to, like upstream.
+    /// Test MiB rounding and the power-of-two dictionary size display.
     #[test]
     fn info_rounds_sizes() {
         let props = Lzma1Properties {
