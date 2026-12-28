@@ -1,7 +1,7 @@
 use crate::add_test;
 use crate::common::{generated_text, BinaryType, Fixture, SAMPLE_TEXT};
 
-// Test `--lzma1` option.
+// Checks that `--lzma1` options produce a `.lzma` file that decompresses back.
 add_test!(lzma1_option, async {
     const FILE_NAME: &str = "test.txt";
 
@@ -25,7 +25,7 @@ add_test!(lzma1_option, async {
     fixture.assert_files(&[FILE_NAME], &[data]);
 });
 
-// Test invalid `--lzma1` option.
+// Checks that invalid `--lzma1` options are rejected.
 add_test!(lzma1_options_invalid_rejected, async {
     const FILE_NAME: &str = "test.txt";
 
@@ -45,7 +45,7 @@ add_test!(lzma1_options_invalid_rejected, async {
     );
 });
 
-// Test `--threads` / `-T` option (ignored for `.lzma`).
+// Checks that `--threads`/`-T` is accepted and ignored for `.lzma`.
 add_test!(threads_ignored, async {
     const FILE_NAME: &str = "test.txt";
 
@@ -54,14 +54,13 @@ add_test!(threads_ignored, async {
 
     let file_path = fixture.path(FILE_NAME);
 
-    // `--threads` is accepted for CLI compatibility but ignored for `.lzma`.
     let output = fixture
         .run_cargo("lzma", &["-T", "4", "-k", &file_path])
         .await;
     assert!(output.status.success(), "lzma failed: {}", output.stderr);
 });
 
-// Test `--suffix` option.
+// Checks that `--suffix` sets the suffix of the output file.
 add_test!(custom_suffix_option, async {
     const FILE_NAME: &str = "test.txt";
 
@@ -77,7 +76,7 @@ add_test!(custom_suffix_option, async {
     assert!(fixture.file_exists("test.txt.foo"));
 });
 
-// Test that a `--suffix` without a leading dot is appended as it is, like upstream.
+// Checks that a `--suffix` without a leading dot is appended as is.
 add_test!(custom_suffix_without_dot, async {
     const FILE_NAME: &str = "test.txt";
 
@@ -94,7 +93,7 @@ add_test!(custom_suffix_without_dot, async {
     assert!(!fixture.file_exists("test.txt.foo"));
 });
 
-// Test `lzma -dcf` copies input that isn't in the `.lzma` format verbatim, including `.xz`.
+// Checks that `lzma -dcf` copies non-`.lzma` input verbatim, `.xz` included.
 add_test!(decompress_stdout_force_copies_unknown_input, async {
     const FILE_NAME: &str = "data.txt";
 
@@ -127,7 +126,7 @@ add_test!(decompress_stdout_force_copies_unknown_input, async {
     assert_eq!(output.stderr, "lzma: (stdin): File format not recognized\n");
 });
 
-// Test that the LZMA1 dictionary size is adjusted for the `.lzma` format like upstream.
+// Checks that the LZMA1 dictionary size is reduced to fit the memory usage limit.
 add_test!(lzma1_dictionary_size_is_adjusted_to_limit, async {
     let data = generated_text();
     let mut fixture = Fixture::with_file("input", b"");
@@ -153,7 +152,8 @@ add_test!(lzma1_dictionary_size_is_adjusted_to_limit, async {
     assert!(explicit.stdout_raw == output.stdout_raw);
 });
 
-// Test that `--memlimit-compress` and `--no-adjust` are accepted and applied like upstream.
+// Checks that a too low `--memlimit-compress` fails with `--no-adjust` and shrinks the
+// dictionary without it.
 add_test!(no_adjust_fails_if_limit_is_too_low, async {
     let data = generated_text();
     let mut fixture = Fixture::with_file("input", b"");
@@ -184,8 +184,8 @@ add_test!(no_adjust_fails_if_limit_is_too_low, async {
     );
 });
 
-// Test that memory usage limits and numbers of threads are parsed like upstream, including
-// percentages and `max`, and that invalid values are reported like upstream.
+// Checks parsing of memory usage limits and thread counts, including percentages and `max`,
+// and the reporting of invalid values.
 add_test!(memory_limits_and_threads_are_parsed, async {
     let data = generated_text();
     let mut fixture = Fixture::with_file("input", b"");
@@ -225,8 +225,8 @@ add_test!(memory_limits_and_threads_are_parsed, async {
     }
 });
 
-// Test that the presets, `-e` and `--lzma1` apply in command line order like upstream, so
-// that a later preset or `-e` forgets the options of `--lzma1`, with byte-identical output.
+// Checks that presets, `-e` and `--lzma1` apply in command line order: a later preset or
+// `-e` discards the `--lzma1` options, with byte-identical output.
 add_test!(lzma1_and_presets_follow_command_line_order, async {
     let data = generated_text();
     let mut fixture = Fixture::with_file("input", b"");
@@ -245,8 +245,7 @@ add_test!(lzma1_and_presets_follow_command_line_order, async {
     }
 });
 
-// Test that `--lzma1` takes its options only after `=` like upstream, so that the next
-// argument is a file.
+// Checks that `--lzma1` takes its options only after `=`, so the next argument is a file.
 add_test!(lzma1_options_require_equals, async {
     const FILE_NAME: &str = "lc=4";
 
@@ -257,8 +256,7 @@ add_test!(lzma1_options_require_equals, async {
     assert!(output.status.success(), "{}", output.stderr);
 });
 
-// Test that the error of the first invalid option on the command line is reported like
-// upstream.
+// Checks that the first invalid option on the command line is the one reported.
 add_test!(first_invalid_option_is_reported, async {
     let mut fixture = Fixture::with_file("input", b"");
 
@@ -285,8 +283,8 @@ add_test!(first_invalid_option_is_reported, async {
     }
 });
 
-// Test that the last of the options that set the memory usage limit for compression wins,
-// and that `-M` and `-T` may be given more than once, like upstream.
+// Checks that the last compression memory limit option wins and that `-M` and `-T` may be
+// repeated.
 add_test!(last_memlimit_option_wins, async {
     let data = generated_text();
     let mut fixture = Fixture::with_file("input", b"");

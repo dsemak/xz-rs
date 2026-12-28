@@ -14,7 +14,6 @@ add_test!(corrupted_file, async {
 
     let file_path = fixture.path(FILE_NAME);
 
-    // Should fail gracefully
     let output = fixture.run_cargo("xzcat", &[&file_path]).await;
     assert!(!output.status.success());
 });
@@ -39,11 +38,9 @@ add_test!(large_file, async {
     let file_path = fixture.path(FILE_NAME);
     let compressed_path = fixture.compressed_path(FILE_NAME);
 
-    // Compress
     let output = fixture.run_cargo("xz", &[&file_path]).await;
     assert!(output.status.success());
 
-    // xzcat should handle large files
     let output = fixture.run_cargo("xzcat", &[&compressed_path]).await;
     assert!(output.status.success());
     assert!(output.stdout_raw == data);
@@ -58,11 +55,9 @@ add_test!(empty_file, async {
     let file_path = fixture.path(FILE_NAME);
     let compressed_path = fixture.compressed_path(FILE_NAME);
 
-    // Compress
     let output = fixture.run_cargo("xz", &[&file_path]).await;
     assert!(output.status.success());
 
-    // xzcat should handle empty files
     let output = fixture.run_cargo("xzcat", &[&compressed_path]).await;
     assert!(output.status.success());
     assert!(output.stdout.is_empty());
@@ -82,15 +77,12 @@ add_test!(mixed_valid_invalid, async {
     let compressed_path = fixture.compressed_path(VALID_FILE);
     let invalid_path = fixture.path(INVALID_FILE);
 
-    // Compress valid file
     let output = fixture.run_cargo("xz", &[&file_path]).await;
     assert!(output.status.success());
 
-    // Try xzcat with valid then invalid file
     let output = fixture
         .run_cargo("xzcat", &[&compressed_path, &invalid_path])
         .await;
-    // Should fail due to invalid file
     assert!(!output.status.success());
 });
 
@@ -104,11 +96,9 @@ add_test!(one_byte_file, async {
     let file_path = fixture.path(FILE_NAME);
     let compressed_path = fixture.compressed_path(FILE_NAME);
 
-    // Compress
     let output = fixture.run_cargo("xz", &[&file_path]).await;
     assert!(output.status.success());
 
-    // xzcat
     let output = fixture.run_cargo("xzcat", &[&compressed_path]).await;
     assert!(output.status.success());
     assert!(output.stdout_raw == data);
@@ -124,11 +114,9 @@ add_test!(null_bytes_file, async {
     let file_path = fixture.path(FILE_NAME);
     let compressed_path = fixture.compressed_path(FILE_NAME);
 
-    // Compress
     let output = fixture.run_cargo("xz", &[&file_path]).await;
     assert!(output.status.success());
 
-    // xzcat
     let output = fixture.run_cargo("xzcat", &[&compressed_path]).await;
     assert!(output.status.success());
     assert!(output.stdout_raw == data);
@@ -144,22 +132,19 @@ add_test!(truncated_file, async {
     let file_path = fixture.path(FILE_NAME);
     let compressed_path = fixture.compressed_path(FILE_NAME);
 
-    // Compress
     let output = fixture.run_cargo("xz", &[&file_path]).await;
     assert!(output.status.success());
 
-    // Truncate the compressed file
     let compressed_full_path = fixture.root_dir_path().join(&compressed_path);
     let compressed_data = std::fs::read(&compressed_full_path).unwrap();
     let truncated = &compressed_data[..compressed_data.len() / 2];
     std::fs::write(&compressed_full_path, truncated).unwrap();
 
-    // xzcat should fail
     let output = fixture.run_cargo("xzcat", &[&compressed_path]).await;
     assert!(!output.status.success());
 });
 
-// Trailing garbage is strict by default; `--single-stream` makes it tolerant.
+// Checks that trailing garbage fails by default and is ignored with `--single-stream`.
 add_test!(trailing_garbage, async {
     const FILE_NAME: &str = "garbage_xz.txt";
 
@@ -181,11 +166,9 @@ add_test!(trailing_garbage, async {
     f.write_all(b"TRAILING_GARBAGE").expect("append garbage");
     drop(f);
 
-    // Strict by default: should fail.
     let out = fixture.run_cargo("xzcat", &[&xz_path]).await;
     assert!(!out.status.success(), "xzcat unexpectedly succeeded");
 
-    // Tolerant with --single-stream: should ignore the tail and succeed.
     let out = fixture
         .run_cargo("xzcat", &["--single-stream", &xz_path])
         .await;
@@ -206,7 +189,6 @@ add_test!(uncompressed_with_xz_extension, async {
 
     let file_path = fixture.path(FILE_NAME);
 
-    // xzcat should fail
     let output = fixture.run_cargo("xzcat", &[&file_path]).await;
     assert!(!output.status.success());
 });
@@ -230,7 +212,6 @@ add_test!(many_small_files, async {
 
     let mut fixture = Fixture::with_files(&name_refs, &data_refs);
 
-    // Compress all files
     for name in &file_names {
         let file_path = fixture.path(name);
         let output = fixture.run_cargo("xz", &[&file_path]).await;
@@ -238,7 +219,6 @@ add_test!(many_small_files, async {
         compressed_paths.push(fixture.compressed_path(name));
     }
 
-    // xzcat all files
     let compressed_refs: Vec<&str> = compressed_paths
         .iter()
         .map(std::string::String::as_str)
@@ -246,12 +226,11 @@ add_test!(many_small_files, async {
     let output = fixture.run_cargo("xzcat", &compressed_refs).await;
     assert!(output.status.success());
 
-    // Verify concatenated output
     let expected: Vec<u8> = file_data.into_iter().flatten().collect();
     assert!(output.stdout_raw == expected);
 });
 
-// Test `-` as stdin in the middle of the file list.
+// Checks that `-` reads standard input in the middle of the file list.
 add_test!(dash_reads_stdin_in_middle, async {
     const FILE_1: &str = "file1.txt";
     const FILE_2: &str = "file2.txt";
@@ -264,7 +243,6 @@ add_test!(dash_reads_stdin_in_middle, async {
     let mut fixture =
         Fixture::with_files(&[FILE_1, FILE_2, STDIN_FILE], &[data_1, data_2, stdin_data]);
 
-    // Prepare file inputs as .xz files on disk.
     let file_1_path = fixture.path(FILE_1);
     let file_2_path = fixture.path(FILE_2);
     let file_1_xz = fixture.compressed_path(FILE_1);
@@ -275,13 +253,11 @@ add_test!(dash_reads_stdin_in_middle, async {
     let output = fixture.run_cargo("xz", &[&file_2_path]).await;
     assert!(output.status.success());
 
-    // Prepare stdin as XZ-compressed bytes.
     let stdin_path = fixture.path(STDIN_FILE);
     let output = fixture.run_cargo("xz", &["-c", &stdin_path]).await;
     assert!(output.status.success());
     let stdin_compressed = output.stdout_raw;
 
-    // xzcat should accept '-' as stdin in the file list.
     let output = fixture
         .run_with_stdin_raw(
             BinaryType::cargo("xzcat"),
@@ -300,7 +276,7 @@ add_test!(dash_reads_stdin_in_middle, async {
     assert!(output.stdout_raw == expected);
 });
 
-// Test `xzcat -f` copies input that isn't compressed verbatim, like `xz -dcf`.
+// Checks that `xzcat -f` copies uncompressed input verbatim, like `xz -dcf`.
 add_test!(force_copies_unknown_input, async {
     const PLAIN: &str = "plain.txt";
     const COMPRESSED: &str = "data.txt";

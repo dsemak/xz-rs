@@ -11,13 +11,11 @@ add_test!(basic_decompress, async {
     let file_path = fixture.path(FILE_NAME);
     let lzma_path = fixture.lzma_path(FILE_NAME);
 
-    // Create .lzma file.
     let output = fixture.run_cargo("lzma", &["-k", &file_path]).await;
     assert!(output.status.success(), "lzma failed: {}", output.stderr);
 
     fixture.remove_file(FILE_NAME);
 
-    // Decompress back using unlzma.
     let output = fixture.run_cargo("unlzma", &[&lzma_path]).await;
     assert!(output.status.success(), "unlzma failed: {}", output.stderr);
     fixture.assert_files(&[FILE_NAME], &[data]);

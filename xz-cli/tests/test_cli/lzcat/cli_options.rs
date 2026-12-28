@@ -1,7 +1,7 @@
 use crate::add_test;
 use crate::common::{generated_text, BinaryType, Fixture, SAMPLE_TEXT};
 
-// Test that `--threads`/`-T` is accepted for compatibility but ignored for `.lzma` files.
+// Checks that `--threads`/`-T` is accepted and ignored for `.lzma`.
 add_test!(threads_ignored, async {
     const FILE_NAME: &str = "threads.txt";
 
@@ -11,19 +11,16 @@ add_test!(threads_ignored, async {
     let file_path = fixture.path(FILE_NAME);
     let lzma_path = fixture.lzma_path(FILE_NAME);
 
-    // Create .lzma file.
     let output = fixture.run_cargo("lzma", &["-k", &file_path]).await;
     assert!(output.status.success(), "lzma failed: {}", output.stderr);
 
-    // `--threads` is accepted for CLI compatibility but ignored for `.lzma`.
     let output = fixture.run_cargo("lzcat", &["-T", "4", &lzma_path]).await;
     assert!(output.status.success(), "lzcat failed: {}", output.stderr);
     assert!(output.stdout_raw == data);
 });
 
-// Test that memory usage limits and numbers of threads are parsed like upstream, including
-// percentages and `max`, that the last of options given more than once wins, and that
-// invalid values are reported like upstream, the first invalid one on the command line.
+// Checks parsing of memory usage limits and thread counts: percentages and `max` work, the
+// last repeated option wins, and the first invalid value on the command line is reported.
 add_test!(memory_limits_and_threads_are_parsed, async {
     let data = generated_text();
     let mut fixture = Fixture::with_file("input", b"");

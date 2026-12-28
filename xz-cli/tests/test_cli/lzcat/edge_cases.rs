@@ -4,7 +4,7 @@ use std::io::Write;
 use crate::add_test;
 use crate::common::{Fixture, SAMPLE_TEXT};
 
-// Test that lzcat fails with trailing garbage by default and succeeds with `--single-stream`.
+// Checks that trailing garbage fails by default and is ignored with `--single-stream`.
 add_test!(trailing_garbage, async {
     const FILE_NAME: &str = "garbage.txt";
 
@@ -28,11 +28,9 @@ add_test!(trailing_garbage, async {
     f.write_all(b"TRAILING_GARBAGE").expect("append garbage");
     drop(f);
 
-    // Strict by default: should fail.
     let out = fixture.run_cargo("lzcat", &[&lzma_path]).await;
     assert!(!out.status.success(), "lzcat unexpectedly succeeded");
 
-    // Tolerant with --single-stream: should ignore the tail and succeed.
     let out = fixture
         .run_cargo("lzcat", &["--single-stream", &lzma_path])
         .await;
@@ -44,7 +42,7 @@ add_test!(trailing_garbage, async {
     assert!(out.stdout_raw == data);
 });
 
-// Test `lzcat -f` copies input that isn't in the `.lzma` format verbatim, including `.xz`.
+// Checks that `lzcat -f` copies non-`.lzma` input verbatim, `.xz` included.
 add_test!(force_copies_unknown_input, async {
     const PLAIN: &str = "plain.txt";
     const COMPRESSED: &str = "data.txt";
@@ -94,8 +92,8 @@ add_test!(force_copies_unknown_input, async {
     );
 });
 
-// Test `lzcat -f` decodes, instead of copying, a `.lzma` file whose header declares the
-// largest uncompressed size upstream accepts (256 GiB).
+// Checks that `lzcat -f` decodes rather than copies a `.lzma` file declaring 256 GiB, the
+// largest uncompressed size XZ Utils recognizes.
 add_test!(force_decodes_lzma_with_largest_known_size, async {
     const FILE_NAME: &str = "data.txt";
     const CONTENTS: &[u8] = b"hello world\n";

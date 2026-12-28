@@ -12,15 +12,12 @@ add_test!(verbose_option, async {
     let file_path = fixture.path(FILE_NAME);
     let compressed_path = fixture.compressed_path(FILE_NAME);
 
-    // Compress first
     let output = fixture.run_cargo("xz", &[&file_path]).await;
     assert!(output.status.success());
 
-    // Decompress with verbose
     let output = fixture.run_cargo("unxz", &["-v", &compressed_path]).await;
     assert!(output.status.success());
 
-    // Verbose output should contain information
     assert!(!output.stderr.is_empty() || !output.stdout.is_empty());
 });
 
@@ -34,15 +31,12 @@ add_test!(quiet_option, async {
     let file_path = fixture.path(FILE_NAME);
     let compressed_path = fixture.compressed_path(FILE_NAME);
 
-    // Compress first
     let output = fixture.run_cargo("xz", &[&file_path]).await;
     assert!(output.status.success());
 
-    // Decompress with quiet
     let output = fixture.run_cargo("unxz", &["-q", &compressed_path]).await;
     assert!(output.status.success());
 
-    // No output expected
     assert!(output.stderr.is_empty());
 });
 
@@ -56,11 +50,9 @@ add_test!(stdout_long_option, async {
     let file_path = fixture.path(FILE_NAME);
     let compressed_path = fixture.compressed_path(FILE_NAME);
 
-    // Compress first
     let output = fixture.run_cargo("xz", &[&file_path]).await;
     assert!(output.status.success());
 
-    // Decompress to stdout (long form)
     let output = fixture
         .run_cargo("unxz", &["--stdout", &compressed_path])
         .await;
@@ -68,7 +60,7 @@ add_test!(stdout_long_option, async {
     assert!(output.stdout_raw == data);
 });
 
-// `unxz -T4` should still succeed with the default auto-detect format.
+// Checks that `unxz -T4` decompresses a regular `.xz` file.
 add_test!(threaded_decompression_succeeds, async {
     const FILE_NAME: &str = "threaded_auto_decode.txt";
     let data = generate_random_data(KB);
@@ -97,17 +89,14 @@ add_test!(keep_long_option, async {
     let file_path = fixture.path(FILE_NAME);
     let compressed_path = fixture.compressed_path(FILE_NAME);
 
-    // Compress first
     let output = fixture.run_cargo("xz", &[&file_path]).await;
     assert!(output.status.success());
 
-    // Decompress with --keep
     let output = fixture
         .run_cargo("unxz", &["--keep", &compressed_path])
         .await;
     assert!(output.status.success());
 
-    // Both files should exist
     assert!(fixture.file_exists(FILE_NAME));
     assert!(fixture.file_exists(&format!("{FILE_NAME}.xz")));
 });
@@ -122,15 +111,12 @@ add_test!(force_long_option, async {
     let file_path = fixture.path(FILE_NAME);
     let compressed_path = fixture.compressed_path(FILE_NAME);
 
-    // Compress first
     let output = fixture.run_cargo("xz", &[&file_path]).await;
     assert!(output.status.success());
 
-    // Decompress once
     let output = fixture.run_cargo("unxz", &["-k", &compressed_path]).await;
     assert!(output.status.success());
 
-    // Force overwrite
     let output = fixture
         .run_cargo("unxz", &["--force", &compressed_path])
         .await;
@@ -149,13 +135,11 @@ add_test!(different_compression_levels, async {
         let file_path = fixture.path(FILE_NAME);
         let compressed_path = fixture.compressed_path(FILE_NAME);
 
-        // Compress with specific level
         let output = fixture
             .run_cargo("xz", &[&format!("-{level}"), &file_path])
             .await;
         assert!(output.status.success(), "Compression level {level} failed");
 
-        // Decompress with unxz (should work for any level)
         let output = fixture.run_cargo("unxz", &[&compressed_path]).await;
         assert!(
             output.status.success(),
@@ -176,11 +160,9 @@ add_test!(test_long_option, async {
     let file_path = fixture.path(FILE_NAME);
     let compressed_path = fixture.compressed_path(FILE_NAME);
 
-    // Compress first
     let output = fixture.run_cargo("xz", &[&file_path]).await;
     assert!(output.status.success());
 
-    // Test with long form
     let output = fixture
         .run_cargo("unxz", &["--test", &compressed_path])
         .await;
@@ -197,27 +179,23 @@ add_test!(combined_short_options, async {
     let file_path = fixture.path(FILE_NAME);
     let compressed_path = fixture.compressed_path(FILE_NAME);
 
-    // Compress first
     let output = fixture.run_cargo("xz", &[&file_path]).await;
     assert!(output.status.success());
 
-    // Decompress with combined options (-kv = keep + verbose)
     let output = fixture.run_cargo("unxz", &["-kv", &compressed_path]).await;
     assert!(output.status.success());
 
-    // Both files should exist
     assert!(fixture.file_exists(FILE_NAME));
     assert!(fixture.file_exists(&format!("{FILE_NAME}.xz")));
 });
 
-// Test --no-sparse option disables sparse output when decompressing to a file.
+// Checks that `--no-sparse` allocates at least as many blocks as the default sparse output.
 add_test!(no_sparse_option_affects_output_allocation, async {
     use std::fs;
     use std::path::Path;
 
     const FILE_NAME: &str = "no_sparse_test.bin";
 
-    // Create a file with a large zero run that is a good candidate for sparseness.
     let mut data = Vec::new();
     data.extend_from_slice(b"ABC");
     data.extend(std::iter::repeat_n(0u8, 2 * MB));
@@ -227,14 +205,11 @@ add_test!(no_sparse_option_affects_output_allocation, async {
     let file_path = fixture.path(FILE_NAME);
     let compressed_path = fixture.compressed_path(FILE_NAME);
 
-    // Compress and keep the original and .xz so we can decompress twice.
     let output = fixture.run_cargo("xz", &["-k", &file_path]).await;
     assert!(output.status.success());
 
-    // Remove original before decompression.
     fixture.remove_file(FILE_NAME);
 
-    // First decompression: default behavior (sparse enabled).
     let output = fixture
         .run_cargo("unxz", &["-k", "-f", &compressed_path])
         .await;
@@ -247,7 +222,6 @@ add_test!(no_sparse_option_affects_output_allocation, async {
     });
     assert_eq!(meta_sparse.len(), data.len() as u64);
 
-    // Remove output and decompress again with --no-sparse.
     fixture.remove_file(FILE_NAME);
     let output = fixture
         .run_cargo("unxz", &["-k", "-f", "--no-sparse", &compressed_path])
@@ -260,8 +234,7 @@ add_test!(no_sparse_option_affects_output_allocation, async {
     });
     assert_eq!(meta_dense.len(), data.len() as u64);
 
-    // On filesystems that support sparse files, the default output should allocate
-    // fewer (or equal) blocks compared to --no-sparse.
+    // Filesystems without sparse files allocate the same number of blocks.
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -275,9 +248,8 @@ add_test!(no_sparse_option_affects_output_allocation, async {
     }
 });
 
-// Test that memory usage limits and numbers of threads are parsed like upstream, including
-// percentages and `max`, that the last of options given more than once wins, and that
-// invalid values are reported like upstream, the first invalid one on the command line.
+// Checks parsing of memory usage limits and thread counts: percentages and `max` work, the
+// last repeated option wins, and the first invalid value on the command line is reported.
 add_test!(memory_limits_and_threads_are_parsed, async {
     let data = generated_text();
     let mut fixture = Fixture::with_file("input", b"");

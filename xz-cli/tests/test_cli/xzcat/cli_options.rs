@@ -12,11 +12,9 @@ add_test!(verbose_option, async {
     let file_path = fixture.path(FILE_NAME);
     let compressed_path = fixture.compressed_path(FILE_NAME);
 
-    // Compress
     let output = fixture.run_cargo("xz", &[&file_path]).await;
     assert!(output.status.success());
 
-    // xzcat with verbose
     let output = fixture.run_cargo("xzcat", &["-v", &compressed_path]).await;
     assert!(output.status.success());
     assert!(output.stdout_raw == data);
@@ -34,11 +32,9 @@ add_test!(quiet_option, async {
     let file_path = fixture.path(FILE_NAME);
     let compressed_path = fixture.compressed_path(FILE_NAME);
 
-    // Compress
     let output = fixture.run_cargo("xz", &[&file_path]).await;
     assert!(output.status.success());
 
-    // xzcat with quiet
     let output = fixture.run_cargo("xzcat", &["-q", &compressed_path]).await;
     assert!(output.status.success());
     assert!(output.stdout_raw == data);
@@ -55,11 +51,9 @@ add_test!(verbose_long_option, async {
     let file_path = fixture.path(FILE_NAME);
     let compressed_path = fixture.compressed_path(FILE_NAME);
 
-    // Compress
     let output = fixture.run_cargo("xz", &[&file_path]).await;
     assert!(output.status.success());
 
-    // xzcat with --verbose
     let output = fixture
         .run_cargo("xzcat", &["--verbose", &compressed_path])
         .await;
@@ -77,11 +71,9 @@ add_test!(quiet_long_option, async {
     let file_path = fixture.path(FILE_NAME);
     let compressed_path = fixture.compressed_path(FILE_NAME);
 
-    // Compress
     let output = fixture.run_cargo("xz", &[&file_path]).await;
     assert!(output.status.success());
 
-    // xzcat with --quiet
     let output = fixture
         .run_cargo("xzcat", &["--quiet", &compressed_path])
         .await;
@@ -102,20 +94,18 @@ add_test!(different_compression_levels, async {
         let file_path = fixture.path(FILE_NAME);
         let compressed_path = fixture.compressed_path(FILE_NAME);
 
-        // Compress at specific level
         let output = fixture
             .run_cargo("xz", &[&format!("-{level}"), &file_path])
             .await;
         assert!(output.status.success());
 
-        // xzcat should decompress any level
         let output = fixture.run_cargo("xzcat", &[&compressed_path]).await;
         assert!(output.status.success(), "Failed for level {level}");
         assert!(output.stdout_raw == data);
     }
 });
 
-// `xzcat -T4` should still decode normal `.xz` inputs in auto mode.
+// Checks that `xzcat -T4` decompresses a regular `.xz` file.
 add_test!(threaded_decompression_succeeds, async {
     const FILE_NAME: &str = "threaded_auto_decode.txt";
     let data = generate_random_data(KB);
@@ -150,7 +140,6 @@ add_test!(file_order, async {
         compressed_paths.push(fixture.compressed_path(file));
     }
 
-    // Compress all
     let output = fixture
         .run_cargo(
             "xz",
@@ -162,7 +151,6 @@ add_test!(file_order, async {
         .await;
     assert!(output.status.success());
 
-    // xzcat in order
     let output = fixture
         .run_cargo(
             "xzcat",
@@ -178,16 +166,15 @@ add_test!(file_order, async {
     assert!(output.stdout_raw == expected);
 });
 
-// Test xzcat with no arguments (should fail or read stdin)
+// Checks that xzcat without arguments fails on empty standard input.
 add_test!(no_arguments, async {
     let mut fixture = Fixture::with_file("dummy.txt", b"dummy");
 
-    // xzcat without arguments should fail
     let output = fixture.run_cargo("xzcat", &[]).await;
     assert!(!output.status.success());
 });
 
-// Test xzcat with combined options
+// Checks that xzcat decompresses with `-q` before the file.
 add_test!(combined_options, async {
     const FILE_NAME: &str = "combined.txt";
 
@@ -197,19 +184,16 @@ add_test!(combined_options, async {
     let file_path = fixture.path(FILE_NAME);
     let compressed_path = fixture.compressed_path(FILE_NAME);
 
-    // Compress
     let output = fixture.run_cargo("xz", &[&file_path]).await;
     assert!(output.status.success());
 
-    // xzcat with combined options (if supported)
     let output = fixture.run_cargo("xzcat", &["-q", &compressed_path]).await;
     assert!(output.status.success());
     assert!(output.stdout_raw == data);
 });
 
-// Test that memory usage limits and numbers of threads are parsed like upstream, including
-// percentages and `max`, that the last of options given more than once wins, and that
-// invalid values are reported like upstream, the first invalid one on the command line.
+// Checks parsing of memory usage limits and thread counts: percentages and `max` work, the
+// last repeated option wins, and the first invalid value on the command line is reported.
 add_test!(memory_limits_and_threads_are_parsed, async {
     let data = generated_text();
     let mut fixture = Fixture::with_file("input", b"");

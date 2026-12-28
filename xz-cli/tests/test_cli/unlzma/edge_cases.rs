@@ -1,7 +1,7 @@
 use crate::add_test;
 use crate::common::{Fixture, SAMPLE_TEXT};
 
-// Test unlzma skips `.lzma` files with an unknown suffix like upstream xz.
+// Checks that unlzma warns about and skips a `.lzma` file with an unknown suffix.
 add_test!(unknown_suffix_is_skipped, async {
     const FILE_NAME: &str = "no_suffix";
 
@@ -12,8 +12,7 @@ add_test!(unknown_suffix_is_skipped, async {
     assert!(output.status.success(), "{}", output.stderr);
     std::fs::rename(fixture.lzma_path(FILE_NAME), &file_path).unwrap();
 
-    // unlzma in file->file mode needs to remove a suffix to determine output name.
-    // If there is no recognized suffix, it should warn and skip (like upstream xz).
+    // The output name comes from removing the suffix, so a file without one is skipped.
     let out = fixture
         .run_cargo_like_upstream("unlzma", &[&file_path], b"")
         .await;
@@ -24,8 +23,8 @@ add_test!(unknown_suffix_is_skipped, async {
     );
 });
 
-// Test unlzma reports `.xz` input as not recognized instead of an existing output file, like
-// upstream xz, which detects the format before it names the output file.
+// Checks that `.xz` input is reported as unrecognized rather than as an existing output
+// file: the format is detected before the output file is named.
 add_test!(
     unrecognized_input_is_reported_before_existing_output,
     async {
@@ -50,7 +49,7 @@ add_test!(
     }
 );
 
-// Test `unlzma -cf` copies input that isn't in the `.lzma` format verbatim, including `.xz`.
+// Checks that `unlzma -cf` copies non-`.lzma` input verbatim, `.xz` included.
 add_test!(stdout_force_copies_unknown_input, async {
     const FILE_NAME: &str = "data.txt";
 

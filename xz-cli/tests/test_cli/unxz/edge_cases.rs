@@ -11,11 +11,9 @@ add_test!(empty_file, async {
     let file_path = fixture.path(FILE_NAME);
     let compressed_path = fixture.compressed_path(FILE_NAME);
 
-    // Compress empty file
     let output = fixture.run_cargo("xz", &[&file_path]).await;
     assert!(output.status.success());
 
-    // Decompress with unxz
     let output = fixture.run_cargo("unxz", &[&compressed_path]).await;
     assert!(output.status.success());
 
@@ -32,11 +30,9 @@ add_test!(large_file, async {
     let file_path = fixture.path(FILE_NAME);
     let compressed_path = fixture.compressed_path(FILE_NAME);
 
-    // Compress
     let output = fixture.run_cargo("xz", &[&file_path]).await;
     assert!(output.status.success());
 
-    // Decompress with unxz
     let output = fixture.run_cargo("unxz", &[&compressed_path]).await;
     assert!(output.status.success());
 
@@ -52,7 +48,6 @@ add_test!(corrupted_file, async {
 
     let file_path = fixture.path(FILE_NAME);
 
-    // Should fail gracefully
     let output = fixture.run_cargo("unxz", &["-t", &file_path]).await;
     assert!(!output.status.success());
 
@@ -79,7 +74,6 @@ add_test!(wrong_extension, async {
 
     let file_path = fixture.path(FILE_NAME);
 
-    // Try to decompress a non-compressed file
     let output = fixture.run_cargo("unxz", &["-f", &file_path]).await;
     assert!(!output.status.success());
 });
@@ -88,7 +82,6 @@ add_test!(wrong_extension, async {
 add_test!(binary_data, async {
     const FILE_NAME: &str = "binary.bin";
 
-    // Create binary data with all byte values
     let mut binary_data = Vec::new();
     for i in 0x00..0xFF {
         binary_data.push(i);
@@ -100,11 +93,9 @@ add_test!(binary_data, async {
     let file_path = fixture.path(FILE_NAME);
     let compressed_path = fixture.compressed_path(FILE_NAME);
 
-    // Compress
     let output = fixture.run_cargo("xz", &[&file_path]).await;
     assert!(output.status.success());
 
-    // Decompress with unxz
     let output = fixture.run_cargo("unxz", &[&compressed_path]).await;
     assert!(output.status.success());
 
@@ -121,11 +112,9 @@ add_test!(one_byte_file, async {
     let file_path = fixture.path(FILE_NAME);
     let compressed_path = fixture.compressed_path(FILE_NAME);
 
-    // Compress
     let output = fixture.run_cargo("xz", &[&file_path]).await;
     assert!(output.status.success());
 
-    // Decompress with unxz
     let output = fixture.run_cargo("unxz", &[&compressed_path]).await;
     assert!(output.status.success());
 
@@ -142,11 +131,9 @@ add_test!(null_bytes_file, async {
     let file_path = fixture.path(FILE_NAME);
     let compressed_path = fixture.compressed_path(FILE_NAME);
 
-    // Compress
     let output = fixture.run_cargo("xz", &[&file_path]).await;
     assert!(output.status.success());
 
-    // Decompress with unxz
     let output = fixture.run_cargo("unxz", &[&compressed_path]).await;
     assert!(output.status.success());
 
@@ -163,16 +150,13 @@ add_test!(output_file_exists, async {
     let file_path = fixture.path(FILE_NAME);
     let compressed_path = fixture.compressed_path(FILE_NAME);
 
-    // Compress
     let output = fixture.run_cargo("xz", &["-k", &file_path]).await;
     assert!(output.status.success());
 
-    // Try to decompress (output file already exists)
-    // Should fail without -f
+    // Fails without -f because the output exists.
     let output = fixture.run_cargo("unxz", &[&compressed_path]).await;
     assert!(!output.status.success());
 
-    // With -f should succeed
     let output = fixture
         .run_cargo("unxz", &["-f", "-k", &compressed_path])
         .await;
@@ -189,22 +173,19 @@ add_test!(truncated_file, async {
     let file_path = fixture.path(FILE_NAME);
     let compressed_path = fixture.compressed_path(FILE_NAME);
 
-    // Compress
     let output = fixture.run_cargo("xz", &[&file_path]).await;
     assert!(output.status.success());
 
-    // Truncate the compressed file
     let compressed_full_path = fixture.root_dir_path().join(&compressed_path);
     let compressed_data = std::fs::read(&compressed_full_path).unwrap();
     let truncated = &compressed_data[..compressed_data.len() / 2];
     std::fs::write(&compressed_full_path, truncated).unwrap();
 
-    // Should fail
     let output = fixture.run_cargo("unxz", &["-f", &compressed_path]).await;
     assert!(!output.status.success());
 });
 
-// Test `-` as stdin in the middle of the file list.
+// Checks that `-` reads standard input in the middle of the file list.
 add_test!(dash_reads_stdin_in_middle, async {
     const FILE_1: &str = "file1.txt";
     const FILE_2: &str = "file2.txt";
@@ -217,7 +198,7 @@ add_test!(dash_reads_stdin_in_middle, async {
     let mut fixture =
         Fixture::with_files(&[FILE_1, FILE_2, STDIN_FILE], &[data_1, data_2, stdin_data]);
 
-    // Prepare file inputs as .xz files on disk (this removes the originals).
+    // Compressing removes the originals, so the outputs below come from unxz.
     let file_1_path = fixture.path(FILE_1);
     let file_2_path = fixture.path(FILE_2);
     let file_1_xz = fixture.compressed_path(FILE_1);
@@ -228,13 +209,11 @@ add_test!(dash_reads_stdin_in_middle, async {
     let output = fixture.run_cargo("xz", &[&file_2_path]).await;
     assert!(output.status.success());
 
-    // Prepare stdin as XZ-compressed bytes.
     let stdin_path = fixture.path(STDIN_FILE);
     let output = fixture.run_cargo("xz", &["-c", &stdin_path]).await;
     assert!(output.status.success());
     let stdin_compressed = output.stdout_raw;
 
-    // unxz should accept '-' as stdin in the file list.
     let output = fixture
         .run_with_stdin_raw(
             BinaryType::cargo("unxz"),
@@ -255,7 +234,7 @@ add_test!(dash_reads_stdin_in_middle, async {
     assert!(!fixture.file_exists(&format!("{FILE_2}.xz")));
 });
 
-// Test `unxz -cf` copies input that isn't compressed verbatim, while `unxz -c` rejects it.
+// Checks that `unxz -cf` copies uncompressed input verbatim, while `unxz -c` rejects it.
 add_test!(stdout_force_copies_unknown_input, async {
     const PLAIN: &str = "plain.txt";
 

@@ -2,7 +2,7 @@ use crate::add_test;
 use crate::common::{generate_random_data, generated_text, BinaryType, Fixture, SAMPLE_TEXT};
 use crate::MB;
 
-// Test `--threads` / `-T` option (ignored for `.lzma`).
+// Checks that `--threads`/`-T` is accepted and ignored for `.lzma`.
 add_test!(threads_ignored, async {
     const FILE_NAME: &str = "threads.txt";
 
@@ -12,13 +12,11 @@ add_test!(threads_ignored, async {
     let file_path = fixture.path(FILE_NAME);
     let lzma_path = fixture.lzma_path(FILE_NAME);
 
-    // Create .lzma file.
     let output = fixture.run_cargo("lzma", &["-k", &file_path]).await;
     assert!(output.status.success(), "lzma failed: {}", output.stderr);
 
     fixture.remove_file(FILE_NAME);
 
-    // `--threads` is accepted for CLI compatibility but ignored for `.lzma`.
     let output = fixture
         .run_cargo("unlzma", &["-T", "4", "-k", &lzma_path])
         .await;
@@ -26,7 +24,7 @@ add_test!(threads_ignored, async {
     fixture.assert_files(&[FILE_NAME], &[data]);
 });
 
-// Test `--memory` / `--memlimit` / `-M` option.
+// Checks that `--memory`/`--memlimit`/`-M` below the needed amount is reported.
 add_test!(memlimit_too_small_is_reported, async {
     const FILE_NAME: &str = "memlimit.txt";
 
@@ -53,7 +51,6 @@ add_test!(memlimit_too_small_is_reported, async {
 
     fixture.remove_file(FILE_NAME);
 
-    // Decompress with a very small limit.
     let out = fixture.run_cargo("unlzma", &["-M", "1K", &lzma_path]).await;
     assert!(!out.status.success(), "unlzma unexpectedly succeeded");
     assert!(
@@ -63,7 +60,7 @@ add_test!(memlimit_too_small_is_reported, async {
     );
 });
 
-// Test `--suffix` option.
+// Checks that `--suffix` selects the suffix to remove.
 add_test!(custom_suffix_option, async {
     const FILE_NAME: &str = "suffix.txt";
 
@@ -72,7 +69,6 @@ add_test!(custom_suffix_option, async {
 
     let file_path = fixture.path(FILE_NAME);
 
-    // Create .foo using lzma.
     let out = fixture
         .run_cargo("lzma", &["--suffix=.foo", "-k", &file_path])
         .await;
@@ -89,8 +85,7 @@ add_test!(custom_suffix_option, async {
     fixture.assert_files(&[FILE_NAME], &[data]);
 });
 
-// Test that a `--suffix` without a leading dot is appended and removed as it is, like
-// upstream.
+// Checks that a `--suffix` without a leading dot is appended and removed as is.
 add_test!(custom_suffix_without_dot, async {
     const FILE_NAME: &str = "suffix_no_dot.txt";
 
@@ -115,9 +110,8 @@ add_test!(custom_suffix_without_dot, async {
     fixture.assert_files(&[FILE_NAME], &[data]);
 });
 
-// Test that memory usage limits and numbers of threads are parsed like upstream, including
-// percentages and `max`, that the last of options given more than once wins, and that
-// invalid values are reported like upstream, the first invalid one on the command line.
+// Checks parsing of memory usage limits and thread counts: percentages and `max` work, the
+// last repeated option wins, and the first invalid value on the command line is reported.
 add_test!(memory_limits_and_threads_are_parsed, async {
     let data = generated_text();
     let mut fixture = Fixture::with_file("input", b"");

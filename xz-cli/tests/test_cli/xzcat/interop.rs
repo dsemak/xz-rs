@@ -12,11 +12,9 @@ add_test!(system_compressed_files, async {
     let file_path = fixture.path(FILE_NAME);
     let compressed_path = fixture.compressed_path(FILE_NAME);
 
-    // Compress with system xz if available
     if let Some(output) = fixture.run_upstream("xz", &[&file_path]).await {
         assert!(output.status.success());
 
-        // Decompress with our xzcat
         let output = fixture.run_cargo("xzcat", &[&compressed_path]).await;
         assert!(output.status.success());
         assert!(output.stdout_raw == data);
@@ -33,11 +31,9 @@ add_test!(system_xzcat_our_files, async {
     let file_path = fixture.path(FILE_NAME);
     let compressed_path = fixture.compressed_path(FILE_NAME);
 
-    // Compress with our xz
     let output = fixture.run_cargo("xz", &[&file_path]).await;
     assert!(output.status.success());
 
-    // Decompress with system xzcat if available
     if let Some(output) = fixture.run_upstream("xzcat", &[&compressed_path]).await {
         assert!(output.status.success());
         assert!(output.stdout_raw == data);
@@ -56,7 +52,6 @@ add_test!(different_levels_compatibility, async {
         let file_path = fixture.path(FILE_NAME);
         let compressed_path = fixture.compressed_path(FILE_NAME);
 
-        // Compress with system xz at specific level if available
         if let Some(output) = fixture
             .run_upstream("xz", &[&format!("-{level}"), &file_path])
             .await
@@ -66,7 +61,6 @@ add_test!(different_levels_compatibility, async {
                 "System compression at level {level} failed"
             );
 
-            // Decompress with our xzcat
             let output = fixture.run_cargo("xzcat", &[&compressed_path]).await;
             assert!(
                 output.status.success(),
@@ -87,19 +81,15 @@ add_test!(output_equivalence, async {
     let file_path = fixture.path(FILE_NAME);
     let compressed_path = fixture.compressed_path(FILE_NAME);
 
-    // Compress with system xz if available
     if let Some(output) = fixture.run_upstream("xz", &[&file_path]).await {
         assert!(output.status.success());
 
-        // Decompress with our xzcat
         let our_output = fixture.run_cargo("xzcat", &[&compressed_path]).await;
         assert!(our_output.status.success());
 
-        // Decompress with system xzcat if available
         if let Some(system_output) = fixture.run_upstream("xzcat", &[&compressed_path]).await {
             assert!(system_output.status.success());
 
-            // Outputs should be identical
             assert!(our_output.stdout == system_output.stdout);
         }
     }
@@ -117,7 +107,6 @@ add_test!(multiple_system_files, async {
 
     let mut compressed_paths = Vec::new();
 
-    // Compress all with system xz if available
     let mut all_compressed = true;
     for file in FILES {
         let file_path = fixture.path(file);
@@ -131,7 +120,6 @@ add_test!(multiple_system_files, async {
     }
 
     if all_compressed {
-        // Decompress all with our xzcat
         let compressed_refs: Vec<&str> = compressed_paths
             .iter()
             .map(std::string::String::as_str)
@@ -154,11 +142,9 @@ add_test!(extreme_compression_compatibility, async {
     let file_path = fixture.path(FILE_NAME);
     let compressed_path = fixture.compressed_path(FILE_NAME);
 
-    // Compress with system xz extreme mode if available
     if let Some(output) = fixture.run_upstream("xz", &["-e", "-9", &file_path]).await {
         assert!(output.status.success());
 
-        // Decompress with our xzcat
         let output = fixture.run_cargo("xzcat", &[&compressed_path]).await;
         assert!(output.status.success());
         assert!(output.stdout_raw == data);
@@ -175,11 +161,9 @@ add_test!(large_file_compatibility, async {
     let file_path = fixture.path(FILE_NAME);
     let compressed_path = fixture.compressed_path(FILE_NAME);
 
-    // Compress with system xz if available
     if let Some(output) = fixture.run_upstream("xz", &[&file_path]).await {
         assert!(output.status.success());
 
-        // Decompress with our xzcat
         let output = fixture.run_cargo("xzcat", &[&compressed_path]).await;
         assert!(output.status.success());
         assert!(output.stdout_raw == data);
@@ -198,11 +182,9 @@ add_test!(format_compatibility, async {
         let file_path = fixture.path(file_name);
         let compressed_path = fixture.compressed_path(file_name);
 
-        // Compress with system xz if available
         if let Some(output) = fixture.run_upstream("xz", &[&file_path]).await {
             assert!(output.status.success(), "System xz failed for {file_name}");
 
-            // Decompress with our xzcat
             let output = fixture.run_cargo("xzcat", &[&compressed_path]).await;
             assert!(output.status.success(), "Our xzcat failed for {file_name}");
             assert!(output.stdout_raw == data);
@@ -220,11 +202,9 @@ add_test!(verbose_compatibility, async {
     let file_path = fixture.path(FILE_NAME);
     let compressed_path = fixture.compressed_path(FILE_NAME);
 
-    // Compress with system xz if available
     if let Some(output) = fixture.run_upstream("xz", &[&file_path]).await {
         assert!(output.status.success());
 
-        // Decompress with our xzcat in verbose mode
         let output = fixture.run_cargo("xzcat", &["-v", &compressed_path]).await;
         assert!(output.status.success());
         assert!(output.stdout_raw == data);

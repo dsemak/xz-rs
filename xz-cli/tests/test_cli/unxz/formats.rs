@@ -13,11 +13,9 @@ add_test!(xz_extension, async {
     let file_path = fixture.path(FILE_NAME);
     let compressed_path = fixture.compressed_path(FILE_NAME);
 
-    // Compress
     let output = fixture.run_cargo("xz", &[&file_path]).await;
     assert!(output.status.success());
 
-    // Decompress with unxz
     let output = fixture.run_cargo("unxz", &[&compressed_path]).await;
     assert!(output.status.success());
 
@@ -34,12 +32,10 @@ add_test!(tar_xz_format, async {
     let file_path = fixture.path(FILE_NAME);
     let compressed_path = fixture.compressed_path(FILE_NAME);
 
-    // Compress
     let output = fixture.run_cargo("xz", &[&file_path]).await;
     assert!(output.status.success());
     assert!(fixture.file_exists("archive.tar.xz"));
 
-    // Decompress with unxz
     let output = fixture.run_cargo("unxz", &[&compressed_path]).await;
     assert!(output.status.success());
 
@@ -57,11 +53,9 @@ add_test!(multiple_dots, async {
     let file_path = fixture.path(FILE_NAME);
     let compressed_path = fixture.compressed_path(FILE_NAME);
 
-    // Compress
     let output = fixture.run_cargo("xz", &[&file_path]).await;
     assert!(output.status.success());
 
-    // Decompress with unxz
     let output = fixture.run_cargo("unxz", &[&compressed_path]).await;
     assert!(output.status.success());
 
@@ -87,14 +81,12 @@ add_test!(various_extensions, async {
         let file_path = fixture.path(file_name);
         let compressed_path = fixture.compressed_path(file_name);
 
-        // Compress
         let output = fixture.run_cargo("xz", &[&file_path]).await;
         assert!(
             output.status.success(),
             "Compression failed for {file_name}"
         );
 
-        // Decompress with unxz
         let output = fixture.run_cargo("unxz", &[&compressed_path]).await;
         assert!(
             output.status.success(),
@@ -115,11 +107,9 @@ add_test!(hidden_files, async {
     let file_path = fixture.path(FILE_NAME);
     let compressed_path = fixture.compressed_path(FILE_NAME);
 
-    // Compress
     let output = fixture.run_cargo("xz", &[&file_path]).await;
     assert!(output.status.success());
 
-    // Decompress with unxz
     let output = fixture.run_cargo("unxz", &[&compressed_path]).await;
     assert!(output.status.success());
 
@@ -136,11 +126,9 @@ add_test!(no_extension, async {
     let file_path = fixture.path(FILE_NAME);
     let compressed_path = fixture.compressed_path(FILE_NAME);
 
-    // Compress
     let output = fixture.run_cargo("xz", &[&file_path]).await;
     assert!(output.status.success());
 
-    // Decompress with unxz
     let output = fixture.run_cargo("unxz", &[&compressed_path]).await;
     assert!(output.status.success());
 
@@ -157,11 +145,9 @@ add_test!(unicode_filename, async {
     let file_path = fixture.path(FILE_NAME);
     let compressed_path = fixture.compressed_path(FILE_NAME);
 
-    // Compress
     let output = fixture.run_cargo("xz", &[&file_path]).await;
     assert!(output.status.success());
 
-    // Decompress with unxz
     let output = fixture.run_cargo("unxz", &[&compressed_path]).await;
     assert!(output.status.success());
 
@@ -178,11 +164,9 @@ add_test!(special_chars_filename, async {
     let file_path = fixture.path(FILE_NAME);
     let compressed_path = fixture.compressed_path(FILE_NAME);
 
-    // Compress
     let output = fixture.run_cargo("xz", &[&file_path]).await;
     assert!(output.status.success());
 
-    // Decompress with unxz
     let output = fixture.run_cargo("unxz", &[&compressed_path]).await;
     assert!(output.status.success());
 
@@ -199,7 +183,6 @@ add_test!(double_compression, async {
     let file_path = fixture.path(FILE_NAME);
     let compressed_path = fixture.compressed_path(FILE_NAME);
 
-    // First compression
     let output = fixture.run_cargo("xz", &[&file_path]).await;
     assert!(output.status.success());
 
@@ -217,13 +200,11 @@ add_test!(double_compression, async {
     fixture.remove_file(&format!("{FILE_NAME}.xz"));
     assert!(fixture.file_exists(&format!("{FILE_NAME}.xz.xz")));
 
-    // First decompression
     let double_compressed = fixture.path(&format!("{FILE_NAME}.xz.xz"));
     let output = fixture.run_cargo("unxz", &[&double_compressed]).await;
     assert!(output.status.success());
     assert!(fixture.file_exists(&format!("{FILE_NAME}.xz")));
 
-    // Second decompression
     let output = fixture.run_cargo("unxz", &[&compressed_path]).await;
     assert!(output.status.success());
 

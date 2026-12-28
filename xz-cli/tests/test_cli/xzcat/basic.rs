@@ -12,16 +12,13 @@ add_test!(basic_decompress, async {
     let file_path = fixture.path(FILE_NAME);
     let compressed_path = fixture.compressed_path(FILE_NAME);
 
-    // Compress first
     let output = fixture.run_cargo("xz", &[&file_path]).await;
     assert!(output.status.success());
 
-    // Decompress to stdout with xzcat
     let output = fixture.run_cargo("xzcat", &[&compressed_path]).await;
     assert!(output.status.success());
     assert!(output.stdout_raw == data);
 
-    // Compressed file should still exist
     assert!(fixture.file_exists(&format!("{FILE_NAME}.xz")));
 });
 
@@ -44,13 +41,11 @@ add_test!(multiple_files, async {
     let compressed_path_2 = fixture.compressed_path(FILE_2);
     let compressed_path_3 = fixture.compressed_path(FILE_3);
 
-    // Compress all files
     let output = fixture
         .run_cargo("xz", &["-k", &file_path_1, &file_path_2, &file_path_3])
         .await;
     assert!(output.status.success());
 
-    // Use xzcat with multiple files
     let output = fixture
         .run_cargo(
             "xzcat",
@@ -59,7 +54,6 @@ add_test!(multiple_files, async {
         .await;
     assert!(output.status.success());
 
-    // Output should be concatenation of all files
     let expected = data1
         .into_iter()
         .chain(data2.into_iter())
@@ -78,11 +72,9 @@ add_test!(single_file, async {
     let file_path = fixture.path(FILE_NAME);
     let compressed_path = fixture.compressed_path(FILE_NAME);
 
-    // Compress
     let output = fixture.run_cargo("xz", &[&file_path]).await;
     assert!(output.status.success());
 
-    // Use xzcat
     let output = fixture.run_cargo("xzcat", &[&compressed_path]).await;
     assert!(output.status.success());
     assert!(output.stdout_raw == data);
@@ -98,15 +90,12 @@ add_test!(preserves_original, async {
     let file_path = fixture.path(FILE_NAME);
     let compressed_path = fixture.compressed_path(FILE_NAME);
 
-    // Compress
     let output = fixture.run_cargo("xz", &[&file_path]).await;
     assert!(output.status.success());
 
-    // Use xzcat
     let output = fixture.run_cargo("xzcat", &[&compressed_path]).await;
     assert!(output.status.success());
 
-    // Compressed file must still exist
     assert!(fixture.file_exists(&format!("{FILE_NAME}.xz")));
 });
 
@@ -119,11 +108,9 @@ add_test!(empty_file, async {
     let file_path = fixture.path(FILE_NAME);
     let compressed_path = fixture.compressed_path(FILE_NAME);
 
-    // Compress
     let output = fixture.run_cargo("xz", &[&file_path]).await;
     assert!(output.status.success());
 
-    // Use xzcat
     let output = fixture.run_cargo("xzcat", &[&compressed_path]).await;
     assert!(output.status.success());
     assert!(output.stdout.is_empty());
@@ -143,11 +130,9 @@ add_test!(binary_data, async {
     let file_path = fixture.path(FILE_NAME);
     let compressed_path = fixture.compressed_path(FILE_NAME);
 
-    // Compress
     let output = fixture.run_cargo("xz", &[&file_path]).await;
     assert!(output.status.success());
 
-    // Use xzcat
     let output = fixture.run_cargo("xzcat", &[&compressed_path]).await;
     assert!(output.status.success());
     assert!(output.stdout_raw == binary_data);
@@ -163,20 +148,16 @@ add_test!(equivalent_to_xz_dc, async {
     let file_path = fixture.path(FILE_NAME);
     let compressed_path = fixture.compressed_path(FILE_NAME);
 
-    // Compress
     let output = fixture.run_cargo("xz", &[&file_path]).await;
     assert!(output.status.success());
 
-    // Use xzcat
     let xzcat_output = fixture.run_cargo("xzcat", &[&compressed_path]).await;
     assert!(xzcat_output.status.success());
 
-    // Use xz -dc
     let xz_output = fixture
         .run_cargo("xz", &["-d", "-c", &compressed_path])
         .await;
     assert!(xz_output.status.success());
 
-    // Both outputs should be identical
     assert!(xzcat_output.stdout == xz_output.stdout);
 });
