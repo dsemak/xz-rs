@@ -14,8 +14,7 @@ async fn fixture_with_lzma_file(data: &[u8]) -> Fixture {
     fixture
 }
 
-// Test that, like upstream, lzmadec decompresses `.lzma` files and standard input to
-// standard output.
+// Checks that lzmadec decompresses `.lzma` files and standard input to standard output.
 add_test!(decompresses_files_and_stdin_to_stdout, async {
     let data = generate_random_data(64 * KB);
     let mut fixture = fixture_with_lzma_file(&data).await;
@@ -29,7 +28,7 @@ add_test!(decompresses_files_and_stdin_to_stdout, async {
     assert!(output.stdout_raw == data.repeat(3));
     assert_eq!(output.stderr, "");
 
-    // Like upstream, the options of xz that xzdec ignores are ignored.
+    // The xz options that lzmadec ignores are accepted.
     let output = fixture
         .run_cargo_like_upstream("lzmadec", &["-dkcQ", "-q"], &compressed)
         .await;
@@ -37,8 +36,7 @@ add_test!(decompresses_files_and_stdin_to_stdout, async {
     assert!(output.stdout_raw == data);
 });
 
-// Test that, like upstream, lzmadec decompresses only the `.lzma` format, so that `.xz` input
-// is not recognized.
+// Checks that lzmadec rejects `.xz` input: it decompresses only the `.lzma` format.
 add_test!(xz_format_is_not_recognized, async {
     let mut fixture = fixture_with_lzma_file(b"data").await;
     let xz = fixture.compressed_path("a");
@@ -54,8 +52,8 @@ add_test!(xz_format_is_not_recognized, async {
     );
 });
 
-// Test that, like upstream, lzmadec decompresses only one `.lzma` stream and reports any
-// data after it as corrupt, after writing the decompressed data.
+// Checks that lzmadec decompresses a single `.lzma` stream and reports trailing data as
+// corrupt after writing the decompressed data.
 add_test!(data_after_stream_is_corrupt, async {
     let data = b"Hello\nWorld!\n".repeat(100);
     let mut fixture = fixture_with_lzma_file(&data).await;
@@ -72,9 +70,8 @@ add_test!(data_after_stream_is_corrupt, async {
     }
 });
 
-// Test that, like upstream, lzmadec leaves recognizing the format to its decoder: it accepts
-// every header that the decoder accepts, even those that `xz --format=lzma` rejects, and
-// reports unrecognized input as the decoder reads it.
+// Checks that lzmadec leaves format detection to the decoder: it accepts headers that
+// `xz --format=lzma` rejects, and reports bad input as the decoder sees it.
 add_test!(header_is_left_to_decoder, async {
     let data = b"Hello\nWorld!\n".repeat(100);
     let mut fixture = fixture_with_lzma_file(&data).await;
@@ -112,8 +109,7 @@ add_test!(header_is_left_to_decoder, async {
     }
 });
 
-// Test that, like upstream, lzmadec exits as soon as it has reported an error, without
-// decompressing the files after the one that failed.
+// Checks that lzmadec exits on the first error without decompressing the remaining files.
 add_test!(stops_at_first_error, async {
     let data = b"Hello\nWorld!\n".repeat(100);
     let mut fixture = fixture_with_lzma_file(&data).await;
@@ -141,7 +137,7 @@ add_test!(stops_at_first_error, async {
     assert_eq!(output.stderr, "");
 });
 
-// Test that the help and the version name lzmadec and the `.lzma` format.
+// Checks that the help and the version name lzmadec and the `.lzma` format.
 add_test!(help_and_version_name_lzmadec, async {
     let mut fixture = Fixture::with_files(&[], &[]);
 

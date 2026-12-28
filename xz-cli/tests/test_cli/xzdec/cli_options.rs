@@ -5,8 +5,8 @@ use crate::common::{generate_random_data, generated_text, Fixture};
 use crate::xz::options::{getopt, LONG_OPTIONS_IN_CLUSTERS};
 use crate::KB;
 
-/// Text of `xzdec --help` when it is invoked as `xzdec`, like that of upstream without the
-/// addresses for reporting bugs and of the home page of XZ Utils.
+/// Text of `xzdec --help` when it is invoked as `xzdec`: upstream's text without the
+/// bug-report address and the home page.
 const HELP: &str = "\
 Usage: xzdec [OPTION]... [FILE]...
 Decompress files in the .xz format to standard output.
@@ -31,7 +31,7 @@ async fn fixture_with_xz_file() -> Fixture {
     fixture
 }
 
-// Test xzdec with files compressed at different levels
+// Checks that xzdec decompresses files compressed at presets 1, 6 and 9.
 add_test!(different_compression_levels, async {
     const FILE_NAME: &str = "levels.txt";
 
@@ -43,20 +43,18 @@ add_test!(different_compression_levels, async {
         let file_path = fixture.path(FILE_NAME);
         let compressed_path = fixture.compressed_path(FILE_NAME);
 
-        // Compress at specific level
         let output = fixture
             .run_cargo("xz", &[&format!("-{level}"), &file_path])
             .await;
         assert!(output.status.success());
 
-        // xzdec should decompress any level
         let output = fixture.run_cargo("xzdec", &[&compressed_path]).await;
         assert!(output.status.success(), "Failed for level {level}");
         assert!(output.stdout_raw == data);
     }
 });
 
-// Test xzdec with extreme compression
+// Checks that xzdec decompresses a file compressed with `-e`.
 add_test!(extreme_compression, async {
     const FILE_NAME: &str = "extreme.txt";
 
@@ -66,17 +64,15 @@ add_test!(extreme_compression, async {
     let file_path = fixture.path(FILE_NAME);
     let compressed_path = fixture.compressed_path(FILE_NAME);
 
-    // Compress with extreme mode
     let output = fixture.run_cargo("xz", &["-e", "-9", &file_path]).await;
     assert!(output.status.success());
 
-    // xzdec should decompress
     let output = fixture.run_cargo("xzdec", &[&compressed_path]).await;
     assert!(output.status.success());
     assert!(output.stdout_raw == data);
 });
 
-// Test xzdec with threaded compression
+// Checks that xzdec decompresses a file compressed with multiple threads.
 add_test!(threaded_compression, async {
     const FILE_NAME: &str = "threaded.txt";
 
@@ -86,17 +82,15 @@ add_test!(threaded_compression, async {
     let file_path = fixture.path(FILE_NAME);
     let compressed_path = fixture.compressed_path(FILE_NAME);
 
-    // Compress with multiple threads
     let output = fixture.run_cargo("xz", &["-T4", &file_path]).await;
     assert!(output.status.success());
 
-    // xzdec should decompress
     let output = fixture.run_cargo("xzdec", &[&compressed_path]).await;
     assert!(output.status.success());
     assert!(output.stdout_raw == data);
 });
 
-// Test xzdec has minimal options (should reject most xz options)
+// Checks that xzdec decompresses a file given without options.
 add_test!(minimal_options, async {
     const FILE_NAME: &str = "minimal.txt";
 
@@ -106,26 +100,23 @@ add_test!(minimal_options, async {
     let file_path = fixture.path(FILE_NAME);
     let compressed_path = fixture.compressed_path(FILE_NAME);
 
-    // Compress
     let output = fixture.run_cargo("xz", &[&file_path]).await;
     assert!(output.status.success());
 
-    // xzdec should work with just the file argument
     let output = fixture.run_cargo("xzdec", &[&compressed_path]).await;
     assert!(output.status.success());
     assert!(output.stdout_raw == data);
 });
 
-// Test xzdec with no arguments (reads from stdin, should fail with empty input)
+// Checks that xzdec without arguments fails on empty standard input.
 add_test!(no_arguments, async {
     let mut fixture = Fixture::with_file("dummy.txt", b"dummy");
 
-    // xzdec without arguments reads from empty stdin - should fail
     let output = fixture.run_cargo("xzdec", &[]).await;
     assert!(!output.status.success());
 });
 
-// Test xzdec can decompress files compressed with memory limits
+// Checks that xzdec decompresses a file compressed under a memory usage limit.
 add_test!(memory_limited_compression, async {
     const FILE_NAME: &str = "memlimit.txt";
 
@@ -140,14 +131,13 @@ add_test!(memory_limited_compression, async {
     let output = fixture.run_cargo("xz", &["-M", "50MiB", &file_path]).await;
     assert!(output.status.success());
 
-    // xzdec should decompress
     let output = fixture.run_cargo("xzdec", &[&compressed_path]).await;
     assert!(output.status.success());
     assert!(output.stdout_raw == data);
 });
 
-// Test that, like upstream, `-h` and `-V` print the same texts as their long options, which
-// may be abbreviated, and that the first of them wins without parsing the rest.
+// Checks that `-h` and `-V` match their (possibly abbreviated) long options, and that the
+// first one wins without parsing the rest of the command line.
 add_test!(help_and_version_first_one_wins, async {
     let mut fixture = Fixture::with_files(&[], &[]);
 
@@ -176,8 +166,8 @@ add_test!(help_and_version_first_one_wins, async {
     }
 });
 
-// Test that, like upstream, the options of xz that xzdec lacks, including the memory usage
-// limit, and arguments of options are reported like `getopt_long()` does, even after `-qq`.
+// Checks that xz options xzdec lacks, such as the memory usage limit, and unexpected option
+// arguments are reported in `getopt_long()` wording, even after `-qq`.
 add_test!(invalid_options_are_reported_like_getopt, async {
     let mut fixture = fixture_with_xz_file().await;
     let a = fixture.compressed_path("a");
@@ -230,8 +220,8 @@ add_test!(invalid_options_are_reported_like_getopt, async {
     }
 });
 
-// Test that, like upstream, the BSD C library calls an unknown short option illegal rather
-// than invalid if `POSIXLY_CORRECT` is set, and words the other messages the same.
+// Checks that with `POSIXLY_CORRECT` the BSD wording calls an unknown short option
+// "illegal" rather than "invalid", and other messages are unchanged.
 add_test!(invalid_options_with_posixly_correct, async {
     let mut fixture = fixture_with_xz_file().await;
 
@@ -255,7 +245,7 @@ add_test!(invalid_options_with_posixly_correct, async {
     }
 });
 
-// Test that, like upstream, the options of xz that xzdec ignores are accepted abbreviated.
+// Checks that the xz options xzdec ignores are accepted in abbreviated form.
 add_test!(ignored_options_may_be_abbreviated, async {
     let mut fixture = fixture_with_xz_file().await;
     let a = fixture.compressed_path("a");
@@ -273,9 +263,9 @@ add_test!(ignored_options_may_be_abbreviated, async {
     assert!(output.stdout_raw == generated_text());
 });
 
-// Test that, like upstream with the C library of Apple, a `-` in a cluster of short options
-// starts a long option named by the rest of the cluster, and that one that ends the cluster
-// is rejected without a message. Elsewhere, like with GNU, it is an invalid short option.
+// Checks `-` inside a short option cluster. With Apple's libc it starts a long option named
+// by the rest of the cluster, and a trailing one fails silently; elsewhere it is an invalid
+// short option.
 add_test!(long_options_in_short_option_clusters, async {
     let mut fixture = fixture_with_xz_file().await;
     let a = fixture.compressed_path("a");
@@ -312,8 +302,8 @@ add_test!(long_options_in_short_option_clusters, async {
     }
 });
 
-// Test that, like upstream, the options end at `--`, or at the first file if
-// `POSIXLY_CORRECT` is set, so that the files are decompressed until one can't be opened.
+// Checks that options end at `--`, or at the first file with `POSIXLY_CORRECT`, and that
+// files are decompressed until one fails to open.
 add_test!(options_end_at_double_dash_or_first_file, async {
     let mut fixture = fixture_with_xz_file().await;
     let a = fixture.compressed_path("a");
@@ -338,8 +328,7 @@ add_test!(options_end_at_double_dash_or_first_file, async {
     assert_eq!(output.stderr, "xzdec: -h: No such file or directory\n");
 });
 
-// Test that, like upstream, a file with an empty name fails to be opened instead of being
-// skipped like with xz.
+// Checks that an empty file name fails to open instead of being skipped as in xz.
 add_test!(empty_filename_fails_to_open, async {
     let mut fixture = fixture_with_xz_file().await;
     let a = fixture.compressed_path("a");

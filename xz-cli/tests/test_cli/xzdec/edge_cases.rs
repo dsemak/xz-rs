@@ -5,7 +5,7 @@ use crate::common::{
 };
 use crate::MB;
 
-// Test xzdec with corrupted file
+// Checks that xzdec fails on input that is not `.xz` data.
 add_test!(corrupted_file, async {
     const FILE_NAME: &str = "corrupted.xz";
 
@@ -14,13 +14,11 @@ add_test!(corrupted_file, async {
 
     let file_path = fixture.path(FILE_NAME);
 
-    // Should fail gracefully
     let output = fixture.run_cargo("xzdec", &[&file_path]).await;
     assert!(!output.status.success());
 });
 
-// Test that, like upstream, xzdec decompresses a Stream whose integrity check isn't
-// supported without reporting it.
+// Checks that xzdec silently decompresses a Stream whose integrity check isn't supported.
 add_test!(unsupported_check_is_not_reported, async {
     let vector = Vector::bundled("unsupported-check.xz");
     let mut fixture = Fixture::with_vector(&vector);
@@ -32,8 +30,8 @@ add_test!(unsupported_check_is_not_reported, async {
     assert!(output.stderr.is_empty(), "{}", output.stderr);
 });
 
-// Test that, like upstream, xzdec fails to read a directory instead of skipping it with a
-// warning, also with -q and -Q.
+// Checks that a directory operand is a read error for xzdec, not a skipped file, even with
+// -q and -Q.
 add_test!(directory_is_an_error, async {
     let mut fixture = Fixture::with_file("dummy.txt", b"dummy");
     std::fs::create_dir(fixture.path("dir")).unwrap();
@@ -62,7 +60,7 @@ add_test!(directory_is_an_error, async {
     assert!(output.stderr.is_empty(), "{}", output.stderr);
 });
 
-// Test xzdec with non-existent file
+// Checks that xzdec fails on a missing file.
 add_test!(non_existent_file, async {
     let mut fixture = Fixture::with_file("dummy.txt", b"dummy");
 
@@ -72,7 +70,7 @@ add_test!(non_existent_file, async {
     assert!(!output.status.success());
 });
 
-// Test that the messages of xzdec are prefixed with `argv[0]` as it is given, like upstream.
+// Checks that xzdec prefixes its messages with `argv[0]` as given.
 #[cfg(unix)]
 add_test!(messages_name_program_like_argv0, async {
     let mut fixture = Fixture::with_file("dummy.txt", b"dummy");
@@ -102,7 +100,7 @@ add_test!(messages_name_program_like_argv0, async {
     }
 });
 
-// Test xzdec with large file
+// Checks that xzdec decompresses 1 MiB of random data.
 add_test!(large_file, async {
     const FILE_NAME: &str = "large.bin";
 
@@ -112,17 +110,15 @@ add_test!(large_file, async {
     let file_path = fixture.path(FILE_NAME);
     let compressed_path = fixture.compressed_path(FILE_NAME);
 
-    // Compress
     let output = fixture.run_cargo("xz", &[&file_path]).await;
     assert!(output.status.success());
 
-    // xzdec should handle large files
     let output = fixture.run_cargo("xzdec", &[&compressed_path]).await;
     assert!(output.status.success());
     assert!(output.stdout_raw == data);
 });
 
-// Test xzdec with empty file
+// Checks that xzdec decompresses an empty file to empty output.
 add_test!(empty_file, async {
     const FILE_NAME: &str = "empty.txt";
 
@@ -131,17 +127,15 @@ add_test!(empty_file, async {
     let file_path = fixture.path(FILE_NAME);
     let compressed_path = fixture.compressed_path(FILE_NAME);
 
-    // Compress
     let output = fixture.run_cargo("xz", &[&file_path]).await;
     assert!(output.status.success());
 
-    // xzdec should handle empty files
     let output = fixture.run_cargo("xzdec", &[&compressed_path]).await;
     assert!(output.status.success());
     assert!(output.stdout.is_empty());
 });
 
-// Test xzdec with one byte file
+// Checks that xzdec decompresses a one-byte file.
 add_test!(one_byte_file, async {
     const FILE_NAME: &str = "one.txt";
 
@@ -151,17 +145,15 @@ add_test!(one_byte_file, async {
     let file_path = fixture.path(FILE_NAME);
     let compressed_path = fixture.compressed_path(FILE_NAME);
 
-    // Compress
     let output = fixture.run_cargo("xz", &[&file_path]).await;
     assert!(output.status.success());
 
-    // xzdec
     let output = fixture.run_cargo("xzdec", &[&compressed_path]).await;
     assert!(output.status.success());
     assert!(output.stdout_raw == data);
 });
 
-// Test xzdec with all null bytes
+// Checks that xzdec decompresses a file of zero bytes.
 add_test!(null_bytes_file, async {
     const FILE_NAME: &str = "nulls.bin";
 
@@ -171,17 +163,15 @@ add_test!(null_bytes_file, async {
     let file_path = fixture.path(FILE_NAME);
     let compressed_path = fixture.compressed_path(FILE_NAME);
 
-    // Compress
     let output = fixture.run_cargo("xz", &[&file_path]).await;
     assert!(output.status.success());
 
-    // xzdec
     let output = fixture.run_cargo("xzdec", &[&compressed_path]).await;
     assert!(output.status.success());
     assert!(output.stdout_raw == data);
 });
 
-// Test xzdec with truncated compressed file
+// Checks that xzdec fails on a truncated `.xz` file.
 add_test!(truncated_file, async {
     const FILE_NAME: &str = "truncated.txt";
 
@@ -191,22 +181,19 @@ add_test!(truncated_file, async {
     let file_path = fixture.path(FILE_NAME);
     let compressed_path = fixture.compressed_path(FILE_NAME);
 
-    // Compress
     let output = fixture.run_cargo("xz", &[&file_path]).await;
     assert!(output.status.success());
 
-    // Truncate the compressed file
     let compressed_full_path = fixture.root_dir_path().join(&compressed_path);
     let compressed_data = std::fs::read(&compressed_full_path).unwrap();
     let truncated = &compressed_data[..compressed_data.len() / 2];
     std::fs::write(&compressed_full_path, truncated).unwrap();
 
-    // xzdec should fail
     let output = fixture.run_cargo("xzdec", &[&compressed_path]).await;
     assert!(!output.status.success());
 });
 
-// Test xzdec with uncompressed file having .xz extension
+// Checks that xzdec fails on uncompressed data named `.xz`.
 add_test!(uncompressed_with_xz_extension, async {
     const FILE_NAME: &str = "fake.xz";
 
@@ -215,12 +202,11 @@ add_test!(uncompressed_with_xz_extension, async {
 
     let file_path = fixture.path(FILE_NAME);
 
-    // xzdec should fail
     let output = fixture.run_cargo("xzdec", &[&file_path]).await;
     assert!(!output.status.success());
 });
 
-// Test xzdec with binary file containing all byte values
+// Checks that xzdec round-trips binary data with every byte value.
 add_test!(all_byte_values, async {
     const FILE_NAME: &str = "all_bytes.bin";
 
@@ -235,32 +221,28 @@ add_test!(all_byte_values, async {
     let file_path = fixture.path(FILE_NAME);
     let compressed_path = fixture.compressed_path(FILE_NAME);
 
-    // Compress
     let output = fixture.run_cargo("xz", &[&file_path]).await;
     assert!(output.status.success());
 
-    // xzdec
     let output = fixture.run_cargo("xzdec", &[&compressed_path]).await;
     assert!(output.status.success());
     assert!(output.stdout_raw == binary_data);
 });
 
-// Test xzdec with file having partial header
+// Checks that xzdec fails on a file holding only part of the `.xz` magic.
 add_test!(partial_header, async {
     const FILE_NAME: &str = "partial.xz";
 
-    // Create a file with only partial xz header
     let partial_header = b"\xFD\x37\x7A\x58";
     let mut fixture = Fixture::with_file(FILE_NAME, partial_header);
 
     let file_path = fixture.path(FILE_NAME);
 
-    // xzdec should fail
     let output = fixture.run_cargo("xzdec", &[&file_path]).await;
     assert!(!output.status.success());
 });
 
-// Test xzdec with wrong file extension
+// Checks that xzdec fails on uncompressed data named `.txt`.
 add_test!(wrong_extension, async {
     const FILE_NAME: &str = "wrong.txt";
 
@@ -269,12 +251,11 @@ add_test!(wrong_extension, async {
 
     let file_path = fixture.path(FILE_NAME);
 
-    // Try to decompress a non-compressed file
     let output = fixture.run_cargo("xzdec", &[&file_path]).await;
     assert!(!output.status.success());
 });
 
-// Test xzdec with random incompressible data
+// Checks that xzdec decompresses incompressible random data.
 add_test!(incompressible_data, async {
     const FILE_NAME: &str = "random.dat";
 
@@ -284,17 +265,15 @@ add_test!(incompressible_data, async {
     let file_path = fixture.path(FILE_NAME);
     let compressed_path = fixture.compressed_path(FILE_NAME);
 
-    // Compress random data
     let output = fixture.run_cargo("xz", &[&file_path]).await;
     assert!(output.status.success());
 
-    // xzdec should still decompress correctly
     let output = fixture.run_cargo("xzdec", &[&compressed_path]).await;
     assert!(output.status.success());
     assert!(output.stdout_raw == data);
 });
 
-// Test `-` as stdin in the middle of the file list.
+// Checks that `-` reads standard input in the middle of the file list.
 add_test!(dash_reads_stdin_in_middle, async {
     const FILE_1: &str = "file1.txt";
     const FILE_2: &str = "file2.txt";
@@ -307,7 +286,6 @@ add_test!(dash_reads_stdin_in_middle, async {
     let mut fixture =
         Fixture::with_files(&[FILE_1, FILE_2, STDIN_FILE], &[data_1, data_2, stdin_data]);
 
-    // Prepare file inputs as .xz files on disk.
     let file_1_path = fixture.path(FILE_1);
     let file_2_path = fixture.path(FILE_2);
     let file_1_xz = fixture.compressed_path(FILE_1);
@@ -318,13 +296,11 @@ add_test!(dash_reads_stdin_in_middle, async {
     let output = fixture.run_cargo("xz", &[&file_2_path]).await;
     assert!(output.status.success());
 
-    // Prepare stdin as XZ-compressed bytes.
     let stdin_path = fixture.path(STDIN_FILE);
     let output = fixture.run_cargo("xz", &["-c", &stdin_path]).await;
     assert!(output.status.success());
     let stdin_compressed = output.stdout_raw;
 
-    // xzdec should accept '-' as stdin in the file list.
     let output = fixture
         .run_with_stdin_raw(
             BinaryType::cargo("xzdec"),
@@ -343,8 +319,8 @@ add_test!(dash_reads_stdin_in_middle, async {
     assert!(output.stdout_raw == expected);
 });
 
-// Test that unrecognized standard input is reported like upstream xzdec: input too short
-// to hold an `.xz` stream header as truncated, longer input as in an unknown format.
+// Checks that unrecognized standard input shorter than a Stream Header is reported as
+// truncated, and longer input as an unknown format.
 add_test!(unrecognized_stdin_is_truncated_or_unknown_format, async {
     let mut fixture = Fixture::with_files(&[], &[]);
 
@@ -378,8 +354,7 @@ async fn fixture_with_xz_files(data: &[u8]) -> Fixture {
     fixture
 }
 
-// Test that, like upstream, xzdec exits as soon as it has reported an error, without
-// decompressing the files after the one that failed.
+// Checks that xzdec exits on the first error without decompressing the remaining files.
 add_test!(stops_at_first_error, async {
     let data = b"Hello\nWorld!\n".repeat(100);
     let mut fixture = fixture_with_xz_files(&data).await;
@@ -422,8 +397,7 @@ add_test!(stops_at_first_error, async {
     assert!(output.stdout_raw.is_empty());
 });
 
-// Test that, like upstream, xzdec reports corrupt data as "File is corrupt", both in the
-// headers and in the compressed data.
+// Checks that xzdec reports corruption in the headers and in the data as "File is corrupt".
 add_test!(corrupt_data_is_reported_as_corrupt, async {
     let data = generate_random_data(64 * 1024);
     let mut fixture = fixture_with_xz_files(&data).await;
@@ -445,8 +419,7 @@ add_test!(corrupt_data_is_reported_as_corrupt, async {
     }
 });
 
-// Test that, like upstream, xzdec reports unsupported options in the headers as
-// "Unsupported compression options".
+// Checks that unsupported header options are reported as "Unsupported compression options".
 add_test!(unsupported_header_options_are_reported, async {
     for name in [
         "unsupported-block_header.xz",
@@ -468,8 +441,7 @@ add_test!(unsupported_header_options_are_reported, async {
     }
 });
 
-// Test that, like upstream, xzdec decompresses only the `.xz` format, so that `.lzma` input
-// is not recognized.
+// Checks that xzdec rejects `.lzma` input: it decompresses only the `.xz` format.
 add_test!(lzma_format_is_not_recognized, async {
     let mut fixture = Fixture::with_file("a", b"data");
     let a = fixture.path("a");
@@ -515,9 +487,8 @@ async fn run_to_one_file(
     )
 }
 
-// Test that, like upstream, whose stdio buffers the output in a file until `exit()` writes
-// it, the error of xzdec and lzmadec comes before the output of the files before it when
-// stdout and stderr are the same file.
+// Checks that when stdout and stderr share a file, the error of xzdec and lzmadec comes
+// before the output of earlier files: upstream's stdio buffers file output until `exit()`.
 add_test!(error_comes_before_buffered_output, async {
     let mut fixture = fixture_with_xz_files(b"hello\n").await;
     let a = fixture.path("a");

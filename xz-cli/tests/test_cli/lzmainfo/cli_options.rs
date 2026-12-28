@@ -7,8 +7,7 @@ const HELP: &str = "Usage: lzmainfo [--help] [--version] [FILE]...\n\
                     Show information stored in the .lzma file header.\n\
                     With no FILE, or when FILE is -, read standard input.\n";
 
-// Test that, like upstream, the long options may be abbreviated and that the first of
-// `--help` and `--version` wins.
+// Checks that long options may be abbreviated and the first of `--help` and `--version` wins.
 add_test!(help_and_version, async {
     let mut fixture = Fixture::with_files(&[], &[]);
 
@@ -35,8 +34,7 @@ add_test!(help_and_version, async {
     }
 });
 
-// Test that, like upstream, invalid options are reported like `getopt_long()` does, without
-// showing any file.
+// Checks that an invalid option is reported in one line and no file is shown.
 add_test!(invalid_options_are_reported, async {
     let mut fixture = Fixture::with_files(&[], &[]);
 
@@ -56,8 +54,8 @@ add_test!(invalid_options_are_reported, async {
     }
 });
 
-// Test that, like upstream, the BSD C library calls an unknown short option illegal rather
-// than invalid if `POSIXLY_CORRECT` is set, even to an empty value.
+// Checks that with `POSIXLY_CORRECT`, even empty, the BSD wording calls an unknown short
+// option "illegal" rather than "invalid".
 add_test!(invalid_options_with_posixly_correct, async {
     let mut fixture = Fixture::with_files(&[], &[]);
 
@@ -81,8 +79,7 @@ add_test!(invalid_options_with_posixly_correct, async {
     }
 });
 
-// Test that, like upstream, the options end at the first file name if `POSIXLY_CORRECT` is
-// set, and at `--` otherwise.
+// Checks that options end at the first file with `POSIXLY_CORRECT`, and at `--` otherwise.
 add_test!(options_end_at_first_file_or_double_dash, async {
     let mut fixture = Fixture::with_files(&[], &[]);
     let nope = fixture.path("nope");

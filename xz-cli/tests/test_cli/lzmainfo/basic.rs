@@ -9,8 +9,8 @@ fn header(props: u8, dict_size: u32, size: u64) -> Vec<u8> {
     [&[props][..], &dict_size.to_le_bytes(), &size.to_le_bytes()].concat()
 }
 
-// Test that, like upstream, lzmainfo shows the information stored in the headers of `.lzma`
-// files, surrounded by empty lines and each one after the name of its file.
+// Checks that lzmainfo shows each `.lzma` header after the file name, surrounded by empty
+// lines.
 add_test!(shows_header_of_files, async {
     let mut fixture = Fixture::with_files(
         &["default.lzma", "known.lzma", "zero.lzma", "large.lzma"],
@@ -66,9 +66,8 @@ add_test!(shows_header_of_files, async {
     );
 });
 
-// Test that, like upstream, lzmainfo shows the information of standard input without its name
-// and, without file arguments, without empty lines, and reads the next header from where the
-// previous one ended when standard input is given more than once.
+// Checks that standard input is shown without a name, and without empty lines when there are
+// no file arguments. A repeated `-` reads the next header where the previous one ended.
 add_test!(shows_header_of_stdin, async {
     let mut fixture = Fixture::with_file("a.lzma", &header(0x5d, 1 << 20, 12));
     let a = fixture.path("a.lzma");
@@ -116,8 +115,7 @@ add_test!(shows_header_of_stdin, async {
     );
 });
 
-// Test that, like upstream, lzmainfo reports the files whose header it can't show and goes
-// on with the next ones, exiting with status 1.
+// Checks that lzmainfo reports files it can't show, goes on with the rest and exits with 1.
 add_test!(reports_errors_and_continues, async {
     let mut fixture = Fixture::with_files(
         &["small.lzma", "props.lzma", "lclp.lzma", "a.lzma"],
@@ -153,7 +151,7 @@ add_test!(reports_errors_and_continues, async {
              lzmainfo: {dir}: Is a directory\n"
         )
     );
-    // An empty line follows each file that has been opened, like the information of `a`.
+    // Every file that was opened gets an empty line, even when its header is invalid.
     assert_eq!(
         output.stdout,
         format!(
@@ -183,8 +181,7 @@ add_test!(reports_errors_and_continues, async {
     assert_eq!(output.stderr, "lzmainfo: : No such file or directory\n");
 });
 
-// Test that, like upstream, the non-printable characters of file names are masked both in the
-// output and in the error messages.
+// Checks that non-printable characters in file names are masked in output and errors.
 #[cfg(unix)]
 add_test!(masks_non_printable_file_names, async {
     let mut fixture = Fixture::with_files(
@@ -208,9 +205,9 @@ add_test!(masks_non_printable_file_names, async {
     );
 });
 
-// Test that, like upstream, whose C library writes the output to a regular file in blocks of
-// the preferred block size of the file (on glibc, if smaller than `BUFSIZ`), the error
-// messages are written between such blocks when both go to the same file.
+// Checks that when stdout and stderr share a regular file, errors land between blocks of
+// buffered output. Upstream's stdio flushes in blocks of the file's preferred size (capped
+// at `BUFSIZ` on glibc), and that interleaving is reproduced.
 #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
 #[test]
 fn output_is_written_in_blocks() {
