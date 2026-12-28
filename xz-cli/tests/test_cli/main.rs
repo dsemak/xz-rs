@@ -28,7 +28,7 @@ const MB: usize = 1024 * KB;
 
 const MAX_DURATION: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// Macro to generate an async test case with a timeout
+/// Defines an async test that fails if it runs longer than [`MAX_DURATION`].
 #[macro_export]
 macro_rules! add_test {
     ($name:ident, $test:expr) => {

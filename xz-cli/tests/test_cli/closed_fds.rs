@@ -1,13 +1,9 @@
 //! Tests of the tools started with standard input, output or error closed.
 //!
-//! Like upstream `xz`, which opens `/dev/null` as each closed one in the direction opposite
-//! to its use, and `xzdec` and `lzmainfo`, which leave them closed, reading and writing
-//! them fails with `EBADF`, which is reported, instead of reading nothing and discarding
-//! the output. The cases share one directory with the files that they read. If the upstream
-//! binary of the same name is installed in the reference release, it is run the same way
-//! and its diagnostics and exit status must be the same. The wrappers write their own output
-//! to standard output directly too, so that failing to write it to closed standard output
-//! is reported and changes their exit status like upstream.
+//! `xz` reopens a closed stream as `/dev/null` in the wrong direction and `xzdec` and
+//! `lzmainfo` leave it closed, so using it fails with `EBADF` and is reported rather than
+//! silently reading nothing or dropping output. When the reference upstream binary is
+//! installed, it is run on the same case and must agree.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -22,7 +18,7 @@ use crate::common::{
     find_upstream_binary, strip_program_names, write_script, BinaryType, SAMPLE_TEXT,
 };
 
-/// A command run with some standard streams closed, and what upstream does then.
+/// A command run with some standard streams closed, and its expected result.
 struct Case {
     /// Program to run
     program: &'static str,
@@ -32,23 +28,17 @@ struct Case {
     closed: &'static [libc::c_int],
     /// Expected standard output, if it is checked and isn't closed
     stdout: Option<&'static str>,
-    /// Expected standard error, which is empty if it is closed and is the same as upstream's
-    /// apart from the program name
+    /// Expected standard error (empty if it is closed)
     stderr: &'static str,
     /// Expected exit status
     status: i32,
 }
 
-/// A search of xzgrep run with standard output closed, whose own output then fails to be
-/// written.
+/// An xzgrep search run with standard output closed.
 ///
-/// Like `printf ... || exit 2` and `printf ... || r=2`, failing to print the name of a file
-/// is reported like the shell does and makes the exit status 2, and like the `sed` of
-/// upstream, failing to write the prefixed output makes it at least 2. The message of that
-/// `sed` depends on its implementation (e.g. `sed: stdout: Bad file descriptor`), so it isn't
-/// reproduced. Before searching files, upstream xzgrep runs `exec 3>&1`, which fails with
-/// status 1 in some shells (e.g. bash) since standard output is open only for reading, and
-/// succeeds in others, so the exit status isn't compared with upstream's.
+/// Failing to write a file name or matched line makes the exit status 2. Not compared with
+/// upstream: its `exec 3>&1` fails in bash but not in other shells, and its `sed` wording
+/// depends on the implementation.
 struct GrepCase {
     /// Arguments of xzgrep
     args: &'static [&'static str],
@@ -84,10 +74,10 @@ fn xz(args: &[&str], data: &[u8]) -> Vec<u8> {
     output.stdout
 }
 
-/// Creates the files that the cases use in `dir`: `b.xz` and `b.lzma` with [`SAMPLE_TEXT`]
-/// compressed, `full.xz` with 4096 bytes compressed, which is more than `BUFSIZ` on macOS
-/// and as much as the usual preferred block size of a file, and `empty.xz` with nothing
-/// compressed.
+/// Creates the input files of the cases in `dir`.
+///
+/// `full.xz` holds 4096 bytes: more than `BUFSIZ` on macOS and exactly the usual block
+/// size of a file.
 fn setup(dir: &Path) {
     let text = SAMPLE_TEXT.as_bytes();
     fs::write(dir.join("b.xz"), xz(&["-c"], text)).unwrap();
@@ -101,8 +91,7 @@ fn setup(dir: &Path) {
     );
 }
 
-/// Name of the script in the directory of the cases that runs `grep` but fails if `--label`
-/// is given.
+/// Script in the case directory that runs `grep` but fails if `--label` is given.
 const GREP_WITHOUT_LABEL: &str = "grep-without-label";
 
 /// Runs `case` with the binary `binary` in `dir`.
@@ -320,8 +309,7 @@ const CASES: &[Case] = &[
         stderr: "",
         status: 1,
     },
-    // xzdec and lzmainfo leave them closed, and like upstream `tuklib_exit()`, closing stdout
-    // or stderr that is closed fails.
+    // xzdec and lzmainfo leave closed streams closed, and closing them again at exit fails.
     Case {
         program: "xzdec",
         args: &[],
@@ -346,7 +334,7 @@ const CASES: &[Case] = &[
         stderr: "",
         status: 1,
     },
-    // Like upstream, output that fits into the buffer of stdout is written only when exiting.
+    // Output that fits into the stdout buffer is written only at exit.
     Case {
         program: "xzdec",
         args: &["b.xz"],
@@ -371,9 +359,8 @@ const CASES: &[Case] = &[
         stderr: "lzmadec: Writing to standard output failed: Bad file descriptor\n",
         status: 1,
     },
-    // Like upstream, where the input file gets the closed file descriptor of stdout, the
-    // buffer of stdout has the size chosen for the input file, and a full buffer is written
-    // only when exiting if no more output follows.
+    // The input file takes fd 1, so the stdout buffer is sized for that file; a buffer that
+    // is exactly full is still written only at exit.
     Case {
         program: "xzdec",
         args: &["full.xz"],
@@ -432,7 +419,7 @@ const CASES: &[Case] = &[
     },
 ];
 
-// Test that the tools report reading and writing closed standard streams like upstream.
+// Test that reading or writing a closed standard stream is reported as EBADF.
 add_test!(closed_standard_streams_match_upstream, async {
     let dir = tempfile::tempdir().unwrap();
     setup(dir.path());
@@ -502,14 +489,12 @@ fn strip_shell_line_numbers(stderr: &str) -> String {
         .join("\n")
 }
 
-/// Whether the interpreters probed by [`runs_under_bash`] are bash, by `#!` line.
+/// Cache of [`runs_under_bash`] results, keyed by `#!` line.
 static BASH_INTERPRETERS: Mutex<BTreeMap<String, bool>> = Mutex::new(BTreeMap::new());
 
-/// Returns whether the upstream script at `path` is run by bash, according to the
-/// interpreter and arguments named on its `#!` line, such as `/bin/sh` or `/usr/bin/env sh`.
+/// Returns whether the script at `path` runs under bash, judging by its `#!` line.
 ///
-/// Each interpreter is probed once. Returns `false` if the script cannot be read or its
-/// interpreter cannot be run.
+/// Returns `false` if the script cannot be read or its interpreter cannot be run.
 fn runs_under_bash(path: &str) -> bool {
     let Ok(script) = fs::read_to_string(path) else {
         return false;
@@ -541,13 +526,10 @@ fn runs_under_bash(path: &str) -> bool {
     })
 }
 
-/// Asserts that `ours` failed to write to closed stdout like `upstream`, which ran the
-/// upstream script `upstream_path` of `program`.
+/// Asserts that `ours` and the upstream script at `upstream_path` exit the same way.
 ///
-/// The exit status must be the same. The message is that of the shell running the upstream
-/// script, so it is compared only if that shell is bash, apart from the line number that
-/// bash adds. Other shells word it in their own way, e.g. dash, which is `/bin/sh` on Debian
-/// and Ubuntu, reports `$0: 129: printf: printf: I/O error`.
+/// Messages come from the shell, so they are compared only when that shell is bash; dash,
+/// for one, says `printf: I/O error` instead.
 fn assert_like_upstream_shell(
     ours: &Outcome,
     upstream: &Outcome,
@@ -570,14 +552,12 @@ fn assert_like_upstream_shell(
     }
 }
 
-// Test that the wrappers report failing to write their own output to closed stdout like bash
-// running the upstream script, and with the exit status of upstream.
+// Test that the wrappers report failing to write their own output to closed stdout.
 add_test!(wrappers_fail_to_write_closed_stdout, async {
     let dir = tempfile::tempdir().unwrap();
     setup(dir.path());
 
-    // Like `printf ... || exit 2` in upstream, failing to print the help or the version makes
-    // the exit status 2.
+    // Failing to print the help or the version exits with status 2.
     for program in ["xzgrep", "xzdiff", "xzcmp", "xzless", "xzmore"] {
         for option in ["--help", "--version"] {
             let run = |binary: BinaryType| {
@@ -601,8 +581,7 @@ add_test!(wrappers_fail_to_write_closed_stdout, async {
         }
     }
 
-    // Like `printf` without `|| exit` in upstream, failing to print the header of a file is
-    // reported, and the file is still shown.
+    // Failing to print a file header is reported, but the file is still shown.
     let run = |binary: BinaryType| {
         let mut command = binary.command();
         command.arg("b.xz").env("PAGER", "cat");
@@ -638,10 +617,8 @@ add_test!(wrappers_fail_to_write_closed_stdout, async {
     }
 });
 
-// Test that xzdiff and xzcmp still compare the files with standard output closed, so that
-// `diff` or `cmp` reports failing to write the differences, instead of failing on
-// `exec 3>&1` like upstream in bash. The message is that of `diff` or `cmp`, so only its
-// error is checked.
+// Test that xzdiff and xzcmp still run the comparison with stdout closed, so `diff` or `cmp`
+// reports the write error. Upstream fails earlier on `exec 3>&1` under bash.
 add_test!(wrappers_compare_with_closed_stdout, async {
     let dir = tempfile::tempdir().unwrap();
     setup(dir.path());
@@ -667,8 +644,8 @@ add_test!(wrappers_compare_with_closed_stdout, async {
     }
 });
 
-// Test that xzgrep without files reports reading closed standard input, where the upstream
-// pipeline waits forever, so it isn't run.
+// Test that xzgrep without files reports reading closed stdin. Not compared with upstream,
+// whose pipeline hangs in this case.
 add_test!(xzgrep_reads_closed_stdin, async {
     let dir = tempfile::tempdir().unwrap();
     setup(dir.path());

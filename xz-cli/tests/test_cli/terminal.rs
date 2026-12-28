@@ -1,6 +1,5 @@
-//! Tests that compressed data is not written to a terminal or read from one, like upstream xz,
-//! that xz shows its progress on a terminal like upstream, and that xzmore asks before each
-//! next file on a terminal, like the upstream script.
+//! Behavior on a terminal: xz refuses to write compressed data to one or read it from one and
+//! shows its progress there, and xzmore prompts before each next file.
 
 use std::fs::File;
 use std::io::{Read, Seek, Write};
@@ -117,13 +116,12 @@ struct Output {
     stderr: String,
 }
 
-/// Runs the cargo binary `name` with `args` in `dir`, with standard input and standard output
-/// replaced by `stdin` and `stdout` (piped if `None`), and returns its exit status and output.
+/// Runs the cargo binary `name` with `args` in `dir`, with `stdin` and `stdout` (piped if
+/// `None`), and returns its exit status and output.
 ///
-/// Standard input is never left connected to a terminal that nobody writes to without a
-/// timeout: the child is killed if it does not exit in time. Piped output is read while
-/// waiting, but nothing reads from a pseudo-terminal, so output written to one must fit in
-/// its buffer.
+/// The child is killed if it does not exit in time, e.g. when it waits on a terminal nobody
+/// types into. Nothing reads a pseudo-terminal while waiting, so output written to one must fit
+/// in its buffer.
 fn run(name: &str, args: &[&str], dir: &Path, stdin: Stdio, stdout: Option<Stdio>) -> Output {
     let piped = stdout.is_none();
     let mut child = BinaryType::cargo(name)
@@ -178,6 +176,7 @@ fn wait(child: &mut Child, what: &str) -> ExitStatus {
 
 /// Kills and reaps `child`.
 fn kill(child: &mut Child) {
+    // The child may have exited in the meantime; the caller panics anyway.
     let _ = child.kill();
     let _ = child.wait();
 }
@@ -189,8 +188,8 @@ fn create_files(dir: &Path, name: &str) {
     assert_eq!(output.code, Some(0), "{}", output.stderr);
 }
 
-/// Like upstream, compressing to standard output that is a terminal is refused before any
-/// file is processed, also with `--force`, and the hint to try `--help` is suppressed by `-q`.
+/// Compressing to a terminal is refused before any file is processed, even with `--force`;
+/// `-q` suppresses the `--help` hint.
 #[test]
 fn compressed_data_is_not_written_to_terminal() {
     let dir = tempfile::tempdir().unwrap();
@@ -247,9 +246,8 @@ fn compressed_data_is_not_written_to_terminal() {
     assert_eq!(entries, ["file"]);
 }
 
-/// Like upstream, compressing to standard output that is a terminal is refused before any
-/// name is read from a list on standard input, which may be the terminal too, but after the
-/// list file is opened.
+/// Compressing to a terminal is refused after the file list is opened but before any name is
+/// read from it, so a list on the same terminal is never read.
 #[test]
 fn compressed_output_is_checked_before_reading_file_list() {
     let dir = tempfile::tempdir().unwrap();
@@ -277,8 +275,8 @@ fn compressed_output_is_checked_before_reading_file_list() {
     assert_eq!(output.stderr, "xz: missing: No such file or directory\n");
 }
 
-/// When standard input is not the only input, a terminal as standard output is refused only
-/// when standard input is processed, and the other files are processed.
+/// With other input files, only compressing standard input to a terminal is refused; the
+/// files are still processed.
 #[test]
 fn compressing_stdin_to_terminal_is_skipped() {
     let dir = tempfile::tempdir().unwrap();
@@ -300,8 +298,8 @@ fn compressing_stdin_to_terminal_is_skipped() {
     assert!(dir.path().join("file.xz").exists());
 }
 
-/// Like upstream, a terminal as standard output is refused before standard input is refused
-/// for being the source of the list of file names.
+/// A terminal as standard output is reported before the conflict between `-` and `--files`
+/// reading standard input.
 #[test]
 fn compressing_stdin_to_terminal_is_refused_before_file_list_conflict() {
     let dir = tempfile::tempdir().unwrap();
@@ -323,8 +321,8 @@ fn compressing_stdin_to_terminal_is_refused_before_file_list_conflict() {
     assert!(dir.path().join("file.xz").exists());
 }
 
-/// Like upstream, decompressing, testing and listing standard input that is a terminal is
-/// refused, but other files are processed and output is written to a terminal.
+/// Decompressing, testing and listing a terminal on standard input is refused, while other
+/// files are processed and decompressed output may go to a terminal.
 #[test]
 fn compressed_data_is_not_read_from_terminal() {
     let dir = tempfile::tempdir().unwrap();
@@ -381,8 +379,8 @@ fn compressed_data_is_not_read_from_terminal() {
     assert!(!dir.path().join("file").exists());
 }
 
-/// Listing standard input that is not a terminal is refused with upstream's message, which
-/// names no file.
+/// Listing standard input is refused even when it isn't a terminal, with a message that names
+/// no file.
 #[test]
 fn listing_stdin_is_refused() {
     let dir = tempfile::tempdir().unwrap();
@@ -396,9 +394,8 @@ fn listing_stdin_is_refused() {
     }
 }
 
-/// Like upstream, the progress that `SIGUSR1` requests with `--verbose` when standard error
-/// is a terminal is shown in the columns of the progress indicator without ending the line,
-/// which the final statistics then replace.
+/// With `--verbose` and a terminal on standard error, progress requested by `SIGUSR1` stays on
+/// one line that the final statistics overwrite.
 #[test]
 fn requested_progress_is_replaced_on_terminal() {
     let pty = Pty::open();
@@ -470,10 +467,8 @@ fn elapsed_seconds(line: &str) -> u64 {
     })
 }
 
-/// Like upstream, with `--verbose` the progress indicator on a terminal is updated every
-/// second while a file is processed, without a signal requesting it: first a second after
-/// processing has started and then a second after each update, which replaces the previous
-/// one without ending the line until the final statistics.
+/// With `--verbose` the progress on a terminal is updated every second without a signal, each
+/// update overwriting the previous one on the same line until the final statistics.
 #[test]
 fn progress_is_updated_every_second_on_terminal() {
     let pty = Pty::open();
@@ -551,9 +546,8 @@ fn xzmore_command(dir: &Path) -> Command {
     command
 }
 
-/// Like upstream, xzmore asks on a terminal before each file but the first whether to show
-/// it, reading the answer as a single key without echo: `s` skips the file, and `q` ends the
-/// program. The terminal mode is restored afterwards.
+/// On a terminal xzmore prompts before each file but the first and reads a single key without
+/// echo: `s` skips the file, `q` quits. The terminal mode is restored afterwards.
 #[test]
 fn xzmore_asks_before_each_next_file() {
     let dir = tempfile::tempdir().unwrap();
@@ -595,8 +589,8 @@ fn xzmore_asks_before_each_next_file() {
     assert_eq!(restored.c_cc, saved.c_cc);
 }
 
-/// Like `dd bs=1 count=1` in upstream, xzmore reads nothing from standard input past each
-/// answer, so the rest is left to whoever reads it next.
+/// xzmore reads exactly one byte per answer (upstream uses `dd bs=1 count=1`), leaving the
+/// rest of standard input unread.
 #[test]
 fn xzmore_reads_one_byte_per_answer() {
     let dir = tempfile::tempdir().unwrap();
@@ -628,9 +622,8 @@ fn xzmore_reads_one_byte_per_answer() {
     assert_eq!(stdin.stream_position().unwrap(), 2);
 }
 
-/// Like upstream, xzmore without files shows how to use it instead of reading standard input
-/// that is a terminal, and exits with status 1. Standard input that is not a terminal is
-/// shown in the pager.
+/// Without files, xzmore prints its usage and exits with 1 if standard input is a terminal,
+/// and pages standard input otherwise.
 #[test]
 fn xzmore_without_files_on_terminal_prints_usage() {
     let dir = tempfile::tempdir().unwrap();

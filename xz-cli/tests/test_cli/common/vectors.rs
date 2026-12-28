@@ -1,14 +1,16 @@
+//! Access to the bundled test vectors under `tests/test_cli/vectors`.
+
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// Bundled test vector with inferred type and cached bytes.
+/// Bundled test vector with its kind inferred from the extension and its bytes loaded.
 pub struct Vector {
     kind: VectorKind,
     name: String,
     data: Vec<u8>,
 }
 
-/// Bundled vector file groups under `tests/test_cli/files`.
+/// Subdirectory of the bundled vectors, by container format.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VectorKind {
     /// `.xz` container test vectors.

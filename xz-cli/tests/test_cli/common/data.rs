@@ -17,9 +17,8 @@ pub fn generate_random_data_with_seed(size: usize, mut seed: u64) -> Vec<u8> {
     let mut data = Vec::with_capacity(size);
 
     for _ in 0..size {
-        // Linear congruential generator: compatible, deterministic, dependency-free.
+        // A linear congruential generator is deterministic and needs no dependency.
         seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
-        // Take the next byte from the generator state (no truncation by construction).
         data.push(((seed >> 16) & 0xFF) as u8);
     }
 

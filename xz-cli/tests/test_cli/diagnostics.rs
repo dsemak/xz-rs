@@ -1,8 +1,7 @@
-//! Diagnostics about files and I/O, compared with the texts of upstream XZ Utils.
+//! Diagnostics about files and I/O.
 //!
-//! Each case is run in a directory of its own, so that file names in the diagnostics are
-//! relative. If the upstream binary of the same name is installed in the reference release, it
-//! is run the same way and its diagnostics and exit status must be the same.
+//! Each case runs in its own directory so that file names in the diagnostics are relative. If
+//! the reference XZ Utils binary is installed, it is run the same way and must agree.
 
 use std::fs::{self, File};
 use std::path::Path;
@@ -86,8 +85,8 @@ fn compressed_file(dir: &Path) {
     fs::write(dir.join("b.xz"), compress(SAMPLE_TEXT.as_bytes())).unwrap();
 }
 
-/// Creates a compressed file whose decompressed data doesn't fit into the buffer of standard
-/// output, so that upstream `xzdec` reports failing to write it while decompressing.
+/// Creates a compressed file whose decompressed data doesn't fit into the stdout buffer, so
+/// `xzdec` fails to write while still decompressing.
 fn large_compressed_file(dir: &Path) {
     let data = generate_random_data(256 * KB);
     fs::write(dir.join("big.xz"), compress(&data)).unwrap();
@@ -297,7 +296,7 @@ const CASES: &[Case] = &[
         stderr: "xzdec: Cannot write to standard output: Bad file descriptor\n",
         status: 1,
     },
-    // Like upstream, output that fits into the buffer of stdout is written only when exiting.
+    // Output that fits into the stdout buffer is only flushed at exit, hence another message.
     Case {
         program: "xzdec",
         args: &["b.xz"],
@@ -325,8 +324,7 @@ const CASES: &[Case] = &[
         stderr: "lzmainfo: (stdin): Is a directory\n",
         status: 1,
     },
-    // Like upstream `tuklib_exit()`, lzmainfo reports a failure to write at the end, unless it
-    // has failed otherwise.
+    // A write failure is reported at exit, unless lzmainfo has already failed otherwise.
     Case {
         program: "lzmainfo",
         args: &["--help"],
@@ -537,8 +535,8 @@ const CASES: &[Case] = &[
     },
 ];
 
-/// Checks that upstream's diagnostics and exit status for `case` are `ours`, if the upstream
-/// binary is installed in the reference release.
+/// Checks that the reference binary, if installed, gives the same diagnostics and exit
+/// status for `case` as `ours`.
 async fn assert_same_as_upstream(case: &Case, ours: &Outcome) {
     let Some(upstream_path) = find_upstream_binary(case.program) else {
         return;
@@ -557,7 +555,7 @@ async fn assert_same_as_upstream(case: &Case, ours: &Outcome) {
     );
 }
 
-// Test that diagnostics about files and I/O are the same as upstream's.
+// Test the diagnostics and exit status of every case in `CASES`.
 add_test!(file_and_io_diagnostics_match_upstream, async {
     for case in CASES {
         let ours = run(case, &BinaryType::cargo(case.program)).await;
@@ -572,9 +570,8 @@ add_test!(file_and_io_diagnostics_match_upstream, async {
     }
 });
 
-// Test that failing to remove the existing output file for --force names only that file. The
-// reason depends on the platform (EPERM on macOS, EISDIR on Linux), so only the beginning of
-// the diagnostic is checked unless upstream is installed.
+// Test that failing to remove the existing output for `--force` names only that file. The
+// reason differs by platform (EPERM on macOS, EISDIR on Linux), so only the prefix is checked.
 add_test!(cannot_remove_output_names_only_output, async {
     let case = Case {
         program: "xz",
@@ -627,8 +624,7 @@ add_test!(unwritable_output_directory_names_only_output, async {
 });
 
 /// A command whose diagnostics contain names or option values with non-printable
-/// characters, and the diagnostics that upstream prints for it in the C locale and in a
-/// UTF-8 locale.
+/// characters, with the expected output in the C locale and in a UTF-8 locale.
 struct MaskCase {
     /// Program to run
     program: &'static str,
@@ -700,8 +696,7 @@ const MASK_CASES: &[MaskCase] = &[
         utf8_stderr: "xz: x.\u{e9}: File already has '\u{e9}' suffix, skipping\n",
         status: 2,
     },
-    // Like upstream, the bytes of a suffix are used as they are, even if they aren't valid
-    // UTF-8, and only when it names a file.
+    // A suffix that isn't valid UTF-8 is still matched byte by byte against file names.
     MaskCase {
         program: "xz",
         args: &[b"-k", b"-S", b"\xa9", b"x.\xc3\xa9"],
@@ -798,11 +793,9 @@ async fn run_masked(case: &MaskCase, binary: &BinaryType, locale: &str) -> Outco
     }
 }
 
-// Test that in a locale whose character set is neither ASCII nor UTF-8, such as ISO-8859-1,
-// every byte that isn't a printable ASCII character is masked like in the C locale, so that
-// the messages stay valid UTF-8. This deliberately differs from upstream, which prints the
-// bytes that are printable characters in that character set as they are. The test is skipped
-// if no such locale is installed, but a unit test of `nonprint` pins the masking anyway.
+// Test that in a non-UTF-8 locale such as ISO-8859-1 every byte that isn't printable ASCII
+// is masked as in the C locale, keeping messages valid UTF-8. Upstream prints bytes that are
+// printable in that charset instead. Skipped if no such locale is installed.
 add_test!(non_utf8_locale_is_masked_like_c_locale, async {
     let Some(locale) = existing_locale(&[
         c"en_US.ISO8859-1",
@@ -824,9 +817,8 @@ add_test!(non_utf8_locale_is_masked_like_c_locale, async {
     }
 });
 
-// Test that non-printable characters in names and option values are masked in diagnostics
-// like upstream does in the C locale, where so are all bytes of non-ASCII characters, and in
-// a UTF-8 locale, if there is one.
+// Test that non-printable characters in names and option values are masked in the C locale,
+// where every non-ASCII byte counts as one, and in a UTF-8 locale if there is one.
 add_test!(nonprintable_characters_are_masked_like_upstream, async {
     let locales = std::iter::once(("C", false)).chain(utf8_locale().map(|name| (name, true)));
     for (locale, utf8) in locales {
@@ -888,9 +880,8 @@ async fn run_with_non_utf8_suffix(binary: &BinaryType, dir: &Path, args: &[&[u8]
     }
 }
 
-// Test that, like upstream, a suffix that isn't valid UTF-8 is appended to the name of the
-// compressed file as it is, and removed from it when decompressing. Filesystems that refuse
-// such a name, like APFS, make creating the file fail as they do for upstream.
+// Test that a suffix that isn't valid UTF-8 is appended as is when compressing and removed
+// when decompressing. Filesystems that refuse such names, like APFS, make compression fail.
 add_test!(non_utf8_suffix_names_the_output_file, async {
     let binaries = std::iter::once(BinaryType::cargo("xz"))
         .chain(find_upstream_binary("xz").map(|_| BinaryType::system("xz")));

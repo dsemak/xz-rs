@@ -1,13 +1,9 @@
 //! Tests of the man pages in `man/man1` at the root of the workspace.
 //!
-//! They are the pages of upstream XZ Utils 5.8.4, the release that the `xz` submodule of
-//! `liblzma-sys` is pinned to. The reference for the main pages is the checkout of that
-//! submodule, and [`RELEASE`] makes bumping it fail until the pages are refreshed from the new
-//! release on purpose. Each main page is a copy of the upstream file, and each other
-//! name that upstream installs as a symbolic link to a main page is a `.so man1/<page>.1`
-//! request for it instead, which every `man` follows and which stays a valid page in a
-//! checkout without symbolic links. Every program that this package ships has exactly one
-//! page of its name.
+//! The main pages are verbatim copies from the XZ Utils release that the `xz` submodule of
+//! `liblzma-sys` is pinned to; [`RELEASE`] makes a submodule bump fail until they are
+//! refreshed. Aliases that XZ Utils installs as symbolic links are `.so man1/<page>.1` files
+//! instead, which `man` follows and which survive a checkout without symbolic links.
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -16,8 +12,7 @@ use std::path::{Path, PathBuf};
 /// The upstream release that the pages are copies of, as major, minor and patch version.
 const RELEASE: [u32; 3] = [5, 8, 4];
 
-/// The main pages, the files in the upstream sources that they are copies of and the other
-/// programs that upstream installs links to them for, as the upstream build systems do.
+/// Each main page, its source file in the submodule and the aliases that link to it.
 const PAGES: &[(&str, &str, &[&str])] = &[
     (
         "xz",
@@ -108,11 +103,10 @@ fn submodule_is_the_release_of_the_pages() {
     );
 }
 
-// Test that each main page is byte for byte the upstream file of the pinned release.
+// Test that each main page is byte for byte the file from the submodule.
 //
-// The submodule sets no line ending attributes, so a checkout with `core.autocrlf` converts
-// its pages to CRLF, while `/.gitattributes` keeps the shipped pages in LF. Only the upstream
-// copy is therefore converted back to LF before the comparison.
+// With `core.autocrlf` the submodule is checked out with CRLF while `/.gitattributes` keeps the
+// shipped pages in LF, so only the submodule copy is normalized.
 #[test]
 fn main_pages_are_the_upstream_files() {
     for (page, source, _) in PAGES {
@@ -127,8 +121,7 @@ fn main_pages_are_the_upstream_files() {
     }
 }
 
-// Test that each other name of a program links to the page that upstream installs for it,
-// which shows it in bold on a line of its own.
+// Test that each alias page links to its main page, which lists the alias in bold.
 #[test]
 fn alias_pages_link_to_the_upstream_page() {
     for (page, _, aliases) in PAGES {
@@ -145,7 +138,7 @@ fn alias_pages_link_to_the_upstream_page() {
     }
 }
 
-// Test that every shipped program has a page of its name and that there is no other page,
+// Test that every shipped program has a page of its name and there are no other pages,
 // ignoring hidden files such as those that file managers create.
 #[test]
 fn every_program_has_one_page() {

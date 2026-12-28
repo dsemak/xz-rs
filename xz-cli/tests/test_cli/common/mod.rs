@@ -24,8 +24,8 @@ pub use vectors::Vector;
 pub enum LinkKind {
     /// A symbolic link to the binary
     Symbolic,
-    /// A hard link to the binary, or a copy of it if the file system cannot link it in the
-    /// directory of the fixture, which is the same to the program
+    /// A hard link to the binary, or a copy if the file system cannot link it; the program
+    /// cannot tell the difference
     Hard,
 }
 
@@ -72,11 +72,9 @@ impl BinaryType {
 
     /// Returns a command that runs the binary.
     ///
-    /// Our binaries are invoked with their plain name, like upstream binaries found in
-    /// `PATH`, since like upstream they prefix their messages with the name they are invoked
-    /// with and select their mode by it. The binary runs in the C locale and without the
-    /// options of the user for xz and `POSIXLY_CORRECT`, whatever the environment of the user
-    /// (see [`isolate_environment`]).
+    /// Our binaries get their plain name as `argv[0]`, as if found in `PATH`: they select
+    /// their mode by it and prefix their messages with it. The environment is isolated by
+    /// [`isolate_environment`].
     ///
     /// # Panics
     ///
@@ -259,14 +257,12 @@ impl BinaryType {
     }
 }
 
-/// Find a system binary in PATH
+/// Finds a system binary in `PATH`, falling back to the usual system directories.
 fn find_system_binary(name: &str) -> Option<String> {
-    // First, try to find the binary in PATH
     if let Ok(path) = which::which(name) {
         return Some(path.to_string_lossy().to_string());
     }
 
-    // If not found in PATH, try common locations
     let common_paths = ["/usr/bin", "/usr/local/bin", "/bin", "/sbin", "/usr/sbin"];
 
     for base_path in &common_paths {
@@ -279,17 +275,15 @@ fn find_system_binary(name: &str) -> Option<String> {
     None
 }
 
-/// Upstream XZ Utils release whose behaviour the comparisons with installed upstream binaries
-/// expect.
+/// XZ Utils release that the comparisons with installed system binaries expect.
 pub const UPSTREAM_VERSION: &str = "5.8.4";
 
-/// Removes the variables of the environment that change the results of the tests from
-/// `command`, while a test may still set them in the environment of the command.
+/// Removes the inherited environment variables that would change the results of the tests;
+/// a test may still set them on the command explicitly.
 ///
-/// These are the locale variables (`LANG` and `LC_*`), so that the binary runs in the C
-/// locale whatever the locale of the user, like the numbers and the masking of the messages
-/// the tests expect, the options that the user sets for xz (`XZ_DEFAULTS` and `XZ_OPT`), and
-/// `POSIXLY_CORRECT`, which makes the options end at the first file name.
+/// The locale variables (`LANG`, `LC_*`) are removed so that number formatting and message
+/// escaping follow the C locale. `XZ_DEFAULTS` and `XZ_OPT` would add options, and
+/// `POSIXLY_CORRECT` makes option parsing stop at the first file name.
 fn isolate_environment(command: &mut std::process::Command) {
     for (name, _) in std::env::vars_os() {
         if name == "LANG" || name.as_encoded_bytes().starts_with(b"LC_") {
@@ -302,7 +296,7 @@ fn isolate_environment(command: &mut std::process::Command) {
         .env_remove("POSIXLY_CORRECT");
 }
 
-/// Upstream binaries looked up by [`find_upstream_binary`], by name.
+/// Results of [`find_upstream_binary`], by binary name.
 static UPSTREAM_BINARIES: Mutex<BTreeMap<String, Option<String>>> = Mutex::new(BTreeMap::new());
 
 /// Returns the XZ Utils version of the binary at `path`, such as `5.8.4`.
@@ -321,13 +315,11 @@ fn xz_utils_version(path: &str) -> Option<String> {
     Some(version.trim().to_string())
 }
 
-/// Finds the upstream XZ Utils binary `name` to compare our behaviour with, if the reference
-/// release [`UPSTREAM_VERSION`] is installed.
+/// Finds the system XZ Utils binary `name` to compare our behaviour with, if it is release
+/// [`UPSTREAM_VERSION`].
 ///
-/// The version of each binary is checked once. If another release is installed, a note
-/// saying that the comparisons with it are skipped is written to the standard error of the
-/// test harness, bypassing the output capture of the tests, so that upgrading the system
-/// XZ Utils skips the comparisons instead of failing them.
+/// Each binary is checked once. Any other release is skipped with a note on the harness's
+/// stderr, so that upgrading the system XZ Utils skips the comparisons instead of failing them.
 pub fn find_upstream_binary(name: &str) -> Option<String> {
     let cached = UPSTREAM_BINARIES
         .lock()
@@ -338,9 +330,8 @@ pub fn find_upstream_binary(name: &str) -> Option<String> {
         return binary;
     }
 
-    // The lock is not held while probing, so that a slow binary doesn't hold up the lookups
-    // of the others. Concurrent first lookups of the same name may probe it twice, which is
-    // harmless; the first result is kept.
+    // Probe without the lock so a slow binary doesn't block lookups of others. Racing first
+    // lookups may probe twice; the first result wins.
     let binary = probe_upstream_binary(name);
     UPSTREAM_BINARIES
         .lock()
@@ -350,8 +341,7 @@ pub fn find_upstream_binary(name: &str) -> Option<String> {
         .clone()
 }
 
-/// Returns the path of the system binary `name` if it is upstream XZ Utils
-/// [`UPSTREAM_VERSION`], for [`find_upstream_binary`].
+/// Returns the path of the system binary `name` if it is XZ Utils [`UPSTREAM_VERSION`].
 fn probe_upstream_binary(name: &str) -> Option<String> {
     let path = find_system_binary(name)?;
     let found = match xz_utils_version(&path) {
@@ -359,7 +349,7 @@ fn probe_upstream_binary(name: &str) -> Option<String> {
         Some(version) => format!("XZ Utils {version}"),
         None => "not XZ Utils".to_string(),
     };
-    // Ignore errors: the note is only informational.
+    // The note is informational; failing to print it doesn't matter.
     let _ = writeln!(
         std::io::stderr(),
         "note: skipping comparisons with {path}: it is {found}, but the reference is XZ Utils \
@@ -387,11 +377,9 @@ pub fn strip_program_names(stderr: &str, programs: &[&str]) -> String {
 
 /// Creates the executable file `path` that runs `script` with `sh`.
 ///
-/// The file is written by a `sh` child process, so that this process never has it open for
-/// writing. A child that another test forks while this process has the file open keeps the
-/// descriptor until it calls `exec`, and running the file meanwhile fails with `ETXTBSY` on
-/// Linux. Only the write end of the pipe to `sh` can leak into such a child, and it is
-/// close-on-exec: that can delay the end of input of `cat`, but never keeps the file open.
+/// A `sh` child writes the file, so this process never holds it open for writing. Otherwise
+/// a child forked concurrently by another test could inherit the descriptor until its `exec`,
+/// and running the script meanwhile would fail with `ETXTBSY` on Linux.
 ///
 /// # Panics
 ///
@@ -413,7 +401,7 @@ pub fn write_script(path: &Path, script: &str) {
     assert!(status.success(), "{}: {status}", path.display());
 }
 
-/// Output from running a binary command
+/// Output of a finished command.
 #[derive(Eq, PartialEq)]
 pub struct Output {
     pub status: ExitStatus,
@@ -422,7 +410,7 @@ pub struct Output {
     pub stderr: String,
 }
 
-/// Compare two command outputs for equality
+/// Checks that two command outputs are identical.
 ///
 /// # Panics
 ///
@@ -434,7 +422,7 @@ pub fn compare_outputs(output_1: &Output, output_2: &Output) {
     assert!(output_1.stderr == output_2.stderr);
 }
 
-/// Shared test fixture utilities to keep filesystem interactions isolated
+/// Temporary directory that the tests create their files in and run binaries against.
 pub struct Fixture {
     root_dir: tempfile::TempDir,
 }
@@ -541,8 +529,7 @@ impl Fixture {
         }
     }
 
-    /// Run the upstream XZ Utils binary `name` with the specified arguments if the reference
-    /// release is installed (see [`find_upstream_binary`])
+    /// Runs the system XZ Utils binary `name` if [`find_upstream_binary`] finds it.
     pub async fn run_upstream(&mut self, name: &str, args: &[&str]) -> Option<Output> {
         find_upstream_binary(name)?;
         Some(self.run(BinaryType::system(name), args).await)
@@ -552,8 +539,7 @@ impl Fixture {
     ///
     /// # Panics
     ///
-    /// Panics if any file cannot be read or if its contents don't match the
-    /// expected bytes.
+    /// Panics if the contents of a file don't match. A missing file counts as empty.
     pub fn assert_files(&self, names: &[&str], contents: &[&[u8]]) {
         for (name, expected_contents) in names.iter().zip(contents) {
             let path = self.root_dir.path().join(name);
@@ -565,6 +551,7 @@ impl Fixture {
         }
     }
 
+    /// Returns the fixture directory.
     pub fn root_dir_path(&self) -> &Path {
         self.root_dir.path()
     }
@@ -587,11 +574,10 @@ impl Fixture {
             .kill_on_drop(true);
         let mut child = command.spawn().unwrap();
 
-        // Write stdin in a separate task while stdout and stderr are being read. A child
-        // that writes output while it is still reading its input (e.g. single-threaded
-        // `xz`) would otherwise block on a full stdout pipe while we block on a full stdin
-        // pipe. The task drops stdin once everything is written, which sends EOF to the
-        // child process. Without stdin bytes, stdin is dropped here right away.
+        // Write stdin from a separate task while the output is read: a child that writes
+        // before it has read all its input (such as single-threaded `xz`) would otherwise
+        // block on a full stdout pipe while we block on a full stdin pipe. Dropping stdin
+        // sends EOF.
         let stdin = child.stdin.take();
         let stdin_len = stdin_bytes.as_ref().map_or(0, Vec::len);
         let stdin_writer = stdin_bytes.zip(stdin).map(|(stdin_bytes, mut stdin)| {
@@ -677,9 +663,8 @@ impl Fixture {
     /// `argv[0]`, the arguments `args` and `stdin` as standard input, in the directory of the
     /// fixture.
     ///
-    /// Like upstream, which installs the other names of `xz` as links to it, our binaries
-    /// select their mode by the name they are invoked with and prefix their messages with
-    /// it, while the C library may take the name of the program from the link.
+    /// Installed tools are often links to one binary, and the C library may take the program
+    /// name from the link rather than from `argv[0]`.
     ///
     /// # Panics
     ///
@@ -741,12 +726,10 @@ impl Fixture {
         }
     }
 
-    /// Run our binary `name` with raw stdin bytes and, when the upstream XZ Utils binary of
-    /// the same name is installed in the reference release (see [`find_upstream_binary`]),
-    /// run it the same way and check that both behave identically.
+    /// Runs our binary `name` and, if [`find_upstream_binary`] finds the system one, runs it
+    /// too and checks that both behave identically. Returns the output of our binary.
     ///
-    /// Diagnostics are compared without the program name that prefixes each line, since it
-    /// depends on how the binary was invoked. Returns the output of our binary.
+    /// Diagnostics are compared without the program-name prefix, which depends on the path.
     ///
     /// # Panics
     ///
@@ -818,8 +801,8 @@ impl Fixture {
     /// Runs our binary `name` with `argv0` as `argv[0]`, the arguments `args`, the environment
     /// variables `env_vars` added and empty standard input.
     ///
-    /// The wrappers prefix the messages of their shell commands with `argv[0]` as it is
-    /// given, like `$0` of the upstream scripts, which is the path of the script.
+    /// The wrappers prefix messages with `argv[0]` as given, like `$0` in the original
+    /// scripts.
     ///
     /// # Panics
     ///
@@ -869,9 +852,8 @@ impl Fixture {
     }
 }
 
-// Test that the commands of the binaries run without the options of the user for xz and
-// `POSIXLY_CORRECT`, whether or not they are set in the environment of the tests, while a test
-// may still set them.
+/// Checks that commands drop the user's xz options and `POSIXLY_CORRECT`, but a test may still
+/// set them.
 #[test]
 fn command_removes_options_of_user() {
     const NAMES: [&str; 3] = ["XZ_DEFAULTS", "XZ_OPT", "POSIXLY_CORRECT"];
@@ -891,8 +873,7 @@ fn command_removes_options_of_user() {
     );
 }
 
-// Test that the script written by `write_script` can be run at once by its path, with the
-// arguments given to it.
+/// Checks that a script from `write_script` is executable right away and gets its arguments.
 #[cfg(unix)]
 #[test]
 fn written_script_runs() {

@@ -37,15 +37,16 @@ pub async fn bad_files_fixture() -> (Fixture, Vec<u8>) {
 ///
 /// # Panics
 ///
-/// Panics if `dir` cannot be in `PATH`.
+/// Panics if `dir` contains a path separator or `PATH` is not valid UTF-8.
 pub fn path_with_first(dir: &Path) -> String {
     let path = std::env::var_os("PATH").unwrap_or_default();
     let dirs = std::iter::once(dir.to_path_buf()).chain(std::env::split_paths(&path));
     std::env::join_paths(dirs).unwrap().into_string().unwrap()
 }
 
-/// Returns the directory of our `xz`, which `xzless` runs by its name if it comes first in
-/// `PATH`, so that it prefixes its messages with `xz` like the `xz` that upstream runs.
+/// Returns the directory of our `xz`.
+///
+/// With it first in `PATH`, `xzless` runs our `xz` by name, so its messages start with `xz:`.
 ///
 /// # Panics
 ///
