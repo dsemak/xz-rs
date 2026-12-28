@@ -6,7 +6,6 @@ use std::process::{ExitStatus, Stdio};
 use std::sync::{Mutex, PoisonError};
 
 use tokio::io::AsyncWriteExt;
-use tokio::sync::oneshot;
 
 mod data;
 mod pager;
@@ -567,13 +566,13 @@ impl Fixture {
         self.root_dir.path()
     }
 
-    async fn run_until_killed(
+    /// Runs a binary to completion, feeding it `stdin_bytes` and collecting its output.
+    async fn run_process(
         &mut self,
         binary_type: &BinaryType,
         args: &[&str],
         env_vars: &[(&str, &str)],
         stdin_bytes: Option<Vec<u8>>,
-        kill_receiver: oneshot::Receiver<()>,
     ) -> Output {
         let mut command = tokio::process::Command::from(binary_type.command());
         command
@@ -596,56 +595,27 @@ impl Fixture {
             tokio::spawn(async move { stdin.write_all(&stdin_bytes).await })
         });
 
-        // Use wait_with_output directly to avoid deadlock with large outputs.
-        // The pipe buffers can fill up if we wait() before reading stdout/stderr.
-        let wait_output = child.wait_with_output();
-
-        tokio::select! {
-            raw_output = wait_output => {
-                let raw_output = raw_output.unwrap();
-                if let Some(stdin_writer) = stdin_writer {
-                    // The child has exited, so a writer that is still running can only be
-                    // blocked on a pipe kept open by a process that never reads it.
-                    if !stdin_writer.is_finished() {
-                        stdin_writer.abort();
-                    }
-                    match stdin_writer.await {
-                        // Some commands intentionally exit early (e.g. rejecting stdin).
-                        // In such cases, the child may close its stdin before we finish
-                        // writing.
-                        Ok(Err(err)) if err.kind() == std::io::ErrorKind::BrokenPipe => {}
-                        Ok(Err(err)) => {
-                            panic!("failed write to stdin ({stdin_len} bytes): {err}")
-                        }
-                        Ok(Ok(())) => {}
-                        Err(err) if err.is_cancelled() => {}
-                        Err(err) => panic!("stdin writer task failed: {err}"),
-                    }
-                }
-                Output {
-                    status: raw_output.status,
-                    stdout_raw: raw_output.stdout.clone(),
-                    stdout: String::from_utf8_lossy(&raw_output.stdout).into_owned(),
-                    stderr: String::from_utf8_lossy(&raw_output.stderr).into_owned(),
-                }
+        let raw_output = child.wait_with_output().await.unwrap();
+        if let Some(stdin_writer) = stdin_writer {
+            // The child has exited, so a writer that is still running can only be blocked
+            // on a pipe kept open by some other process that never reads it.
+            if !stdin_writer.is_finished() {
+                stdin_writer.abort();
             }
-            msg = kill_receiver => {
-                if let Some(stdin_writer) = stdin_writer {
-                    stdin_writer.abort();
-                }
-                if msg.is_ok() {
-                    // The test framework requested a kill, but we can't easily
-                    // kill here since we've already started wait_with_output.
-                    // This branch shouldn't normally be reached in practice.
-                }
-                // Return a dummy output for the kill case
-                Output {
-                    status: std::process::ExitStatus::default(),
-                    stdout_raw: Vec::new(),
-                    stdout: String::new(),
-                    stderr: String::new(),
-                }
+            match stdin_writer.await {
+                // The child may exit without reading all its input.
+                Ok(Err(err)) if err.kind() == std::io::ErrorKind::BrokenPipe => {}
+                Ok(Err(err)) => panic!("failed write to stdin ({stdin_len} bytes): {err}"),
+                Ok(Ok(())) => {}
+                Err(err) if err.is_cancelled() => {}
+                Err(err) => panic!("stdin writer task failed: {err}"),
             }
+        }
+        Output {
+            status: raw_output.status,
+            stdout: String::from_utf8_lossy(&raw_output.stdout).into_owned(),
+            stdout_raw: raw_output.stdout,
+            stderr: String::from_utf8_lossy(&raw_output.stderr).into_owned(),
         }
     }
 
@@ -669,12 +639,7 @@ impl Fixture {
             converted_args
         });
 
-        let (kill_sender, kill_receiver) = oneshot::channel();
-        let output = self
-            .run_until_killed(&binary_type, args, &[], stdin_bytes, kill_receiver)
-            .await;
-        drop(kill_sender);
-        output
+        self.run_process(&binary_type, args, &[], stdin_bytes).await
     }
 
     /// Run a binary with raw stdin bytes.
@@ -689,12 +654,8 @@ impl Fixture {
         args: &[&str],
         stdin: &[u8],
     ) -> Output {
-        let (kill_sender, kill_receiver) = oneshot::channel();
-        let output = self
-            .run_until_killed(&binary_type, args, &[], Some(stdin.to_vec()), kill_receiver)
-            .await;
-        drop(kill_sender);
-        output
+        self.run_process(&binary_type, args, &[], Some(stdin.to_vec()))
+            .await
     }
 
     /// Run a binary with raw stdin bytes and environment variables.
@@ -705,18 +666,8 @@ impl Fixture {
         stdin: &[u8],
         env_vars: &[(&str, &str)],
     ) -> Output {
-        let (kill_sender, kill_receiver) = oneshot::channel();
-        let output = self
-            .run_until_killed(
-                &binary_type,
-                args,
-                env_vars,
-                Some(stdin.to_vec()),
-                kill_receiver,
-            )
-            .await;
-        drop(kill_sender);
-        output
+        self.run_process(&binary_type, args, env_vars, Some(stdin.to_vec()))
+            .await
     }
 
     /// Runs `binary` through a new link of kind `kind` named `link`, with `argv0` as
@@ -911,12 +862,7 @@ impl Fixture {
         args: &[&str],
         env_vars: &[(&str, &str)],
     ) -> Output {
-        let (kill_sender, kill_receiver) = oneshot::channel();
-        let output = self
-            .run_until_killed(&binary_type, args, env_vars, None, kill_receiver)
-            .await;
-        drop(kill_sender);
-        output
+        self.run_process(&binary_type, args, env_vars, None).await
     }
 }
 
