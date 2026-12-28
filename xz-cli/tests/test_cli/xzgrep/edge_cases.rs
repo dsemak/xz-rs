@@ -1,5 +1,6 @@
 use crate::add_test;
 use crate::common::Fixture;
+use crate::MB;
 
 use super::sample_fixture;
 
@@ -95,6 +96,27 @@ add_test!(decompression_errors_are_reported_per_file, async {
         .run_cargo_like_upstream("xzgrep", &["-q", "two", &missing, &xz], b"")
         .await;
     assert_eq!(out.status.code(), Some(2));
+});
+
+// grep may exit before reading all of the decompressed data; the broken pipe that `xz` then
+// hits is not an error.
+add_test!(early_exit_of_grep_is_not_an_error, async {
+    let mut data = b"two\n".to_vec();
+    data.resize(4 * MB, b'\n');
+    let mut fixture = Fixture::with_file("big", &data);
+    let big = fixture.path("big");
+    let out = fixture.run_cargo("xz", &["-k", &big]).await;
+    assert!(out.status.success(), "{}", out.stderr);
+    let xz = fixture.compressed_path("big");
+
+    for (option, stdout) in [("-q", ""), ("-l", &format!("{xz}\n")), ("-m1", "two\n")] {
+        let out = fixture
+            .run_cargo_like_upstream("xzgrep", &[option, "two", &xz], b"")
+            .await;
+        assert_eq!(out.status.code(), Some(0), "{option}: {}", out.stderr);
+        assert_eq!(out.stdout, stdout, "{option}");
+        assert!(out.stderr.is_empty(), "{option}: {}", out.stderr);
+    }
 });
 
 // An empty file name is skipped with an error instead of meaning standard input, and the

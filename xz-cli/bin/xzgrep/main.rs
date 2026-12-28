@@ -4,7 +4,7 @@
 
 use std::env;
 use std::ffi::{OsStr, OsString};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{self, Child, ChildStdout, Command, Stdio};
 
@@ -272,7 +272,6 @@ fn search_file(
         .arg("--")
         .arg(file)
         .stdin(Stdio::inherit())
-        .stdout(Stdio::piped())
         .stderr(Stdio::inherit());
     prepare_child(&mut decompressor);
 
@@ -328,6 +327,9 @@ fn write_file_name(program_path: &OsStr, file: &Path) -> i32 {
 /// If `prefix` is given, the output of `grep` is copied to stdout with `prefix` before each
 /// line (see [`OutputMode::Prefixed`]). Otherwise `grep` writes to stdout itself.
 ///
+/// Without `SIGPIPE`, what `grep` leaves unread is read here, since a broken pipe would look
+/// like a decompression error.
+///
 /// Returns the exit status of `grep` (or of copying its output, if larger) and the outcome of
 /// decompression.
 fn run_pipeline(
@@ -336,13 +338,23 @@ fn run_pipeline(
     mut decompressor: Command,
     prefix: Option<&[u8]>,
 ) -> (i32, DecompressorStatus) {
-    let mut decompressor = spawn(program_path, &mut decompressor).ok();
+    let (reader, writer) = match io::pipe() {
+        Ok(pipe) => pipe,
+        Err(err) => return (report_error(program_path, err), DecompressorStatus::Failed),
+    };
+    #[cfg(not(unix))]
+    let mut unread = match reader.try_clone() {
+        Ok(unread) => unread,
+        Err(err) => return (report_error(program_path, err), DecompressorStatus::Failed),
+    };
 
-    let grep_input = decompressor
-        .as_mut()
-        .and_then(|child| child.stdout.take())
-        .map_or_else(Stdio::null, Stdio::from);
-    grep.stdin(grep_input);
+    decompressor.stdout(writer);
+    let decompressor_child = spawn(program_path, &mut decompressor).ok();
+    // Drop our copy of the pipe's write end so grep sees the end of the data, which is empty
+    // if the decompressor can't run.
+    drop(decompressor);
+
+    grep.stdin(reader);
     grep.stdout(if prefix.is_some() {
         Stdio::piped()
     } else {
@@ -370,7 +382,13 @@ fn run_pipeline(
         Err(status) => status,
     };
 
-    let decompressor_status = match decompressor {
+    // If reading fails, the decompressor fails to write and reports that itself.
+    #[cfg(not(unix))]
+    let _ = io::copy(&mut unread, &mut io::sink());
+    #[cfg(not(unix))]
+    drop(unread);
+
+    let decompressor_status = match decompressor_child {
         Some(mut child) => match wait(program_path, &mut child) {
             0 => DecompressorStatus::Success,
             status if is_sigpipe_status(status) => DecompressorStatus::Success,
@@ -442,15 +460,18 @@ fn spawn(program_path: &OsStr, command: &mut Command) -> Result<Child, i32> {
 fn wait(program_path: &OsStr, child: &mut Child) -> i32 {
     match child.wait() {
         Ok(status) => shell_exit_status(status).unwrap_or(2),
-        Err(err) => {
-            eprintln!(
-                "{}: {}",
-                program_path.to_string_lossy(),
-                IoErrorNoCode::new(err)
-            );
-            2
-        }
+        Err(err) => report_error(program_path, err),
     }
+}
+
+/// Reports `err` and returns exit status `2`.
+fn report_error(program_path: &OsStr, err: io::Error) -> i32 {
+    eprintln!(
+        "{}: {}",
+        program_path.to_string_lossy(),
+        IoErrorNoCode::new(err)
+    );
+    2
 }
 
 /// Returns `true` if `grep` supports `-H --label` (GNU and the BSDs) to name stdin.
