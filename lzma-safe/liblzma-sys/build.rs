@@ -1,7 +1,7 @@
 //! Build script for liblzma-sys
 //!
-//! This build script handles both system and vendored builds of liblzma,
-//! with security checks for known vulnerabilities and support for patches.
+//! Links a system liblzma found by pkg-config or builds the vendored one,
+//! rejecting versions with known vulnerabilities and applying local patches.
 
 use std::env;
 use std::ffi::OsStr;
@@ -15,13 +15,10 @@ mod config;
 
 use config::{Target, Threading};
 
-/// Feature macros required for liblzma functionality
+/// Feature macros that configure would otherwise define
 ///
-/// These macros ensure that the corresponding source files expose
-/// the functionality required by the safe wrapper (easy presets, filters,
-/// integrity checks, etc.). Without them the build would succeed but calls
-/// like `lzma_easy_encoder` would report `LZMA_OPTIONS_ERROR` because the
-/// encoder paths remain disabled.
+/// Without them the build succeeds, but the coders, filters and checks stay
+/// disabled and e.g. `lzma_easy_encoder` fails with `LZMA_OPTIONS_ERROR`.
 const LIBLZMA_FEATURE_MACROS: &[&str] = &[
     // Integrity checks
     "HAVE_CHECK_CRC32",
@@ -171,8 +168,7 @@ impl Version {
         Ok(Version::new(major, minor, patch, stability))
     }
 
-    /// Convert to a numeric ordinal for comparison
-    /// Format: MMMMMMMMNNNNPPPS where M=major, N=minor, P=patch, S=stability
+    /// Numeric ordinal for comparison, packed like `LZMA_VERSION`
     fn ordinal(self) -> u32 {
         self.major * 10_000_000 + self.minor * 10_000 + self.patch * 10 + self.stability.ordinal()
     }
@@ -242,7 +238,6 @@ const VULNERABLE_COMMITS: &[VulnerableCommit] = &[
 ];
 
 fn main() {
-    // Set up cargo rebuild triggers
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=lzma.h");
     println!("cargo:rerun-if-env-changed=LIBLZMA_SYS_ALLOW_UNSAFE");
@@ -274,7 +269,7 @@ fn run() -> Result<(), String> {
 
     let patches = PatchSet::discover(&manifest_dir.join("patches"))?;
 
-    // Try system liblzma first, unless patches are present or forced local build
+    // Patches can only be applied to the vendored sources.
     let system = if !patches.is_empty() {
         println!("cargo:warning=patches detected; forcing vendored liblzma build");
         None
@@ -302,7 +297,6 @@ fn run() -> Result<(), String> {
         }
     };
 
-    // Generate bindings if the feature is enabled
     #[cfg(feature = "bindgen")]
     generate_bindings(&out_dir, &include_paths, use_system_headers);
 
@@ -325,7 +319,6 @@ fn try_system_liblzma(allow_unsafe: bool) -> Result<Option<SystemLibrary>, Strin
         }
     };
 
-    // Verify the system library version is safe
     match library.version.as_str() {
         version_str if !version_str.is_empty() => {
             let version = Version::parse(version_str)?;
@@ -339,7 +332,6 @@ fn try_system_liblzma(allow_unsafe: bool) -> Result<Option<SystemLibrary>, Strin
         }
     }
 
-    // Export include paths for cargo
     for path in &library.include_paths {
         println!("cargo:include={}", path.display());
     }
@@ -394,7 +386,6 @@ fn prepare_vendored_sources(
         staged_dir
     };
 
-    // Read and validate version information
     let version_info = read_vendored_version(&xz_root, &vendored_dir)?;
     ensure_version_safe(&version_info.version, allow_unsafe, "vendored liblzma")?;
     ensure_commit_safe(version_info.git_commit.as_deref(), allow_unsafe)?;
@@ -452,7 +443,6 @@ fn get_sizeof_size_t() -> String {
 
 /// Configure `cc::Build` with feature macros and basic settings
 fn configure_build_features(build: &mut cc::Build) {
-    // Enable encoder/decoder support since we bypass liblzma's configure step
     for flag in LIBLZMA_FEATURE_MACROS {
         build.define(flag, "1");
     }
@@ -506,9 +496,8 @@ fn configure_target_specific(build: &mut cc::Build, target: &Target) {
 
 /// Select how tuklib detects the amount of RAM and the number of CPU cores
 ///
-/// Upstream's configure and CMake scripts probe for these methods. Without
-/// any `TUKLIB_PHYSMEM_*` / `TUKLIB_CPUCORES_*` macro, `lzma_physmem()` and
-/// `lzma_cputhreads()` silently return 0.
+/// Without a `TUKLIB_PHYSMEM_*` / `TUKLIB_CPUCORES_*` macro, `lzma_physmem()`
+/// and `lzma_cputhreads()` silently return 0.
 fn configure_hardware_detection(build: &mut cc::Build, target: &Target) {
     let physmem = target.physmem_method();
     let cpucores = target.cpucores_method();
@@ -521,7 +510,7 @@ fn configure_hardware_detection(build: &mut cc::Build, target: &Target) {
         build.define("HAVE_SYS_PARAM_H", "1");
     }
 
-    // Keep tuklib symbols out of the global namespace, like upstream does.
+    // Keep tuklib symbols out of the global namespace.
     build.define("TUKLIB_SYMBOL_PREFIX", "lzma_");
 }
 
@@ -875,7 +864,7 @@ impl PatchSet {
             }
         }
 
-        // Sort patches to ensure consistent application order
+        // Patches are applied in file name order.
         files.sort();
         Ok(PatchSet { files })
     }
@@ -888,10 +877,10 @@ impl PatchSet {
     /// Apply all patches in order to the XZ Utils tree at `xz_dir`
     ///
     /// The tree is expected to be a pristine copy of the checkout's `src/`
-    /// directory, so patches may only modify files below it. The `--forward` only serves
-    /// to make `patch` fail instead of prompting when a patch looks reversed
-    /// or already applied. Patch paths are absolute because `-d` changes the
-    /// working directory before `-i` is resolved.
+    /// directory, so patches may only modify files below it. `--forward` makes
+    /// `patch` fail instead of prompting when a patch looks reversed or already
+    /// applied. Patch paths are absolute because `-d` changes the working
+    /// directory before `-i` is resolved.
     fn apply(&self, xz_dir: &Path) -> Result<(), String> {
         for patch in &self.files {
             println!("cargo:warning=applying patch {}", patch.display());
@@ -942,8 +931,8 @@ fn collect_liblzma_sources(base: &Path, threading: Threading) -> Result<Vec<Path
                 | "crc32_small.c"
                 | "crc64_small.c"
         );
-        // The multithreaded coders and their output queue need mythread
-        // primitives, so upstream only builds them when threading is enabled.
+        // The multithreaded coders and their output queue need the mythread
+        // primitives, so they are built only with threading.
         let needs_threads = name.ends_with("_mt.c") || name == "outqueue.c";
         let unsupported = needs_threads && threading == Threading::None;
         !excluded && !unsupported
@@ -1033,12 +1022,10 @@ fn generate_bindings(out_dir: &Path, include_paths: &[String], use_system_header
         // from C comments that contain text interpreted as Rust code
         .generate_comments(false);
 
-    // Add system header flag if using pkg-config
     if use_system_headers {
         builder = builder.clang_arg("-DPKG_CONFIG");
     }
 
-    // Add include paths
     for path in include_paths {
         builder = builder.clang_arg(format!("-I{path}"));
     }

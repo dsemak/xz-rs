@@ -1,7 +1,7 @@
 //! Target-specific configuration chosen by the build script
 //!
 //! Only the host target is actually compiled, so the choices for other
-//! targets are checked here against what upstream's build scripts select.
+//! targets are checked here against what XZ Utils' build scripts select.
 
 use std::ffi::OsStr;
 
@@ -43,6 +43,7 @@ fn emscripten() -> Target {
     target("emscripten", "unknown", "wasm32", "unix,wasm")
 }
 
+/// Test that an unset, empty or `0` switch is off.
 #[test]
 fn flag_is_off_when_unset_empty_or_zero() {
     assert!(!config::flag_enabled(None));
@@ -50,6 +51,7 @@ fn flag_is_off_when_unset_empty_or_zero() {
     assert!(!config::flag_enabled(Some(OsStr::new("0"))));
 }
 
+/// Test that any other switch value is on.
 #[test]
 fn flag_is_on_for_other_values() {
     for value in ["1", "yes", "00", "true"] {
@@ -57,6 +59,7 @@ fn flag_is_on_for_other_values() {
     }
 }
 
+/// Test that Windows, including MinGW, uses native threads and no libpthread.
 #[test]
 fn windows_uses_native_threads_without_libpthread() {
     let windows = windows();
@@ -70,6 +73,7 @@ fn windows_uses_native_threads_without_libpthread() {
     assert_eq!(mingw.threading(), Threading::Vista);
 }
 
+/// Test that Unix targets use POSIX threads.
 #[test]
 fn unix_uses_posix_threads() {
     for unix in [
@@ -82,6 +86,7 @@ fn unix_uses_posix_threads() {
     }
 }
 
+/// Test that Android, whose libc has the pthread API, doesn't link libpthread.
 #[test]
 fn android_does_not_link_libpthread() {
     let android = android();
@@ -89,6 +94,7 @@ fn android_does_not_link_libpthread() {
     assert!(!android.links_libpthread());
 }
 
+/// Test that Emscripten gets threads only with atomics.
 #[test]
 fn emscripten_needs_atomics_for_threads() {
     let plain = emscripten();
@@ -102,6 +108,7 @@ fn emscripten_needs_atomics_for_threads() {
     assert_eq!(atomics.threading(), Threading::Posix);
 }
 
+/// Test that targets with neither Unix nor Windows family have no threads.
 #[test]
 fn targets_without_an_os_family_have_no_threads() {
     let wasi = target("wasi", "unknown", "wasm32", "wasm");
@@ -111,6 +118,7 @@ fn targets_without_an_os_family_have_no_threads() {
     assert_eq!(bare.threading(), Threading::None);
 }
 
+/// Test that systems with `pthread_condattr_setclock()` use it with POSIX threads.
 #[test]
 fn clocks_use_condattr_setclock_with_posix_threads() {
     let all: &[&str] = &[
@@ -145,6 +153,7 @@ fn clocks_use_condattr_setclock_with_posix_threads() {
     assert_eq!(atomics.clock_macros(), all);
 }
 
+/// Test that the other systems with `clock_gettime()` don't get `HAVE_PTHREAD_CONDATTR_SETCLOCK`.
 #[test]
 fn clocks_have_no_condattr_setclock_elsewhere() {
     let clock_gettime: &[&str] = &["HAVE_CLOCK_GETTIME", "HAVE_CLOCK_MONOTONIC"];
@@ -160,6 +169,7 @@ fn clocks_have_no_condattr_setclock_elsewhere() {
     }
 }
 
+/// Test that Windows and unknown systems get no clock macros.
 #[test]
 fn clocks_have_no_macro_on_windows_or_unknown_systems() {
     assert!(windows().clock_macros().is_empty());
@@ -168,6 +178,7 @@ fn clocks_have_no_macro_on_windows_or_unknown_systems() {
         .is_empty());
 }
 
+/// Test that RAM is detected with `sysconf()` where it exists.
 #[test]
 fn physmem_uses_sysconf_where_available() {
     for os in [
@@ -194,12 +205,14 @@ fn physmem_uses_sysconf_where_available() {
     assert_eq!(macos().physmem_method(), Some("TUKLIB_PHYSMEM_SYSCONF"));
 }
 
+/// Test that AIX uses its own RAM detection.
 #[test]
 fn physmem_on_aix_uses_its_own_method() {
     let aix = target("aix", "ibm", "powerpc64", "unix");
     assert_eq!(aix.physmem_method(), Some("TUKLIB_PHYSMEM_AIX"));
 }
 
+/// Test that no RAM detection macro is set where tuklib handles the OS or no method exists.
 #[test]
 fn physmem_has_no_method_where_tuklib_detects_the_os_or_none_exists() {
     // Windows, Cygwin and QNX are detected by tuklib itself; Redox and
@@ -215,6 +228,7 @@ fn physmem_has_no_method_where_tuklib_detects_the_os_or_none_exists() {
     }
 }
 
+/// Test that CPU cores are detected in the order the configure script probes them.
 #[test]
 fn cpucores_follows_upstream_preference() {
     assert_eq!(
@@ -252,6 +266,7 @@ fn cpucores_follows_upstream_preference() {
     }
 }
 
+/// Test that no CPU core detection macro is set where tuklib handles the OS or no method exists.
 #[test]
 fn cpucores_has_no_method_where_tuklib_detects_the_os_or_none_exists() {
     for candidate in [
@@ -263,6 +278,7 @@ fn cpucores_has_no_method_where_tuklib_detects_the_os_or_none_exists() {
     }
 }
 
+/// Test the run-time ARM64 CRC32 detection selected for each OS.
 #[test]
 fn arm64_crc32_detection_matches_upstream_probes() {
     let getauxval: &[&str] = &["HAVE_GETAUXVAL", "HAVE_HWCAP_CRC32"];

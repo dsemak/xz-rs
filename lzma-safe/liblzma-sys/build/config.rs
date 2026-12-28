@@ -1,13 +1,10 @@
 //! Target-specific configuration of the vendored liblzma build
 //!
-//! XZ Utils' configure and CMake scripts probe the build host for threading
-//! support, for the clock functions and for the methods used to detect RAM,
-//! CPU cores and CPU features. The vendored build has no configure step, so
-//! this module picks the same settings from the target description Cargo
-//! provides.
-//!
-//! The selection logic does not read the environment itself, so it can be
-//! tested for targets other than the host (see `tests/build_config.rs`).
+//! XZ Utils' configure and CMake scripts probe for threading, clock functions
+//! and the methods to detect RAM, CPU cores and CPU features. The vendored
+//! build has no configure step, so this module derives the same settings from
+//! Cargo's target description. It doesn't read the environment itself, so it
+//! can be tested for other targets (see `tests/build_config.rs`).
 
 use std::env;
 use std::ffi::OsStr;
@@ -81,10 +78,9 @@ impl Target {
 
     /// Select the threading implementation
     ///
-    /// Like upstream's CMake build, native Windows threads are preferred
-    /// over POSIX threads when both could be available. Emscripten only
-    /// supports threads when atomics (and thus shared memory) are enabled;
-    /// objects built with `-pthread` cannot be linked otherwise.
+    /// Native Windows threads are preferred over POSIX threads, as in the
+    /// CMake build. Emscripten supports threads only with atomics (shared
+    /// memory); objects built with `-pthread` can't be linked otherwise.
     pub fn threading(&self) -> Threading {
         if self.has_family("windows") {
             Threading::Vista
@@ -106,23 +102,18 @@ impl Target {
 
     /// Select the macros that describe the clocks available to liblzma
     ///
-    /// Upstream checks for `clock_gettime()` and `CLOCK_MONOTONIC` on every
-    /// target, and for `pthread_condattr_setclock()` when POSIX threads are
-    /// used. With all three, the condition variables of the multithreaded
-    /// coders time out by the monotonic clock, so changing the system time
-    /// does not affect them. With only the first two, `CLOCK_REALTIME` is
-    /// used, as on Apple's systems. `HAVE_CLOCK_GETTIME` also adds a clock
-    /// ID to every condition variable, which changes the memory usage that
-    /// the multithreaded encoder reports. Windows needs no macro because
-    /// its native threads do not use them.
+    /// With `clock_gettime()`, `CLOCK_MONOTONIC` and, for POSIX threads,
+    /// `pthread_condattr_setclock()`, the condition variables of the
+    /// multithreaded coders time out by the monotonic clock; with only the
+    /// first two they use `CLOCK_REALTIME`, as on Apple's systems.
+    /// `HAVE_CLOCK_GETTIME` also adds a clock ID to every condition variable,
+    /// which changes the encoder's reported memory usage. Windows threads need
+    /// none of these.
     ///
-    /// The lists follow the C libraries' declarations and the clock that
-    /// Rust's standard library selects for its own condition variables.
-    /// Android relies on the minimum API level of Rust's supported NDK
-    /// being at least 21, where bionic introduced
-    /// `pthread_condattr_setclock()`. L4Re and Redox stay on
-    /// `CLOCK_REALTIME`, as in the standard library, until their support is
-    /// confirmed.
+    /// The lists follow the C libraries and the clock Rust's standard library
+    /// uses for its own condition variables. Android assumes API level 21+
+    /// (Rust's minimum), where `pthread_condattr_setclock()` appeared. L4Re
+    /// and Redox stay on `CLOCK_REALTIME`, as in the standard library.
     pub fn clock_macros(&self) -> &'static [&'static str] {
         const CLOCK_GETTIME: &[&str] = &["HAVE_CLOCK_GETTIME", "HAVE_CLOCK_MONOTONIC"];
         const CONDATTR_SETCLOCK: &[&str] = &[
@@ -161,10 +152,9 @@ impl Target {
 
     /// Select how tuklib detects the amount of RAM (`TUKLIB_PHYSMEM_*`)
     ///
-    /// Upstream tries the AIX method first and then `sysconf()`, which every
-    /// listed system provides. Windows, Cygwin and QNX need no macro because
-    /// tuklib detects them itself. Other targets get no macro and keep
-    /// reporting 0, as an upstream build without a detected method would.
+    /// The AIX method is tried first, then `sysconf()`, which every listed
+    /// system provides. tuklib handles Windows, Cygwin and QNX itself. Other
+    /// targets report 0, as a configure build without a detected method does.
     pub fn physmem_method(&self) -> Option<&'static str> {
         if self.os == "aix" {
             return Some("TUKLIB_PHYSMEM_AIX");
@@ -189,11 +179,10 @@ impl Target {
 
     /// Select how tuklib detects the number of CPU cores (`TUKLIB_CPUCORES_*`)
     ///
-    /// The order matches upstream's probes: `sched_getaffinity()` honours
-    /// CPU affinity masks, FreeBSD's cpuset is preferred over its
-    /// `sysctl()`, `sysctl()` is used on Apple and the remaining BSDs, and
-    /// `sysconf()` everywhere else it is known to exist. Windows and Cygwin
-    /// need no macro because tuklib detects them itself.
+    /// The order matches the configure probes: `sched_getaffinity()` (honours
+    /// affinity masks), FreeBSD's cpuset, `sysctl()` on Apple and the other
+    /// BSDs, and `sysconf()` elsewhere it is known to exist. tuklib handles
+    /// Windows and Cygwin itself.
     pub fn cpucores_method(&self) -> Option<&'static str> {
         if matches!(self.os.as_str(), "linux" | "android") {
             Some("TUKLIB_CPUCORES_SCHED_GETAFFINITY")
@@ -224,14 +213,11 @@ impl Target {
     /// support
     ///
     /// Without them only the generic CRC code is built, unless the compiler
-    /// already assumes the instructions (`__ARM_FEATURE_CRC32`). Since XZ
-    /// Utils 5.8.2, `getauxval()` is only used if `<sys/auxv.h>` also
-    /// declares `HWCAP_CRC32`, which glibc 2.24+, musl and Bionic do. Older
-    /// releases used `HWCAP_CRC32` under `HAVE_GETAUXVAL` alone, so they
-    /// needed the same declaration.
-    /// Windows is handled by liblzma itself. OpenBSD gained `elf_aux_info()`
-    /// only in 7.6, so it is left without detection to keep older releases
-    /// building.
+    /// already assumes the instructions (`__ARM_FEATURE_CRC32`).
+    /// `getauxval()` is used only if `<sys/auxv.h>` declares `HWCAP_CRC32`,
+    /// which glibc 2.24+, musl and Bionic do. liblzma handles Windows itself.
+    /// OpenBSD got `elf_aux_info()` only in 7.6, so it is left without
+    /// detection to keep older releases building.
     pub fn arm64_crc32_detection(&self) -> &'static [&'static str] {
         if matches!(self.os.as_str(), "linux" | "android") {
             &["HAVE_GETAUXVAL", "HAVE_HWCAP_CRC32"]
