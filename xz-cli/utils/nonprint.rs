@@ -1,27 +1,20 @@
-//! Masking of non-printable characters in messages, like upstream's `tuklib_mask_nonprint()`.
+//! Masking of non-printable characters in messages with `?`.
 //!
-//! Like upstream, which decodes the text with `mbrtowc()` and asks `iswprint()` whether each
-//! character is printable, what is masked depends on the character set of the locale
-//! (`LC_CTYPE`), which [`init_locale`] selects from the environment:
+//! What counts as printable depends on the locale's character set (`LC_CTYPE`), selected by
+//! [`init_locale`]:
 //!
-//! - In a UTF-8 locale, each non-printable character is masked, and so is each byte of an
-//!   invalid UTF-8 sequence, except that an incomplete sequence at the end is masked as one
-//!   character.
-//! - In the C and POSIX locales, whose character set is ASCII, each byte that isn't a
-//!   printable ASCII character is masked, so that every byte of a multibyte character is.
-//! - In the other, rare character sets, such as ISO-8859-1, every byte above 0x7F is masked
-//!   too, like in the C locale. Upstream prints the bytes that are printable characters in
-//!   such a character set as they are, so that it prints the UTF-8 bytes C3 A9 as C3 and `?`
-//!   in ISO-8859-1. This is deliberately not reproduced, so that the messages stay valid
-//!   UTF-8.
+//! - UTF-8: non-printable characters (per `iswprint()`) are masked, as is each byte of an
+//!   invalid sequence; an incomplete sequence at the end counts as one character.
+//! - C/POSIX (ASCII): every byte that isn't printable ASCII is masked.
+//! - Other character sets (e.g. ISO-8859-1): treated like ASCII. XZ Utils would print bytes
+//!   printable in that charset as is, which can break UTF-8 output; we deliberately don't.
 //!
-//! On Windows, where names are WTF-8, the three bytes of an unpaired surrogate are masked
-//! each, and control characters are those that aren't printable.
+//! On Windows, names are WTF-8: each byte of an unpaired surrogate is masked, and control
+//! characters are the non-printable ones.
 //!
-//! Like upstream, the program and the option names in the messages aren't masked. The
-//! values of the options are, but they are text, which can't hold the bytes of an argument
-//! that aren't valid UTF-8. [`arg_text`] keeps those bytes in the text of an argument for
-//! [`mask_arg`].
+//! Program and option names aren't masked; option values are. Since values are `str`,
+//! [`arg_text`] encodes non-UTF-8 argument bytes so [`mask_arg`] can mask the original
+//! bytes.
 
 use std::borrow::Cow;
 use std::ffi::OsStr;
@@ -29,7 +22,7 @@ use std::sync::OnceLock;
 
 use crate::utils::numeric::init_numeric_locale;
 
-/// Character set of the locale, which decides which characters are printable.
+/// Locale character set, which decides what is printable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Charset {
     /// ASCII, the character set of the C and POSIX locales
@@ -41,24 +34,19 @@ enum Charset {
 /// Character set of the locale selected by [`init_locale`].
 static CHARSET: OnceLock<Charset> = OnceLock::new();
 
-/// First of the characters that stand for the bytes 0 to 255 in the text that [`arg_text`]
-/// returns: the last 256 code points of the Supplementary Private Use Area-B.
+/// First of the 256 characters that encode raw bytes in [`arg_text`] output: the last 256
+/// code points of Supplementary Private Use Area-B.
 const BYTE_CHARS: u32 = 0x10_FF00;
 
-/// Selects the locale for classifying characters and for formatting numbers from the
-/// environment (`LC_ALL`, `LC_CTYPE`, `LC_NUMERIC` and `LANG`), like upstream
-/// `setlocale(LC_ALL, "")` does for masking non-printable characters in messages and for
-/// formatting numbers (see [`crate::utils::numeric`]). Without it, the C locale is used.
+/// Selects the character classification and numeric locales from the environment
+/// (`LC_ALL`, `LC_CTYPE`, `LC_NUMERIC`, `LANG`). Without this call the C locale is used.
 ///
-/// The other categories of the locale are kept, since the messages aren't translated. Like
-/// with upstream, whose `setlocale(LC_ALL, "")` fails as a whole, the C locale is kept for
-/// every category if the locale of any category in the environment doesn't exist, such as
-/// with `LC_CTYPE=UTF-8`, which an SSH client on macOS may pass to a server.
+/// Other categories are left alone since messages aren't translated. If any category's
+/// locale doesn't exist (e.g. `LC_CTYPE=UTF-8` forwarded by macOS SSH clients), everything
+/// stays in the C locale, as `setlocale(LC_ALL, "")` would fail as a whole.
 ///
-/// Call it at the start of the program, before other threads are started, as upstream does:
-/// it calls `setlocale()`, which isn't thread-safe, so calling it while another thread uses
-/// the locale, such as with a locale-dependent function of the C library, is undefined
-/// behaviour in the C library. Only the first call selects the locale.
+/// Call it at startup before other threads exist: `setlocale()` isn't thread-safe. Only the
+/// first call has an effect.
 pub fn init_locale() {
     CHARSET.get_or_init(|| {
         if !environment_locale_exists() {
@@ -69,8 +57,7 @@ pub fn init_locale() {
     });
 }
 
-/// Returns whether the locale of every category in the environment exists, so that upstream
-/// `setlocale(LC_ALL, "")` would succeed.
+/// Returns whether `setlocale(LC_ALL, "")` would succeed, i.e. every category's locale exists.
 #[cfg(unix)]
 fn environment_locale_exists() -> bool {
     // SAFETY: the locale name is a valid C string. Like setlocale(LC_ALL, ""), newlocale()
@@ -84,30 +71,27 @@ fn environment_locale_exists() -> bool {
     true
 }
 
-/// Returns `true`: on Windows, the locale doesn't depend on the environment.
+/// Always `true`: on non-Unix platforms the locale doesn't come from the environment.
 #[cfg(not(unix))]
 fn environment_locale_exists() -> bool {
     true
 }
 
-/// Selects the locale for classifying characters from the environment and returns its
-/// character set.
+/// Selects the environment's `LC_CTYPE` locale and returns its character set.
 #[cfg(unix)]
 fn locale_charset() -> Charset {
-    // SAFETY: the locale name is a valid C string, and like upstream, the locale is selected
-    // once at the start of the program, when no other thread uses it.
+    // SAFETY: the locale name is a valid C string, and this runs once at startup, before
+    // other threads exist.
     if unsafe { libc::setlocale(libc::LC_CTYPE, c"".as_ptr()) }.is_null() {
-        // The locale of the environment doesn't exist, so the C locale is kept.
+        // The requested locale doesn't exist; keep the C locale.
         return Charset::Ascii;
     }
-    // SAFETY: nl_langinfo() returns a valid C string, which is copied before the locale can
-    // change again.
+    // SAFETY: nl_langinfo() returns a valid C string, copied before the locale can change.
     let codeset = unsafe { std::ffi::CStr::from_ptr(libc::nl_langinfo(libc::CODESET)) };
     codeset_charset(codeset.to_bytes())
 }
 
-/// Returns the character set in which to mask for the name `codeset` of the character set of
-/// the locale: UTF-8 for UTF-8, and ASCII, like in the C locale, for every other one.
+/// Maps a `CODESET` name to the masking character set: UTF-8, or ASCII for anything else.
 #[cfg(unix)]
 fn codeset_charset(codeset: &[u8]) -> Charset {
     if codeset.eq_ignore_ascii_case(b"UTF-8") || codeset.eq_ignore_ascii_case(b"UTF8") {
@@ -117,35 +101,28 @@ fn codeset_charset(codeset: &[u8]) -> Charset {
     }
 }
 
-/// Returns the character set of the locale, which is UTF-8 on Windows, where upstream uses
-/// the UTF-8 code page, as elsewhere without a C library locale.
+/// Always UTF-8 on non-Unix platforms (Windows builds use the UTF-8 code page).
 #[cfg(not(unix))]
 fn locale_charset() -> Charset {
     Charset::Utf8
 }
 
-/// Returns the character set of the locale selected by [`init_locale`], or ASCII of the C
-/// locale if none has been selected.
+/// Returns the character set selected by [`init_locale`], or ASCII if none was.
 fn charset() -> Charset {
     CHARSET.get().copied().unwrap_or(Charset::Ascii)
 }
 
-/// Returns `text` with each non-printable character replaced by `?`, like upstream
-/// `tuklib_mask_nonprint()` (see the [module documentation](self)).
-///
-/// The bytes of `text`, such as a file name, are masked as they are, even if they aren't
-/// valid UTF-8.
+/// Returns `text` (e.g. a file name, possibly not UTF-8) with non-printable characters
+/// replaced by `?` (see the [module documentation](self)).
 pub(crate) fn mask_nonprint(text: &(impl AsRef<OsStr> + ?Sized)) -> String {
     mask_bytes(text.as_ref().as_encoded_bytes())
 }
 
-/// Returns the text of the argument `arg` for parsing the value of an option and for
-/// reporting it with [`mask_arg`].
+/// Returns `arg` as text for option parsing and for [`mask_arg`].
 ///
-/// A valid UTF-8 argument is its text, except that each character among the last 256 code
-/// points of Unicode, which are for private use, is replaced by the characters of its bytes,
-/// like each byte that isn't valid UTF-8. Such an argument is never a valid value, and
-/// [`mask_arg`] masks the bytes of the argument as they are.
+/// Valid UTF-8 is returned as is. Invalid bytes, and characters that collide with the byte
+/// encoding range, are replaced by one [`BYTE_CHARS`] character per byte. Such text is
+/// never a valid option value, and [`mask_arg`] recovers the original bytes.
 pub(crate) fn arg_text(arg: &OsStr) -> Cow<'_, str> {
     let bytes = arg.as_encoded_bytes();
     if let Ok(text) = std::str::from_utf8(bytes) {
@@ -168,31 +145,28 @@ pub(crate) fn arg_text(arg: &OsStr) -> Cow<'_, str> {
     Cow::Owned(text)
 }
 
-/// Returns a part of the text of an argument returned by [`arg_text`] with each
-/// non-printable character replaced by `?`, like upstream `tuklib_mask_nonprint()` masks the
-/// same part of the argument (see the [module documentation](self)).
+/// Masks (part of) an [`arg_text`] string as the original argument bytes would be masked.
 pub(crate) fn mask_arg(text: &str) -> String {
     mask_bytes(&arg_bytes(text))
 }
 
-/// Returns the number of bytes of the part of an argument whose text [`arg_text`] returns
-/// as `text`.
+/// Returns the original byte length of (part of) an [`arg_text`] string.
 pub(crate) fn arg_len(text: &str) -> usize {
     arg_bytes(text).len()
 }
 
-/// Returns whether `c` stands for a byte in the text that [`arg_text`] returns.
+/// Returns whether `c` encodes a raw byte in [`arg_text`] output.
 fn is_byte_char(c: char) -> bool {
     u32::from(c) >= BYTE_CHARS
 }
 
-/// Returns the character that stands for `byte` in the text that [`arg_text`] returns.
+/// Returns the [`arg_text`] character that encodes `byte`.
 fn byte_char(byte: u8) -> char {
-    // The code points from `BYTE_CHARS` to U+10FFFF are all characters.
+    // BYTE_CHARS..=U+10FFFF are all valid chars, so the fallback is unused.
     char::from_u32(BYTE_CHARS + u32::from(byte)).unwrap_or(char::REPLACEMENT_CHARACTER)
 }
 
-/// Returns the bytes of the part of an argument whose text [`arg_text`] returns as `text`.
+/// Decodes (part of) an [`arg_text`] string back to the original bytes.
 fn arg_bytes(text: &str) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(text.len());
     for c in text.chars() {
@@ -204,14 +178,12 @@ fn arg_bytes(text: &str) -> Vec<u8> {
     bytes
 }
 
-/// Returns `bytes` with each non-printable character in the character set of the locale
-/// replaced by `?`.
+/// Masks `bytes` in the locale's character set.
 fn mask_bytes(bytes: &[u8]) -> String {
     mask_in(charset(), bytes)
 }
 
-/// Returns `bytes` with each non-printable character in the character set `charset`
-/// replaced by `?`.
+/// Masks `bytes` in `charset`.
 fn mask_in(charset: Charset, bytes: &[u8]) -> String {
     match charset {
         Charset::Ascii => bytes
@@ -228,9 +200,9 @@ fn mask_in(charset: Charset, bytes: &[u8]) -> String {
     }
 }
 
-/// Returns the UTF-8 `bytes` with each character that isn't `printable` replaced by `?`, as
-/// is each byte of an invalid UTF-8 sequence, except that an incomplete sequence at the end
-/// is masked as one character, like `mbrtowc()` decodes it.
+/// Masks UTF-8 `bytes`: each non-`printable` character and each invalid byte becomes `?`,
+/// except a trailing incomplete sequence, which becomes a single `?` (as `mbrtowc()` sees
+/// it).
 fn mask_utf8(bytes: &[u8], printable: impl Fn(char) -> bool) -> String {
     let mut masked = String::with_capacity(bytes.len());
     let mut chunks = bytes.utf8_chunks().peekable();
@@ -255,8 +227,7 @@ fn mask_utf8(bytes: &[u8], printable: impl Fn(char) -> bool) -> String {
     masked
 }
 
-/// Returns whether `c` is printable in the UTF-8 locale selected by [`init_locale`], as
-/// upstream asks `iswprint()`.
+/// Returns whether `c` is printable in the selected UTF-8 locale, per `iswprint()`.
 #[cfg(unix)]
 fn is_printable(c: char) -> bool {
     extern "C" {
@@ -270,14 +241,14 @@ fn is_printable(c: char) -> bool {
     unsafe { iswprint(u32::from(c)) != 0 }
 }
 
-/// Returns whether `c` is printable, which control characters aren't.
+/// Returns whether `c` is printable, i.e. not a control character.
 #[cfg(not(unix))]
 fn is_printable(c: char) -> bool {
     !c.is_control()
 }
 
-/// The tests don't call [`init_locale`], which selects the locale for the whole process, so
-/// that the functions that mask in the character set of the locale use the C locale.
+/// The tests don't call [`init_locale`] (it is process-wide), so locale-dependent masking
+/// uses the C locale here.
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -320,9 +291,8 @@ mod tests {
         assert_eq!(mask_ascii("\u{200b}"), "???");
     }
 
-    /// Test that a character set other than UTF-8, such as ISO-8859-1, is masked like
-    /// ASCII, unlike with upstream, so that the bytes above 0x7F are masked and the messages
-    /// stay valid UTF-8.
+    /// Test that non-UTF-8 character sets such as ISO-8859-1 are masked like ASCII, keeping
+    /// messages valid UTF-8.
     #[cfg(unix)]
     #[test]
     fn non_utf8_codeset_is_masked_like_ascii() {

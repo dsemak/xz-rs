@@ -1,33 +1,25 @@
-//! Formatting of numbers in the conventions of the locale, like upstream `xz` formats them
-//! with `printf()` after `setlocale(LC_ALL, "")`.
+//! Locale-aware number formatting, matching C's `printf()` under `setlocale(LC_ALL, "")`.
 //!
-//! Like upstream, which formats integers and sizes with the `'` flag of `printf()`, their
-//! digits are grouped with the thousands separator of the locale (`LC_NUMERIC`), as in
-//! `1,974.0 KiB`, and every number with decimals has the decimal point of the locale, as in
-//! `1 974,0 KiB` and `0,552`. [`init_numeric_locale`] selects the locale from the
-//! environment; without it, and after [`use_c_numeric_locale`], which `--robot` calls like
-//! upstream sets `LC_NUMERIC` to `C`, numbers are formatted as in the C locale: without
-//! thousands separators and with `.` as the decimal point.
+//! Integers and sizes get the locale's thousands separator (as with `printf("%'d")`), and
+//! decimals use its decimal point: `1,974.0 KiB`, `1 974,0 KiB`, `0,552`. Until
+//! [`init_numeric_locale`] runs, and after [`use_c_numeric_locale`] (`--robot`), the C locale
+//! is used: no grouping and `.` as the decimal point.
 //!
-//! The separators of the locale are used only if they are valid UTF-8, so that the output
-//! stays valid UTF-8 in a locale whose character set isn't UTF-8, as it does with masking
-//! non-printable characters (see [`crate::utils::nonprint`]); otherwise there is no
-//! thousands separator, and the decimal point is `.`. On Windows, numbers are always
-//! formatted as in the C locale: upstream built with MSVC or with MinGW-w64 without its own
-//! stdio has no thousands separators either.
+//! Separators that aren't valid UTF-8 fall back to the C ones, so the output stays UTF-8
+//! (as with masking, see [`crate::utils::nonprint`]). Windows always uses the C conventions,
+//! as typical Windows builds of XZ Utils do.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 
-/// Conventions of a locale for formatting numbers, like those `localeconv()` returns.
+/// Number formatting conventions of a locale, as returned by `localeconv()`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Conventions {
     /// Character between the integer part and the decimals
     decimal_point: String,
     /// Character between groups of digits, or empty if digits aren't grouped
     thousands_sep: String,
-    /// Numbers of digits in the groups from the rightmost one, the last of which is repeated
-    /// if `repeat_last` is `true`; no further digits are grouped otherwise
+    /// Group sizes from the rightmost group
     grouping: Vec<usize>,
     /// Whether the last group of `grouping` is repeated for the remaining digits
     repeat_last: bool,
@@ -44,15 +36,12 @@ impl Conventions {
         }
     }
 
-    /// Returns the conventions with the separators `decimal_point` and `thousands_sep` and
-    /// the grouping string `grouping` of `localeconv()`, in which each byte is the number of
-    /// digits in a group from the rightmost one, and the last is repeated for the remaining
-    /// digits.
+    /// Builds conventions from raw `localeconv()` fields. Each `grouping` byte is a group
+    /// size from the right, and the last one repeats.
     ///
-    /// Like `printf()` of the C library, a size that isn't from 1 to 126, such as `CHAR_MAX`,
-    /// ends the grouping: where `char` is unsigned, the sizes from 127 to 254 would be valid,
-    /// but no number shown has that many digits. A separator that isn't valid UTF-8 is
-    /// replaced by that of the C locale.
+    /// As in C's `printf()`, a size outside 1-126 (e.g. `CHAR_MAX`) ends the grouping. Sizes
+    /// 127-254 could be valid where `char` is unsigned, but no number shown is that long.
+    /// Non-UTF-8 separators are replaced with the C ones.
     fn from_localeconv(decimal_point: &[u8], thousands_sep: &[u8], grouping: &[u8]) -> Self {
         let c = Self::c();
         let text = |bytes: &[u8], default: String| {
@@ -74,13 +63,13 @@ impl Conventions {
         }
     }
 
-    /// Returns the ASCII `digits` with the thousands separator between their groups.
+    /// Inserts the thousands separator into ASCII `digits`.
     fn group(&self, digits: &str) -> String {
         if self.thousands_sep.is_empty() {
             return digits.to_string();
         }
 
-        // The positions of the separators, from the rightmost one.
+        // Separator positions, from the right.
         let mut cuts = Vec::new();
         let mut end = digits.len();
         let mut sizes = self.grouping.iter().copied();
@@ -109,8 +98,7 @@ impl Conventions {
         grouped
     }
 
-    /// Returns `value` with `precision` decimals and the decimal point of the locale, and
-    /// with the digits of its integer part grouped if `grouped` is `true`.
+    /// Formats `value` with `precision` decimals, grouping the integer part if `grouped`.
     fn fixed(&self, value: f64, precision: usize, grouped: bool) -> String {
         let text = format!("{value:.precision$}");
         let (integer, decimals) = text.split_once('.').unwrap_or((&text, ""));
@@ -127,43 +115,40 @@ impl Conventions {
     }
 }
 
-/// Conventions of the locale selected by [`init_numeric_locale`], if it isn't the C locale.
+/// Conventions selected by [`init_numeric_locale`]; `None` for the C locale.
 static CONVENTIONS: OnceLock<Option<Conventions>> = OnceLock::new();
 
-/// Whether numbers are formatted as in the C locale after [`use_c_numeric_locale`].
+/// Set by [`use_c_numeric_locale`] to force the C conventions.
 static C_NUMERIC: AtomicBool = AtomicBool::new(false);
 
-/// Selects the locale for formatting numbers from the environment (`LC_ALL`, `LC_NUMERIC`
-/// and `LANG`), like upstream `setlocale(LC_ALL, "")` does. Without it, numbers are
-/// formatted as in the C locale.
+/// Selects the numeric locale from the environment (`LC_ALL`, `LC_NUMERIC`, `LANG`). Only the
+/// first call has an effect.
 ///
-/// [`init_locale`](crate::utils::nonprint::init_locale) calls it if the locale of every
-/// category in the environment exists, at the start of the program, before other threads
-/// are started: it calls `setlocale()` and `localeconv()`, which aren't thread-safe. Only
-/// the first call selects the locale.
+/// Must run before other threads start, since `setlocale()` and `localeconv()` aren't
+/// thread-safe; [`init_locale`](crate::utils::nonprint::init_locale) calls it at startup.
 pub(crate) fn init_numeric_locale() {
     CONVENTIONS.get_or_init(locale_conventions);
 }
 
-/// Makes numbers formatted as in the C locale from now on, like upstream `--robot` does with
-/// `setlocale(LC_NUMERIC, "C")`, so that their format doesn't depend on the locale.
+/// Switches to the C conventions for good, so `--robot` output doesn't depend on the
+/// locale.
 pub(crate) fn use_c_numeric_locale() {
     C_NUMERIC.store(true, Ordering::Relaxed);
 }
 
-/// Selects the locale for formatting numbers from the environment and returns its
-/// conventions, or `None` if they are those of the C locale.
+/// Selects the environment's numeric locale and returns its conventions, or `None` if they
+/// match the C locale.
 #[cfg(unix)]
 fn locale_conventions() -> Option<Conventions> {
-    // SAFETY: the locale name is a valid C string, and like upstream, the locale is selected
-    // once at the start of the program, when no other thread uses it.
+    // SAFETY: the locale name is a valid C string, and this runs once at startup, before
+    // other threads exist.
     if unsafe { libc::setlocale(libc::LC_NUMERIC, c"".as_ptr()) }.is_null() {
-        // The locale of the environment doesn't exist, so the C locale is kept.
+        // The requested locale doesn't exist; keep the C locale.
         return None;
     }
 
-    // SAFETY: localeconv() returns a valid structure whose strings are valid C strings, which
-    // are copied before the locale can change again.
+    // SAFETY: localeconv() returns a valid structure of C strings, copied before the locale
+    // can change.
     let conventions = unsafe {
         let lconv = &*libc::localeconv();
         let bytes = |text: *const libc::c_char| std::ffi::CStr::from_ptr(text).to_bytes();
@@ -176,16 +161,14 @@ fn locale_conventions() -> Option<Conventions> {
     (conventions != Conventions::c()).then_some(conventions)
 }
 
-/// Returns `None`: on Windows, numbers are formatted as in the C locale (see the
-/// [module documentation](self)).
+/// Always `None`: non-Unix platforms use the C conventions.
 #[cfg(not(unix))]
 fn locale_conventions() -> Option<Conventions> {
     None
 }
 
-/// Runs `format` with the conventions for formatting numbers: those of the locale selected
-/// by [`init_numeric_locale`], or those of the C locale if none has been selected or after
-/// [`use_c_numeric_locale`].
+/// Runs `format` with the active conventions: the selected locale's, or C's if none was
+/// selected or after [`use_c_numeric_locale`].
 fn with_conventions<T>(format: impl FnOnce(&Conventions) -> T) -> T {
     match CONVENTIONS.get() {
         Some(Some(conventions)) if !C_NUMERIC.load(Ordering::Relaxed) => format(conventions),
@@ -193,20 +176,17 @@ fn with_conventions<T>(format: impl FnOnce(&Conventions) -> T) -> T {
     }
 }
 
-/// Returns `value` with its digits grouped like upstream `uint64_to_str()` formats it with
-/// `printf("%'" PRIu64)`.
+/// Formats `value` with grouped digits, like `printf("%'" PRIu64)`.
 pub(crate) fn format_int(value: u64) -> String {
     with_conventions(|conventions| conventions.group(&value.to_string()))
 }
 
-/// Returns `value` with `precision` decimals and the decimal point of the locale, like
-/// `printf("%.*f")` formats it.
+/// Formats `value` like `printf("%.*f")`.
 pub(crate) fn format_fixed(value: f64, precision: usize) -> String {
     with_conventions(|conventions| conventions.fixed(value, precision, false))
 }
 
-/// Returns `value` with `precision` decimals, the decimal point of the locale and the digits
-/// of its integer part grouped, like `printf("%'.*f")` formats it.
+/// Formats `value` like `printf("%'.*f")`.
 pub(crate) fn format_fixed_grouped(value: f64, precision: usize) -> String {
     with_conventions(|conventions| conventions.fixed(value, precision, true))
 }
@@ -215,15 +195,13 @@ pub(crate) fn format_fixed_grouped(value: f64, precision: usize) -> String {
 mod tests {
     use super::*;
 
-    /// Returns the conventions of `localeconv()` with the separators `decimal_point` and
-    /// `thousands_sep` and the grouping string `grouping`.
+    /// Builds conventions from string separators and a grouping string.
     fn conventions(decimal_point: &str, thousands_sep: &str, grouping: &[u8]) -> Conventions {
         Conventions::from_localeconv(decimal_point.as_bytes(), thousands_sep.as_bytes(), grouping)
     }
 
-    /// Test that the digits are grouped like `printf("%'u")` groups them: with the sizes of
-    /// the grouping string, the last of which is repeated, and not at all without a
-    /// separator or a grouping.
+    /// Test grouping like `printf("%'u")`: the last size repeats, and there is no grouping
+    /// without a separator or sizes.
     #[test]
     fn group_like_printf() {
         let en = conventions(".", ",", &[3, 3]);
@@ -253,8 +231,7 @@ mod tests {
         assert_eq!(conventions(".", ",", &[]).group("12345"), "12345");
     }
 
-    /// Test that numbers with decimals have the decimal point of the locale and their
-    /// integer part grouped only if requested, like `printf("%'.*f")` and `printf("%.*f")`.
+    /// Test the locale decimal point and optional grouping of the integer part.
     #[test]
     fn fixed_like_printf() {
         let de = conventions(",", ".", &[3, 3]);
@@ -269,8 +246,7 @@ mod tests {
         assert_eq!(c.fixed(0.55234, 3, false), "0.552");
     }
 
-    /// Test that the separators of the C locale replace those that aren't valid UTF-8, as in
-    /// a locale whose character set isn't UTF-8.
+    /// Test that non-UTF-8 separators fall back to the C ones.
     #[test]
     fn invalid_separators_are_replaced() {
         let latin1 = Conventions::from_localeconv(b",", b"\xa0", &[3]);
@@ -279,8 +255,7 @@ mod tests {
         assert_eq!(latin1.fixed(1234.5, 1, true), "1.234.5");
     }
 
-    /// Test that numbers are formatted as in the C locale if no locale has been selected,
-    /// which is the case in the unit tests.
+    /// Test that the C conventions apply when no locale was selected (as in unit tests).
     #[test]
     fn c_locale_by_default() {
         assert_eq!(format_int(17_179_869_184), "17179869184");

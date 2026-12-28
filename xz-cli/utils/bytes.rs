@@ -2,7 +2,7 @@
 
 use crate::utils::numeric::{format_fixed_grouped, format_int};
 
-/// Convert a byte count to mebibytes, rounding up like upstream `round_up_to_mib()`.
+/// Converts a byte count to MiB, rounding up.
 pub(crate) fn round_up_to_mib(bytes: u64) -> u64 {
     const MIB: u64 = 1024 * 1024;
 
@@ -15,13 +15,10 @@ const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
 /// Index of MiB in [`UNITS`].
 const MIB_UNIT: usize = 2;
 
-/// Formats a size like upstream `uint64_to_nicestr()` with units from B to TiB: in bytes
-/// below 10000 B, and otherwise rounded to one decimal in the smallest unit in which it is
-/// at most 9999.9 (or in TiB). With `also_bytes`, a size not shown in bytes is followed by
-/// the exact number of bytes.
+/// Formats a size in B to TiB: plain bytes below 10000 B, otherwise one decimal in the
+/// smallest unit keeping it at most 9999.9. With `also_bytes`, the exact byte count follows.
 ///
-/// Like upstream, the numbers are formatted in the conventions of the locale (see
-/// [`crate::utils::numeric`]).
+/// Numbers follow the locale's conventions (see [`crate::utils::numeric`]).
 pub(crate) fn format_size(bytes: u64, also_bytes: bool) -> String {
     if bytes < 10_000 {
         return format!("{} B", format_int(bytes));
@@ -35,15 +32,13 @@ pub(crate) fn format_size(bytes: u64, also_bytes: bool) -> String {
     }
 }
 
-/// Formats a size like upstream `uint64_to_nicestr()` with units from MiB to TiB, which the
-/// progress indicator uses while a file is processed: rounded to one decimal in MiB, or in
-/// the smallest larger unit in which it is at most 9999.9 (or in TiB).
+/// Formats a size in MiB to TiB with one decimal, as the live progress line does.
 pub(crate) fn format_size_in_mib(bytes: u64) -> String {
     format_scaled(bytes, MIB_UNIT)
 }
 
-/// Formats `bytes` rounded to one decimal in the smallest unit of [`UNITS`], from the one at
-/// index `min_unit` (at least 1), in which it is at most 9999.9 (or in TiB).
+/// Formats `bytes` with one decimal in the smallest unit from `UNITS[min_unit..]` that keeps
+/// it at most 9999.9, or in TiB. `min_unit` must be at least 1.
 #[allow(clippy::cast_precision_loss)]
 fn format_scaled(bytes: u64, min_unit: usize) -> String {
     let mut value = bytes as f64;
@@ -63,8 +58,7 @@ fn format_scaled(bytes: u64, min_unit: usize) -> String {
 mod tests {
     use super::*;
 
-    /// Test that sizes are shown like upstream: in bytes below 10000 B, and otherwise
-    /// rounded to one decimal in the smallest unit in which they are at most 9999.9.
+    /// Test plain bytes below 10000 B and one-decimal scaling above.
     #[test]
     fn format_size_units() {
         assert_eq!(format_size(0, false), "0 B");
@@ -79,8 +73,7 @@ mod tests {
         assert_eq!(format_size(u64::MAX, false), "16777216.0 TiB");
     }
 
-    /// Test that sizes are shown in MiB or larger units like upstream shows them while a file
-    /// is processed (`NICESTR_MIB`).
+    /// Test sizes in MiB or larger units.
     #[test]
     fn format_size_in_mib_units() {
         assert_eq!(format_size_in_mib(0), "0.0 MiB");
