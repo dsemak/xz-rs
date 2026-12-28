@@ -290,7 +290,7 @@ mod tests {
 
     /// Test that the characters that aren't printable are masked in a UTF-8 locale.
     #[test]
-    fn mask_utf8_like_upstream() {
+    fn mask_utf8_replaces_nonprintable() {
         assert_eq!(mask_utf8_controls(b"a\tb\nc.xz"), "a?b?c.xz");
         assert_eq!(mask_utf8_controls("\u{1b}[0m\u{7f}".as_bytes()), "?[0m?");
         assert_eq!(

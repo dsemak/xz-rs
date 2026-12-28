@@ -1161,7 +1161,7 @@ mod tests {
     /// Like upstream, failing to write the output to stdout is a write error about `(stdout)`,
     /// unless seeking over a hole of sparse output has failed, which is reported as such.
     #[test]
-    fn stdout_write_errors_are_like_upstream() {
+    fn stdout_write_errors_are_about_stdout() {
         let source = || std::io::Error::other("Input/output error");
         let cases = [
             (source(), "Write error: Input/output error"),
@@ -1184,7 +1184,7 @@ mod tests {
     /// use `--memlimit-mt-decompress` capped to `--memlimit-decompress`. The hard limit is
     /// the same either way.
     #[test]
-    fn decompression_memlimits_are_like_upstream() {
+    fn decompression_memlimits_depend_on_threads() {
         const MIB: u64 = 1 << 20;
         let limit = |value| NonZeroU64::new(value).unwrap();
         let cases = [
@@ -1232,7 +1232,7 @@ mod tests {
     /// The adjustments to the memory usage limit are reported with the messages of upstream,
     /// which round the sizes up to mebibytes.
     #[test]
-    fn memlimit_adjustment_messages_are_like_upstream() {
+    fn memlimit_adjustment_messages_round_up_to_mib() {
         const MIB: u64 = 1 << 20;
         let cases = [
             (

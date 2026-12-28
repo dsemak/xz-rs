@@ -66,7 +66,7 @@ mod tests {
     /// Test that sizes are shown like upstream: in bytes below 10000 B, and otherwise
     /// rounded to one decimal in the smallest unit in which they are at most 9999.9.
     #[test]
-    fn format_size_like_upstream() {
+    fn format_size_units() {
         assert_eq!(format_size(0, false), "0 B");
         assert_eq!(format_size(9999, false), "9999 B");
         assert_eq!(format_size(9999, true), "9999 B");
@@ -82,7 +82,7 @@ mod tests {
     /// Test that sizes are shown in MiB or larger units like upstream shows them while a file
     /// is processed (`NICESTR_MIB`).
     #[test]
-    fn format_size_in_mib_like_upstream() {
+    fn format_size_in_mib_units() {
         assert_eq!(format_size_in_mib(0), "0.0 MiB");
         assert_eq!(format_size_in_mib(840), "0.0 MiB");
         assert_eq!(format_size_in_mib(1 << 20), "1.0 MiB");

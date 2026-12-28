@@ -799,7 +799,7 @@ fn texts_are_printed_at_their_option() {
 /// Test that, unlike those of upstream, the help and the long help end before where to report
 /// bugs and the home page of XZ Utils, and that the version names this implementation.
 #[test]
-fn help_and_version_differ_from_upstream() {
+fn help_and_version_name_this_implementation() {
     use Invocation::{Lzcat, Lzma, Unlzma, Unxz, Xz, Xzcat};
 
     let end = "\n\nWith no FILE, or when FILE is -, read standard input.\n";

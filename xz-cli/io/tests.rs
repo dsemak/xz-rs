@@ -198,7 +198,7 @@ fn sparse_writer_finds_blocks_across_writes() {
 /// Like in upstream, the zeros of an incomplete last block are written, and a hole at the
 /// end is created by seeking over all of it but its last byte, which is written.
 #[test]
-fn sparse_writer_completes_output_like_upstream() {
+fn sparse_writer_completes_output_on_flush() {
     assert_eq!(
         sparse_ops(&[b"A", &zeros(8191 + 8192 + 100)], false),
         [

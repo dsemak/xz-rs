@@ -87,7 +87,7 @@ fn assert_output_name(
 /// the custom suffix is appended as it is, and files that already have a suffix of the format
 /// or the custom suffix are refused.
 #[test]
-fn generate_output_filename_compress_like_upstream() {
+fn generate_output_filename_compress() {
     use DecodeMode::{Auto, Lzma, Raw, Xz};
     use OutputName::{AlreadyHasSuffix, Name};
 
@@ -152,7 +152,7 @@ fn generate_output_filename_compress_raw_requires_suffix() {
 /// formats are recognized whatever the format (except for raw data) before the custom suffix,
 /// `.txz` and `.tlz` are replaced with `.tar`, and the custom suffix is removed as it is.
 #[test]
-fn generate_output_filename_decompress_like_upstream() {
+fn generate_output_filename_decompress() {
     use DecodeMode::{Auto, Lzma, Raw, Xz};
     use OutputName::{Name, UnknownSuffix};
 

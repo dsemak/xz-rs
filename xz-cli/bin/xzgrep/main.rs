@@ -504,7 +504,7 @@ mod tests {
 
     /// Files are dispatched to the decompressors by name like upstream does.
     #[test]
-    fn decompressor_for_matches_upstream_patterns() {
+    fn decompressor_for_matches_suffix_patterns() {
         let gzip = Decompressor::External("gzip", &["-cdf"]);
         for name in [
             "a.gz", "a-gz", "a.z", "a.Z", "a-z", "a_z", "a.tgz", "a.taz", "d.x/a.gz",

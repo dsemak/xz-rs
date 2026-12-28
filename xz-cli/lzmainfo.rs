@@ -372,7 +372,7 @@ mod tests {
     /// Test that the sizes are rounded to the nearest MiB and that the dictionary size is
     /// shown as the power of two it rounds down to, like upstream.
     #[test]
-    fn info_rounds_sizes_like_upstream() {
+    fn info_rounds_sizes() {
         let props = Lzma1Properties {
             dict_size: 3 << 20,
             lc: 3,

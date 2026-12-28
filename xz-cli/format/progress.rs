@@ -588,7 +588,7 @@ mod tests {
     /// terminal: the sizes are swapped when compressing, and the percentage is shown only if
     /// processing hasn't finished and the size of the input is known.
     #[test]
-    fn final_statistics_like_upstream() {
+    fn final_statistics_off_terminal() {
         let position = StreamSummary {
             bytes_read: 1268,
             bytes_written: 13_893,
@@ -623,7 +623,7 @@ mod tests {
     /// has been consumed and output produced, and that a ratio above 9.999 or without output
     /// is shown as `> 9.999`.
     #[test]
-    fn statistics_without_output_like_upstream() {
+    fn statistics_without_output() {
         let mut progress = started("g.xz", false, false, 68);
         let position = StreamSummary {
             bytes_read: 68,
@@ -693,7 +693,7 @@ mod tests {
     /// time, which the threads of the multi-threaded decoder can have advanced since
     /// processing stopped, e.g. while xz waited for input when a signal aborted reading it.
     #[test]
-    fn failure_statistics_show_position_of_coder_like_upstream() {
+    fn failure_statistics_show_position_of_coder() {
         let mut progress = started("(stdin)", false, false, 0);
         progress.record_failed_coder(Box::new(AdvancingCoder(vec![
             StreamSummary {
@@ -728,7 +728,7 @@ mod tests {
     /// Test that the final statistics are shown in the columns of the progress indicator
     /// like upstream when standard error is a terminal.
     #[test]
-    fn final_statistics_on_terminal_like_upstream() {
+    fn final_statistics_on_terminal() {
         let position = StreamSummary {
             bytes_read: 1268,
             bytes_written: 13_893,
@@ -752,7 +752,7 @@ mod tests {
     /// Test that the name of each file is shown before it is processed on a terminal like
     /// upstream, except for standard input as the only input.
     #[test]
-    fn file_names_on_terminal_like_upstream() {
+    fn file_names_on_terminal() {
         let config = CliConfig {
             mode: OperationMode::Decompress,
             verbose: true,
@@ -785,7 +785,7 @@ mod tests {
     /// a terminal: after the name of the file, unless it has been shown already, with the
     /// sizes in MiB, on a line of its own.
     #[test]
-    fn update_like_upstream() {
+    fn update_on_signal_request() {
         let mut progress = started("big", true, false, 4 << 20);
         let position = StreamSummary {
             bytes_read: 2 << 20,
@@ -835,7 +835,7 @@ mod tests {
     /// a terminal with `--verbose`, after which the statistics before the next message end
     /// the line, even if no output has been produced yet.
     #[test]
-    fn update_on_terminal_like_upstream() {
+    fn update_on_terminal() {
         let mut progress = started("big", false, true, 0);
         let position = StreamSummary {
             bytes_read: 840,
@@ -860,7 +860,7 @@ mod tests {
     /// updated automatically otherwise. Half a second is left between the times at which the
     /// progress is checked and those at which it is due.
     #[test]
-    fn automatic_updates_like_upstream() {
+    fn automatic_updates() {
         let position = StreamSummary {
             bytes_read: 3 << 20,
             bytes_written: 1 << 20,
@@ -895,7 +895,7 @@ mod tests {
     /// Test that, like upstream, an empty line separates the name of a file shown while it is
     /// processed from the name of a file shown before it.
     #[test]
-    fn file_name_shown_on_request_like_upstream() {
+    fn file_name_shown_on_request() {
         let config = CliConfig {
             mode: OperationMode::Compress,
             ..CliConfig::default()
@@ -925,7 +925,7 @@ mod tests {
 
     /// Test that the speed, the elapsed time and the remaining time are shown like upstream.
     #[test]
-    fn speed_and_times_like_upstream() {
+    fn speed_and_times() {
         assert_eq!(progress_speed(1 << 30, 2999), None);
         assert_eq!(progress_speed(3072, 3000).as_deref(), Some("1.0 KiB/s"));
         assert_eq!(progress_speed(30_720, 3000).as_deref(), Some("10 KiB/s"));

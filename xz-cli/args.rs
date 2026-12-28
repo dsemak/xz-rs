@@ -390,7 +390,7 @@ mod tests {
 
     /// Test all the spellings of the suffixes that upstream accepts.
     #[test]
-    fn parse_memory_limit_accepts_upstream_suffix_spellings() {
+    fn parse_memory_limit_accepts_all_suffix_spellings() {
         for suffix in ["k", "K", "Ki", "KiB", "kB", "KB", "ki", "kiB"] {
             assert_eq!(
                 memlimit(&format!("5{suffix}")).unwrap(),
@@ -530,7 +530,7 @@ mod tests {
 
     /// Test numbers of threads, including a leading `+` and `max`.
     #[test]
-    fn parse_threads_accepts_upstream_syntax() {
+    fn parse_threads_accepts_plus_and_max() {
         assert_eq!(thread_count("0"), 0);
         assert_eq!(thread_count("+0"), 0);
         assert_eq!(thread_count("1"), 1);
@@ -643,7 +643,7 @@ mod tests {
 
     /// Test that only 32-bit builds cap the limit for compression, and never `max`.
     #[test]
-    fn cap_compress_limit_like_upstream() {
+    fn cap_compress_limit_only_on_32_bit() {
         assert_eq!(cap_compress_limit(u64::MAX), u64::MAX);
         assert_eq!(cap_compress_limit(MIB), MIB);
         let expected = if cfg!(target_pointer_width = "32") {
@@ -666,7 +666,7 @@ mod tests {
     /// Test sizes with suffixes and filter chain numbers, repeated empty elements and a
     /// final zero, which means the rest of the input.
     #[test]
-    fn parse_block_list_like_upstream() {
+    fn parse_block_list_valid_lists() {
         assert_eq!(parse_block_list("5").unwrap(), [entry(0, 5)]);
         assert_eq!(
             parse_block_list("2:1MiB,1:5k,,8M,0:0").unwrap(),
@@ -721,7 +721,7 @@ mod tests {
     /// Test that zero means the default Block size and that larger sizes than `.xz` can
     /// store are rejected.
     #[test]
-    fn parse_block_size_like_upstream() {
+    fn parse_block_size_range() {
         assert_eq!(parse_block_size("0").unwrap(), None);
         assert_eq!(parse_block_size("4MiB").unwrap(), NonZeroU64::new(4 * MIB));
         assert_eq!(
@@ -738,7 +738,7 @@ mod tests {
 
     /// Test that zero disables the flush timeout.
     #[test]
-    fn parse_flush_timeout_like_upstream() {
+    fn parse_flush_timeout_zero_disables() {
         assert_eq!(parse_flush_timeout("0").unwrap(), None);
         assert_eq!(
             parse_flush_timeout("1k").unwrap(),

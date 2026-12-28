@@ -782,7 +782,7 @@ mod tests {
     /// Test that the names of the checks in a bitmask are listed in the order of their IDs,
     /// and that an empty mask is shown as "None".
     #[test]
-    fn check_names_like_upstream() {
+    fn check_names_in_id_order() {
         assert_eq!(check_names(0, ","), "None");
         assert_eq!(check_names(1 << 4, ","), "CRC64");
         assert_eq!(
@@ -795,7 +795,7 @@ mod tests {
     /// Test that a ratio is shown with three decimals, unless it is undefined or greater
     /// than 9.999.
     #[test]
-    fn format_ratio_like_upstream() {
+    fn format_ratio_rounding() {
         assert_eq!(format_ratio(1, 0), "---");
         assert_eq!(format_ratio(0, 1), "0.000");
         assert_eq!(format_ratio(1, 3), "0.333");
@@ -805,7 +805,7 @@ mod tests {
 
     /// Test that XZ Utils version numbers are shown with their stability.
     #[test]
-    fn format_version_like_upstream() {
+    fn format_version_numbers() {
         assert_eq!(format_version(MIN_VERSION_ANY), "5.0.0");
         assert_eq!(format_version(MIN_VERSION_EMPTY_LZMA2), "5.0.2");
         assert_eq!(format_version(MIN_VERSION_RISCV), "5.6.0");
@@ -816,7 +816,7 @@ mod tests {
     /// Test that 4- and 8-byte Check values are shown as little-endian integers and others
     /// byte by byte.
     #[test]
-    fn format_check_value_like_upstream() {
+    fn format_check_value_hex() {
         assert_eq!(format_check_value(&[]), "---");
         assert_eq!(format_check_value(&[0x43, 0xa3, 0xa2, 0x15]), "15a2a343");
         assert_eq!(

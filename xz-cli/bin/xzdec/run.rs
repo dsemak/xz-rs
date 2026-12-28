@@ -21,10 +21,10 @@ use crate::opts::{Tool, XzDecOpts};
 /// and it fails to read a directory and to open a file with an empty name instead of skipping
 /// them. Read and write errors, corrupt data and unsupported options are worded differently
 /// from upstream `xz`.
-fn upstream_diagnostic(diagnostic: Diagnostic) -> Option<Diagnostic> {
+fn xzdec_diagnostic(diagnostic: Diagnostic) -> Option<Diagnostic> {
     let cause = match diagnostic.cause {
         DiagnosticCause::Error(Error::Decompression { message }) => Error::Decompression {
-            message: upstream_decompression_message(message),
+            message: xzdec_decompression_message(message),
         },
         DiagnosticCause::Warning(Warning::UnsupportedCheck) => return None,
         DiagnosticCause::Warning(Warning::Directory) => Error::XzdecReadInput {
@@ -47,7 +47,7 @@ fn upstream_diagnostic(diagnostic: Diagnostic) -> Option<Diagnostic> {
 
 /// Returns the message upstream `xzdec` reports instead of the message of a decompression
 /// error that upstream `xz` reports.
-fn upstream_decompression_message(message: String) -> String {
+fn xzdec_decompression_message(message: String) -> String {
     if message == BackendError::DataError.xz_message() {
         "File is corrupt".into()
     } else if message == BackendError::OptionsError.xz_message() {
@@ -101,11 +101,7 @@ fn decompress(
     } else {
         ExitStatus::Ok
     };
-    for diagnostic in report
-        .diagnostics
-        .into_iter()
-        .filter_map(upstream_diagnostic)
-    {
+    for diagnostic in report.diagnostics.into_iter().filter_map(xzdec_diagnostic) {
         status.observe_cli_error(&diagnostic.cause);
         if let Some(msg) = format_diagnostic_for_stderr(config.quiet, &diagnostic) {
             eprintln!("{msg}");

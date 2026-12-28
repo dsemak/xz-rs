@@ -744,7 +744,7 @@ mod tests {
 
     /// Files are dispatched to the decompressors by name like upstream does.
     #[test]
-    fn decompressor_for_matches_upstream_patterns() {
+    fn decompressor_for_matches_suffix_patterns() {
         let cases: &[(Option<Decompressor>, &[&str])] = &[
             (
                 Some(Decompressor::Xz),
@@ -797,7 +797,7 @@ mod tests {
 
     /// The single operand is compared to the file named like upstream does.
     #[test]
-    fn uncompressed_name_matches_upstream() {
+    fn uncompressed_name_strips_suffix() {
         for (name, expected) in [
             ("foo.txt.xz", "foo.txt"),
             ("foo-xz", "foo"),

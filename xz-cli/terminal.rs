@@ -121,7 +121,7 @@ mod tests {
     /// Like upstream, a terminal as standard output is refused before processing any file
     /// only when compressing with `--stdout` or when standard input is the only input.
     #[test]
-    fn compressed_output_is_checked_like_upstream() {
+    fn compressed_output_check_applies_to_stdout_cases() {
         let compress = config(OperationMode::Compress, false);
         let compress_stdout = config(OperationMode::Compress, true);
 
@@ -168,7 +168,7 @@ mod tests {
     /// Standard input is refused if standard output is a terminal when compressing, and if
     /// standard input is a terminal in all other modes.
     #[test]
-    fn stdin_processing_refuses_terminal_like_upstream() {
+    fn stdin_processing_refuses_terminal() {
         for mode in ALL_MODES {
             let config = config(mode, false);
             assert!(terminal_error(&config, false, false).is_none(), "{mode:?}");

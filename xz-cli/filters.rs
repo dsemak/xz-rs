@@ -430,7 +430,7 @@ mod tests {
 
     /// Test that invalid LZMA options are reported like upstream does.
     #[test]
-    fn lzma_option_errors_match_upstream() {
+    fn lzma_option_error_messages() {
         assert_eq!(
             lzma_error("dict=1MiB,foo"),
             "dict=1MiB,foo: Options must be 'name=value' pairs separated with commas"
