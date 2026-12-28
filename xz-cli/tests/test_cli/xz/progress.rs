@@ -276,6 +276,9 @@ async fn run_with_file_size_limit(
         .env_remove("XZ_OPT")
         .env_remove("POSIXLY_CORRECT")
         .env("LC_ALL", "C")
+        // In a coverage build the program also writes a profile file. The limit applies to it
+        // too, and the error message would end up in the diagnostics.
+        .env("LLVM_PROFILE_FILE", "/dev/null")
         .stdin(std::process::Stdio::null())
         .stdout(stdout)
         .stderr(std::process::Stdio::piped())
