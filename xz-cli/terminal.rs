@@ -1,4 +1,4 @@
-//! Refusing to write compressed data to a terminal or to read it from one, like upstream `xz`.
+//! Refusing to write compressed data to a terminal or read it from one.
 
 use std::io::{self, IsTerminal};
 use std::path::{Path, PathBuf};
@@ -6,26 +6,21 @@ use std::path::{Path, PathBuf};
 use crate::config::{CliConfig, OperationMode};
 use crate::error::{DiagnosticCause, Error, Result};
 
-/// Checks, before any file is processed, that compressed data is not going to be written to
-/// standard output if it is a terminal.
+/// Refuses, before any file is processed, to write compressed data to a terminal on stdout.
 ///
-/// Like upstream `xz`, this applies when compressing with `--stdout`, or when `-` (standard
-/// input) is the only input file named on the command line, which is implied if no input files
-/// are named and none are read with `--files` or `--files0`. `--force` does not override this.
-/// Upstream reports the error together with a hint to try `--help` and exits right away.
-/// Nothing is checked unless [`CliConfig::refuse_terminal`] is set.
+/// Applies when compressing with `--stdout`, or when standard input is the only input (named
+/// as `-`, or implied by no files and no `--files`/`--files0`). `--force` doesn't override
+/// it. Nothing is checked unless [`CliConfig::refuse_terminal`] is set.
 ///
 /// # Parameters
 ///
-/// * `config` - CLI configuration
 /// * `files` - Input files named on the command line
-/// * `files_from_list` - Whether input files are also read from a file (`--files` or
-///   `--files0`)
+/// * `files_from_list` - Whether `--files` or `--files0` was given
 ///
 /// # Errors
 ///
-/// Returns [`Error::CompressedOutputToTerminal`] if compressed data would be written to
-/// standard output and it is a terminal.
+/// [`Error::CompressedOutputToTerminal`] if stdout is a terminal and would get compressed
+/// data.
 pub fn check_compressed_output(
     config: &CliConfig,
     files: &[PathBuf],
@@ -49,17 +44,14 @@ fn writes_compressed_output(config: &CliConfig, files: &[PathBuf], files_from_li
             })
 }
 
-/// Checks that standard input can be processed without reading compressed data from a
-/// terminal or writing it to one.
+/// Checks that processing standard input won't move compressed data through a terminal.
 ///
-/// Like upstream `xz`, standard output must not be a terminal when compressing, and otherwise
-/// (also when testing or listing) standard input must not be a terminal. Nothing is checked
-/// unless [`CliConfig::refuse_terminal`] is set.
+/// When compressing stdout must not be a terminal; in every other mode stdin must not be.
+/// Nothing is checked unless [`CliConfig::refuse_terminal`] is set.
 ///
 /// # Errors
 ///
-/// Returns [`Error::CompressedOutputToTerminal`] or [`Error::CompressedInputFromTerminal`] if
-/// the stream that would carry compressed data is a terminal.
+/// [`Error::CompressedOutputToTerminal`] or [`Error::CompressedInputFromTerminal`].
 pub(crate) fn check_stdin_processing(config: &CliConfig) -> Result<()> {
     match terminal_error(
         config,
@@ -71,8 +63,7 @@ pub(crate) fn check_stdin_processing(config: &CliConfig) -> Result<()> {
     }
 }
 
-/// Returns the error with which processing standard input is refused, given whether standard
-/// input and standard output are terminals.
+/// Returns the error for refusing standard input, given which streams are terminals.
 fn terminal_error(
     config: &CliConfig,
     stdin_is_terminal: bool,
@@ -118,8 +109,8 @@ mod tests {
         names.iter().map(PathBuf::from).collect()
     }
 
-    /// Like upstream, a terminal as standard output is refused before processing any file
-    /// only when compressing with `--stdout` or when standard input is the only input.
+    /// A terminal stdout is refused up front only when compressing with `--stdout` or when
+    /// stdin is the only input.
     #[test]
     fn compressed_output_check_applies_to_stdout_cases() {
         let compress = config(OperationMode::Compress, false);

@@ -1,34 +1,24 @@
-//! Handling signals that abort the operation or request the progress of the operation.
+//! Signal handling: aborting the operation, progress requests and job control.
 //!
-//! Mirrors `signals.c` from upstream xz. Once [`install_signal_handlers`] has been called,
-//! `SIGINT`, `SIGTERM`, `SIGHUP`, `SIGPIPE`, `SIGXCPU` and `SIGXFSZ` no longer terminate the
-//! process right away. The signal handler only records the signal, and reading and writing
-//! through [`AbortOnSignal`] fail from then on, so that the operation stops and the incomplete
-//! output is removed. [`exit_if_signaled`] then terminates the process with the caught signal,
-//! so that the parent sees the same exit status as without the handler.
+//! After [`install_signal_handlers`], `SIGINT`, `SIGTERM`, `SIGHUP`, `SIGPIPE`, `SIGXCPU` and
+//! `SIGXFSZ` only record the signal. Reads and writes through [`AbortOnSignal`] then fail, the
+//! incomplete output is removed, and [`exit_if_signaled`] re-raises the signal so the parent
+//! sees the same exit status as without a handler.
 //!
-//! Like upstream, xz uses the self-pipe trick so that a signal that is caught after
-//! [`AbortOnSignal`] has checked for one but before the read or write has started doesn't
-//! leave it blocked, e.g. on an idle pipe: the signal handler writes to the pipe created by
-//! [`create_abort_pipe`], and a reader or writer created with [`AbortOnSignal::nonblocking`]
-//! of a file descriptor in non-blocking mode waits for it and that pipe to be ready (see
-//! [`wait_until_ready`]). Otherwise, such a read or write is aborted only once it returns.
+//! A signal caught after [`AbortOnSignal`] has checked for one but before a read or write
+//! starts must not leave it blocked on an idle pipe. The handler therefore also writes to a
+//! self-pipe ([`create_abort_pipe`]) that [`wait_until_ready`] polls together with the file
+//! descriptor.
 //!
-//! Like upstream `message.c` and `mytime.c`, xz also handles `SIGALRM`, `SIGINFO` and
-//! `SIGUSR1`, which request showing the progress of the file being processed (see
-//! [`install_progress_signal_handlers`]), and `SIGTSTP`, so that the time during which the
-//! process is stopped isn't counted as elapsed time (see [`install_stop_handler`]).
+//! `SIGALRM`, `SIGINFO` and `SIGUSR1` request a progress update, and `SIGTSTP` is handled so
+//! that time spent stopped isn't counted as elapsed time.
 //!
-//! The Rust runtime ignores `SIGPIPE` before `main()` is called. Whether the parent process
-//! had left it ignored is therefore recorded before the runtime is initialized, so that it
-//! can be kept ignored like the other signals, in which case writing to a closed pipe fails
-//! with a broken pipe error instead. Programs that don't handle signals, like upstream `xzdec`
-//! and `xz --list`, restore its default action with [`restore_default_sigpipe`].
+//! The Rust runtime ignores `SIGPIPE` before `main()`, so whether the parent had left it
+//! ignored is recorded earlier, from an executable constructor.
 //!
-//! The wrappers of the upstream scripts get the actions that the shell running the script
-//! would have: [`trap_signals`] mirrors `trap`, and [`terminate_on_sigpipe`] keeps a wrapper
-//! that writes like the subshells and child processes of its script (see
-//! [`write_as_subshell`]) from being terminated by the `SIGPIPE` that this raises.
+//! The script wrappers get the signal behavior of the shell running the original script:
+//! [`trap_signals`] mirrors `trap`, and [`terminate_on_sigpipe`] with [`write_as_subshell`]
+//! models writes done by subshells and child processes.
 //!
 //! On non-Unix platforms no handlers are installed and nothing is ever caught.
 
@@ -43,34 +33,29 @@ use std::time::Duration;
 /// The signal that was caught, or zero if none was.
 static CAUGHT_SIGNAL: AtomicI32 = AtomicI32::new(0);
 
-/// Whether a signal has requested showing the progress of the file being processed since the
-/// request was last taken.
+/// Whether a progress update has been requested since the request was last taken.
 static PROGRESS_REQUESTED: AtomicBool = AtomicBool::new(false);
 
-/// The reading end of the pipe created by [`create_abort_pipe`], or -1 if it hasn't been
-/// created.
+/// Read end of the self-pipe from [`create_abort_pipe`], or -1.
 #[cfg(unix)]
 static ABORT_PIPE_READ: AtomicI32 = AtomicI32::new(-1);
 
-/// The writing end of the pipe created by [`create_abort_pipe`], or -1 if it hasn't been
-/// created.
+/// Write end of the self-pipe from [`create_abort_pipe`], or -1.
 #[cfg(unix)]
 static ABORT_PIPE_WRITE: AtomicI32 = AtomicI32::new(-1);
 
-/// The total time in milliseconds during which the process has been stopped by `SIGTSTP`.
+/// Total milliseconds the process has spent stopped by `SIGTSTP`.
 #[cfg(unix)]
 static STOPPED_MILLIS: AtomicU64 = AtomicU64::new(0);
 
-/// Whether reading, writing or opening a file, or compressing or decompressing, has been given
-/// up because a signal was caught.
+/// Whether I/O or coding has been given up because a signal was caught.
 static IO_ABORTED: AtomicBool = AtomicBool::new(false);
 
 /// Whether [`write_as_subshell`] is writing.
 #[cfg(unix)]
 static WRITING_AS_SUBSHELL: AtomicBool = AtomicBool::new(false);
 
-/// Whether the handler of [`terminate_on_sigpipe`] has received `SIGPIPE` while
-/// [`write_as_subshell`] was writing.
+/// Whether `SIGPIPE` arrived while [`write_as_subshell`] was writing.
 #[cfg(unix)]
 static SIGPIPE_WHILE_WRITING: AtomicBool = AtomicBool::new(false);
 
@@ -78,13 +63,12 @@ static SIGPIPE_WHILE_WRITING: AtomicBool = AtomicBool::new(false);
 #[cfg(unix)]
 static INSTALLED: AtomicBool = AtomicBool::new(false);
 
-/// Whether `SIGPIPE` was ignored when the process was started, before the Rust runtime
-/// ignored it. On platforms where this isn't recorded, it is assumed not to have been.
+/// Whether `SIGPIPE` was ignored at process start, before the Rust runtime changed it.
+/// Assumed `false` on platforms where it can't be recorded.
 #[cfg(unix)]
 static SIGPIPE_IGNORED_AT_START: AtomicBool = AtomicBool::new(false);
 
-/// Records in [`SIGPIPE_IGNORED_AT_START`] whether `SIGPIPE` is ignored, before `main()` is
-/// called, as a constructor of the executable.
+/// Executable constructor that fills [`SIGPIPE_IGNORED_AT_START`] before `main()`.
 #[cfg(any(
     target_vendor = "apple",
     target_os = "linux",
@@ -112,9 +96,8 @@ mod sigpipe_at_start {
 
     /// Records whether `SIGPIPE` is ignored.
     ///
-    /// This is run by the dynamic loader or the C runtime before the Rust runtime is
-    /// initialized, so it uses only `sigaction()` and an atomic store, which don't depend on
-    /// the runtime.
+    /// Runs before the Rust runtime is initialized, so it uses only `sigaction()` and an
+    /// atomic store.
     extern "C" fn record() {
         // SAFETY: an all-zero sigaction is a valid value to be overwritten.
         let mut old: libc::sigaction = unsafe { std::mem::zeroed() };
@@ -125,7 +108,7 @@ mod sigpipe_at_start {
     }
 }
 
-/// The signals that abort the operation, like upstream xz.
+/// Signals that abort the operation.
 #[cfg(unix)]
 const ABORT_SIGNALS: [libc::c_int; 6] = [
     libc::SIGINT,
@@ -136,8 +119,7 @@ const ABORT_SIGNALS: [libc::c_int; 6] = [
     libc::SIGXFSZ,
 ];
 
-/// The signals that request showing the progress, like `message_progress_sigs` in upstream
-/// xz.
+/// Signals that request a progress update.
 #[cfg(unix)]
 const PROGRESS_SIGNALS: &[libc::c_int] = &[
     libc::SIGALRM,
@@ -152,11 +134,10 @@ const PROGRESS_SIGNALS: &[libc::c_int] = &[
     libc::SIGUSR1,
 ];
 
-/// Records the caught signal and, the first time, writes to the pipe of
-/// [`create_abort_pipe`].
+/// Records the caught signal and, the first time, wakes the self-pipe.
 ///
-/// Storing to a lock-free atomic and `write()` are async-signal-safe. Writing only once keeps
-/// the pipe from filling up.
+/// Lock-free atomics and `write()` are async-signal-safe. Writing only once keeps the pipe
+/// from filling up.
 #[cfg(unix)]
 extern "C" fn handle_signal(sig: libc::c_int) {
     if CAUGHT_SIGNAL.swap(sig, Ordering::Relaxed) != 0 {
@@ -172,12 +153,12 @@ extern "C" fn handle_signal(sig: libc::c_int) {
     }
 }
 
-/// Terminates the process with `SIGPIPE` unless [`write_as_subshell`] is writing, in which
-/// case the signal is recorded in [`SIGPIPE_WHILE_WRITING`].
+/// Terminates the process with `SIGPIPE`, unless [`write_as_subshell`] is writing, in which
+/// case the signal is only recorded.
 ///
-/// Loading and storing lock-free atomics, `signal()` and `raise()` are async-signal-safe.
-/// `SIGPIPE` is blocked while the handler runs, so the raised signal is delivered once the
-/// handler returns, with its default action.
+/// Lock-free atomics, `signal()` and `raise()` are async-signal-safe. `SIGPIPE` is blocked
+/// while the handler runs, so the raised signal is delivered with its default action once
+/// the handler returns.
 #[cfg(unix)]
 extern "C" fn handle_sigpipe(_sig: libc::c_int) {
     if WRITING_AS_SUBSHELL.load(Ordering::SeqCst) {
@@ -193,19 +174,15 @@ extern "C" fn handle_sigpipe(_sig: libc::c_int) {
     }
 }
 
-/// Records that the progress has been requested.
-///
-/// Storing to a lock-free atomic is async-signal-safe.
+/// Records a progress request. Storing to a lock-free atomic is async-signal-safe.
 #[cfg(unix)]
 extern "C" fn request_progress(_sig: libc::c_int) {
     PROGRESS_REQUESTED.store(true, Ordering::Relaxed);
 }
 
-/// Stops the process with `SIGSTOP`, counting the time during which it is stopped in
-/// [`STOPPED_MILLIS`], like upstream `mytime_sigtstp_handler()`.
+/// Stops the process with `SIGSTOP` and adds the time spent stopped to [`STOPPED_MILLIS`].
 ///
-/// `clock_gettime()` and `raise()` are async-signal-safe, and so is updating a lock-free
-/// atomic.
+/// `clock_gettime()`, `raise()` and lock-free atomics are async-signal-safe.
 #[cfg(unix)]
 extern "C" fn handle_stop(_sig: libc::c_int) {
     let stopped = monotonic_millis();
@@ -216,11 +193,10 @@ extern "C" fn handle_stop(_sig: libc::c_int) {
     }
 }
 
-/// Returns the time of the monotonic clock in milliseconds, or `None` if it can't be read.
+/// Returns the monotonic clock in milliseconds, or `None` if it can't be read.
 ///
-/// This is the clock of [`std::time::Instant`], which measures the elapsed time of the
-/// progress indicator, so that the time during which the process has been stopped is left
-/// out of it exactly. On Apple platforms, it doesn't advance while the system is asleep.
+/// Uses the same clock as [`std::time::Instant`], which times the progress indicator, so the
+/// stopped time subtracts exactly.
 #[cfg(unix)]
 fn monotonic_millis() -> Option<u64> {
     #[cfg(target_vendor = "apple")]
@@ -239,8 +215,8 @@ fn monotonic_millis() -> Option<u64> {
     seconds.checked_mul(1000)?.checked_add(millis)
 }
 
-/// Returns the set of the signals that xz handles, which upstream calls `hooked_signals`:
-/// [`ABORT_SIGNALS`], [`PROGRESS_SIGNALS`] and `SIGTSTP`.
+/// Returns the set of all handled signals: [`ABORT_SIGNALS`], [`PROGRESS_SIGNALS`] and
+/// `SIGTSTP`.
 #[cfg(unix)]
 fn hooked_signal_set() -> libc::sigset_t {
     let mut set = std::mem::MaybeUninit::<libc::sigset_t>::uninit();
@@ -273,8 +249,7 @@ fn set_handler(
     set_handler_with_flags(sig, handler, mask, 0)
 }
 
-/// Makes `handler` handle `sig` with the `sigaction()` flags `flags`, blocking the signals of
-/// `mask` while it runs.
+/// Like [`set_handler`], with explicit `sigaction()` flags.
 ///
 /// # Errors
 ///
@@ -299,13 +274,10 @@ fn set_handler_with_flags(
     Ok(())
 }
 
-/// Creates the pipe that the handler installed by [`install_signal_handlers`] writes to once
-/// a signal that aborts the operation has been caught, like upstream `io_init()` creates its
-/// self-pipe.
+/// Creates the self-pipe that the abort handler writes to and [`wait_until_ready`] polls.
 ///
-/// [`wait_until_ready`] polls it, so that a signal caught right before the wait starts ends it
-/// at once. Both ends are non-blocking and closed in child processes. Does nothing if the
-/// pipe has been created already, and on non-Unix platforms.
+/// Both ends are non-blocking and close-on-exec. Does nothing if the pipe already exists, and
+/// on non-Unix platforms.
 ///
 /// # Errors
 ///
@@ -350,15 +322,12 @@ pub(crate) fn create_abort_pipe() -> io::Result<()> {
     Ok(())
 }
 
-/// Installs handlers that make `SIGINT`, `SIGTERM`, `SIGHUP`, `SIGPIPE`, `SIGXCPU` and `SIGXFSZ`
-/// abort the operation instead of terminating the process.
+/// Makes `SIGINT`, `SIGTERM`, `SIGHUP`, `SIGPIPE`, `SIGXCPU` and `SIGXFSZ` abort the
+/// operation instead of terminating the process.
 ///
-/// Mirrors `signals_init()` from upstream xz: signals that the parent process has left
-/// ignored stay ignored, and `SA_RESTART` is not used, so that blocking reads and writes are
-/// interrupted. Child processes get the default action for these signals.
-///
-/// Writing to a closed pipe then still fails with a broken pipe error, which is not reported
-/// like in upstream xz, and `SIGPIPE` has been caught unless it is ignored.
+/// Signals the parent left ignored stay ignored. `SA_RESTART` is not used, so blocking reads
+/// and writes get interrupted. From then on, a broken pipe on output is not reported as an
+/// error.
 ///
 /// Does nothing on non-Unix platforms.
 ///
@@ -381,18 +350,14 @@ pub fn install_signal_handlers() -> io::Result<()> {
     Ok(())
 }
 
-/// Installs handlers that make `signals` be caught (see [`caught_signal`]) instead of
-/// terminating the process, like `trap ACTION SIGNALS` in the shell running an upstream script.
+/// Records `signals` (see [`caught_signal`]) instead of terminating, like the shell's
+/// `trap ACTION SIGNALS`.
 ///
-/// Like the shell, which cannot trap a signal that was ignored when it was started, signals
-/// that the parent process has left ignored stay ignored. `SA_RESTART` is not used, so that a
-/// blocking read through [`AbortOnSignal`] is interrupted. Child processes get the default
-/// action for these signals. Unlike [`install_signal_handlers`], this doesn't change how files
-/// are read and written.
+/// As in the shell, signals ignored at startup stay ignored. `SA_RESTART` is not used, so a
+/// blocking read through [`AbortOnSignal`] is interrupted.
 ///
-/// `SIGBUS` and `SIGTRAP` are also raised by faults, which raise them again once the handler
-/// has returned. They are therefore caught only once, after which their default action
-/// terminates the process.
+/// `SIGBUS` and `SIGTRAP` can come from faults that re-trigger after the handler returns, so
+/// they are caught only once and then fall back to the default action.
 ///
 /// Does nothing on non-Unix platforms.
 ///
@@ -417,13 +382,11 @@ pub fn trap_signals(signals: &[libc::c_int]) -> io::Result<()> {
     Ok(())
 }
 
-/// Makes `SIGPIPE` terminate the process, like it terminates the shell running an upstream
-/// script, unless the parent process has left it ignored, while writing in
-/// [`write_as_subshell`] fails with a broken pipe error instead.
+/// Makes `SIGPIPE` terminate the process (unless the parent left it ignored), except while
+/// [`write_as_subshell`] runs, where the write fails with a broken pipe error instead.
 ///
-/// This is for wrappers whose upstream script writes to pipes only in subshells or child
-/// processes, which `SIGPIPE` terminates instead of the shell, so that only a `SIGPIPE` sent
-/// to the process terminates it.
+/// For wrappers whose script writes only from subshells or child processes: there `SIGPIPE`
+/// kills the writer, not the shell.
 ///
 /// Does nothing on non-Unix platforms.
 ///
@@ -445,16 +408,13 @@ pub fn terminate_on_sigpipe() -> io::Result<()> {
     Ok(())
 }
 
-/// Runs `write`, which writes like a subshell or a child process of an upstream script, such
-/// as `printf` in a subshell or `sed`, which `SIGPIPE` terminates instead of the shell.
+/// Runs `write` as if it were a subshell or child command of the script (e.g. `printf` in a
+/// subshell, or `sed`).
 ///
-/// With the handler of [`terminate_on_sigpipe`], writing to a closed pipe meanwhile makes
-/// `write` fail with a broken pipe error, which the caller handles like the shell handles the
-/// exit status of that command (see [`script_write_error_status`]). If `SIGPIPE` was received
-/// although `write` didn't fail like that, it was sent to the process, which is then
-/// terminated by it. A `SIGPIPE` sent to the process while `write` itself fails with a broken
-/// pipe error cannot be told apart from the one caused by that write, so it is handled as
-/// that failure.
+/// With [`terminate_on_sigpipe`] active, a closed pipe makes `write` fail with a broken pipe
+/// error, which the caller maps to an exit status with [`script_write_error_status`]. A
+/// `SIGPIPE` received without such a failure was sent from outside, so the process is
+/// terminated by it.
 ///
 /// `write` must not run in more than one thread at a time.
 ///
@@ -479,14 +439,12 @@ pub fn write_as_subshell<T>(write: impl FnOnce() -> io::Result<T>) -> io::Result
     write()
 }
 
-/// Installs handlers that make `SIGALRM`, `SIGINFO` (on the platforms that have it) and
-/// `SIGUSR1` request showing the progress of the file being processed (see
-/// [`take_progress_request`]) instead of terminating the process.
+/// Makes [`PROGRESS_SIGNALS`] request a progress update (see [`take_progress_request`])
+/// instead of terminating the process.
 ///
-/// Mirrors `message_init()` from upstream xz: the handlers are installed even if the parent
-/// process has left the signals ignored, and `SA_RESTART` is not used, so a blocking read or
-/// write is interrupted and then retried. Child processes get the default action for these
-/// signals.
+/// The handlers are installed even if the parent left these signals ignored, as XZ Utils
+/// does. Without `SA_RESTART`, a blocking read or write is interrupted and retried, which
+/// lets the progress line update promptly.
 ///
 /// Does nothing on non-Unix platforms.
 ///
@@ -510,12 +468,8 @@ pub(crate) fn install_progress_signal_handlers() -> io::Result<()> {
     Ok(())
 }
 
-/// Installs a handler of `SIGTSTP` that stops the process like its default action, so that
-/// the time during which it is stopped can be left out of the elapsed time (see
-/// [`stopped_time`]), unless the parent process has left the signal ignored.
-///
-/// Mirrors how `signals_init()` from upstream xz installs `mytime_sigtstp_handler()`, which
-/// stops the process with `SIGSTOP`. Child processes get the default action.
+/// Installs a `SIGTSTP` handler that stops the process and measures the stopped time (see
+/// [`stopped_time`]), unless the parent left the signal ignored.
 ///
 /// Does nothing on non-Unix platforms.
 ///
@@ -531,21 +485,18 @@ pub(crate) fn install_stop_handler() -> io::Result<()> {
     Ok(())
 }
 
-/// Returns `true` once after a signal has requested showing the progress of the file being
-/// processed (see [`install_progress_signal_handlers`]), like upstream checks and resets
-/// `progress_needs_updating`.
+/// Returns `true` once per progress request, clearing it.
 pub(crate) fn take_progress_request() -> bool {
     PROGRESS_REQUESTED.swap(false, Ordering::Relaxed)
 }
 
-/// Discards a request to show the progress that hasn't been taken, like upstream does when
-/// it starts updating the progress indicator of a file automatically.
+/// Drops a pending progress request, e.g. when automatic progress updates start.
 pub(crate) fn discard_progress_request() {
     PROGRESS_REQUESTED.store(false, Ordering::Relaxed);
 }
 
-/// Returns the total time during which the process has been stopped by `SIGTSTP` (see
-/// [`install_stop_handler`]), which is always zero on non-Unix platforms.
+/// Returns the total time the process has spent stopped by `SIGTSTP`; always zero on
+/// non-Unix platforms.
 pub(crate) fn stopped_time() -> Duration {
     #[cfg(unix)]
     {
@@ -567,19 +518,17 @@ enum Readiness {
     TimedOut,
 }
 
-/// Waits until `fd` is ready for the `poll()` `events` (`POLLIN` or `POLLOUT`), `pipe` is
-/// readable or `timeout` milliseconds have passed (forever if negative). A negative `pipe` is
-/// ignored.
+/// Waits until `fd` is ready for `events` (`POLLIN` or `POLLOUT`), `pipe` is readable, or
+/// `timeout` milliseconds pass (forever if negative). A negative `pipe` is ignored.
 ///
-/// This uses `poll()` like upstream, except on Apple platforms, where `select()` is used if
-/// the file descriptors fit into an `fd_set`: `poll()` doesn't report there that the writer
-/// of a FIFO has closed it, which leaves upstream xz waiting at the end of the input of a
-/// FIFO forever.
+/// On Apple platforms `select()` is preferred when the descriptors fit in an `fd_set`:
+/// there `poll()` doesn't report that a FIFO's writer has closed it, so it would wait forever
+/// at the end of FIFO input (XZ Utils has this bug).
 ///
 /// # Errors
 ///
-/// Returns the error of `poll()` or `select()`, which is [`io::ErrorKind::Interrupted`] if
-/// a signal was caught.
+/// Returns the error of `poll()`/`select()`; [`io::ErrorKind::Interrupted`] if a signal was
+/// caught.
 #[cfg(unix)]
 fn wait_with_pipe(
     fd: RawFd,
@@ -602,8 +551,7 @@ fn wait_with_pipe(
 ///
 /// # Errors
 ///
-/// Returns the error of `select()`. Like `poll()` in upstream, it is retried if it fails
-/// with `EAGAIN`.
+/// Returns the error of `select()`. `EAGAIN` is retried.
 #[cfg(target_vendor = "apple")]
 fn select_with_pipe(
     fd: RawFd,
@@ -679,8 +627,7 @@ fn select_with_pipe(
 ///
 /// # Errors
 ///
-/// Returns the error of `poll()`. Like upstream, `poll()` is retried if it fails with
-/// `EAGAIN`.
+/// Returns the error of `poll()`. `EAGAIN` is retried.
 #[cfg(unix)]
 fn poll_with_pipe(
     fd: RawFd,
@@ -718,22 +665,19 @@ fn poll_with_pipe(
     }
 }
 
-/// Waits until `fd` is ready for the `poll()` `events` (`POLLIN` or `POLLOUT`), `timeout`
-/// milliseconds have passed (forever if negative), or a signal that aborts the operation has
-/// been caught, like upstream `io_wait()`.
+/// Waits until `fd` is ready for `events` (`POLLIN` or `POLLOUT`), `timeout` milliseconds
+/// pass (forever if negative), or an abort signal is caught.
 ///
-/// The pipe of [`create_abort_pipe`] is polled too, so that a signal that is caught right
-/// before `poll()` is called doesn't leave it waiting.
+/// The self-pipe is polled too, so a signal caught just before the wait still ends it.
 ///
 /// # Returns
 ///
-/// `true` if `fd` is ready, or `false` if the timeout has passed.
+/// `true` if `fd` is ready, `false` on timeout.
 ///
 /// # Errors
 ///
-/// Returns the error of [`aborted_io_error`] if a signal that aborts the operation has been
-/// caught, [`io::ErrorKind::Interrupted`] if another signal was caught, and the other errors
-/// of `poll()`.
+/// [`aborted_io_error`] if an abort signal was caught, [`io::ErrorKind::Interrupted`] for
+/// other signals, and other `poll()` errors.
 #[cfg(unix)]
 pub(crate) fn wait_until_ready(
     fd: RawFd,
@@ -755,10 +699,9 @@ pub(crate) fn wait_until_ready(
     }
 }
 
-/// Returns `true` if the parent process has left `sig` ignored.
+/// Returns `true` if the parent process left `sig` ignored.
 ///
-/// The current action of `SIGPIPE` has been set by the Rust runtime, so the action it had
-/// when the process was started is used for it.
+/// For `SIGPIPE` the action at startup is used, since the Rust runtime has changed it since.
 #[cfg(unix)]
 fn is_ignored(sig: libc::c_int) -> bool {
     if sig == libc::SIGPIPE {
@@ -772,12 +715,10 @@ fn is_ignored(sig: libc::c_int) -> bool {
     queried && old.sa_sigaction == libc::SIG_IGN
 }
 
-/// Restores the default action of `SIGPIPE`, which terminates the process, unless the parent
-/// process has left it ignored.
+/// Restores the default (terminating) action of `SIGPIPE`, unless the parent left it ignored.
 ///
-/// This is for programs that don't call [`install_signal_handlers`]. The Rust runtime ignores
-/// `SIGPIPE`, but like upstream `xzdec` and `xz --list`, they are then terminated by it
-/// without an error message when standard output is a pipe that has been closed.
+/// For programs that don't call [`install_signal_handlers`], such as `xzdec` and
+/// `xz --list`: a closed output pipe should end them silently, as in C programs.
 ///
 /// Does nothing on non-Unix platforms.
 pub fn restore_default_sigpipe() {
@@ -789,12 +730,10 @@ pub fn restore_default_sigpipe() {
     }
 }
 
-/// Makes `command` start its program with `SIGPIPE` ignored if the parent process of this
-/// one has left it ignored.
+/// Makes `command` start with `SIGPIPE` ignored if our parent left it ignored.
 ///
-/// The Rust standard library restores the default action of `SIGPIPE` in child processes,
-/// while the commands that the upstream scripts run inherit it being ignored. Then, e.g.,
-/// `grep` reports writing to a closed pipe instead of being terminated by `SIGPIPE`.
+/// The standard library resets `SIGPIPE` to default in children, while commands run from a
+/// shell script would inherit the ignored state.
 ///
 /// Does nothing on non-Unix platforms.
 pub fn inherit_ignored_sigpipe(command: &mut std::process::Command) {
@@ -815,15 +754,10 @@ pub fn inherit_ignored_sigpipe(command: &mut std::process::Command) {
     let _ = command;
 }
 
-/// Returns `true` if writing to standard output that failed with a broken pipe must be
-/// reported as an error.
+/// Returns `true` if a broken pipe on standard output must be reported as an error.
 ///
-/// Like in upstream xz, it is not reported once [`install_signal_handlers`] has been called:
-/// `SIGPIPE` has then been caught and aborts the operation like the other signals, unless it
-/// was ignored, in which case the operation of the current file fails silently and the next
-/// files are processed. Programs that don't handle signals, like upstream `xzdec`, are
-/// terminated by `SIGPIPE` (see [`restore_default_sigpipe`]) or report the error if it is
-/// ignored.
+/// Once [`install_signal_handlers`] has run it isn't: `SIGPIPE` then aborts like the other
+/// signals, or, if ignored, the current file fails silently and the next one is processed.
 #[cfg(unix)]
 pub(crate) fn reports_broken_pipe() -> bool {
     !handlers_installed()
@@ -835,12 +769,8 @@ pub(crate) fn handlers_installed() -> bool {
     INSTALLED.load(Ordering::Relaxed)
 }
 
-/// Returns the exit status of a child process like a POSIX shell's `$?`: its exit code, or
-/// 128 plus the number of the signal that terminated it.
-///
-/// Like the upstream scripts, the wrappers use this to pass on that `grep`, `diff` or `cmp`
-/// was terminated by a signal, e.g. by `SIGPIPE` when standard output is a closed pipe.
-/// Returns `None` if neither is known.
+/// Returns a child's exit status as a POSIX shell's `$?`: the exit code, or 128 plus the
+/// terminating signal. `None` if neither is known.
 pub fn shell_exit_status(status: std::process::ExitStatus) -> Option<i32> {
     #[cfg(unix)]
     {
@@ -854,13 +784,11 @@ pub fn shell_exit_status(status: std::process::ExitStatus) -> Option<i32> {
     status.code()
 }
 
-/// Returns the exit status of a command of an upstream script, such as `printf ... || exit
-/// 2`, that failed to write to standard output with `err`: 128 plus `SIGPIPE` if standard
-/// output is a closed pipe, since the command is terminated by it, and `2` otherwise.
+/// Returns the exit status a script command like `printf ... || exit 2` would have after
+/// failing to write to standard output with `err`.
 ///
-/// The wrappers use this when they write to standard output themselves, because the Rust
-/// runtime ignores `SIGPIPE`. If the parent process has left `SIGPIPE` ignored, and on
-/// non-Unix platforms, writing to a closed pipe just fails, so the status is `2` then too.
+/// That is 128 plus `SIGPIPE` for a closed pipe (the command would be killed by it), and `2`
+/// otherwise, including when `SIGPIPE` is ignored and on non-Unix platforms.
 pub fn script_write_error_status(err: &io::Error) -> i32 {
     #[cfg(unix)]
     if err.kind() == io::ErrorKind::BrokenPipe && !is_ignored(libc::SIGPIPE) {
@@ -871,8 +799,7 @@ pub fn script_write_error_status(err: &io::Error) -> i32 {
     2
 }
 
-/// Returns the signal that has been caught by a handler of [`install_signal_handlers`], if
-/// any.
+/// Returns the caught signal, if any.
 pub fn caught_signal() -> Option<i32> {
     match CAUGHT_SIGNAL.load(Ordering::Relaxed) {
         0 => None,
@@ -885,14 +812,12 @@ pub(crate) fn user_abort() -> bool {
     caught_signal().is_some()
 }
 
-/// Returns `true` if a signal has been caught, recording that compression or decompression is
-/// given up because of it like [`aborted_io_error`] does for reading and writing.
-///
-/// This is the abort check of compression and decompression (see
+/// Abort check for the coder (see
 /// [`xz_core::options::CompressionOptions::with_abort_check`] and
-/// [`xz_core::options::DecompressionOptions::with_abort_check`]), which notices a signal
-/// without reading or writing: while the multi-threaded encoder or decoder waits for its
-/// worker threads, or while decompressing without writing any output, like `--test` does.
+/// [`xz_core::options::DecompressionOptions::with_abort_check`]).
+///
+/// Notices a signal when no I/O happens, e.g. while threaded coders wait for workers or
+/// `--test` produces no output. Records the abort like [`aborted_io_error`].
 pub(crate) fn coding_aborted() -> bool {
     let abort = user_abort();
     if abort {
@@ -901,34 +826,27 @@ pub(crate) fn coding_aborted() -> bool {
     abort
 }
 
-/// Records that reading, writing or opening a file is given up because a signal has been
-/// caught, and returns the error to fail it with.
+/// Records that I/O was given up because of a signal and returns the error to fail with.
 pub(crate) fn aborted_io_error() -> io::Error {
     IO_ABORTED.store(true, Ordering::Relaxed);
     io::Error::other("Interrupted by a signal")
 }
 
-/// Returns `true` if reading, writing or opening a file, or compressing or decompressing, has
-/// been given up because a signal was caught.
+/// Returns `true` if I/O or coding was given up because of a signal.
 ///
-/// Like upstream, the error that this makes the operation fail with is not reported, unlike
-/// an error that happens to occur after a signal has been caught.
+/// Such failures are not reported, unlike unrelated errors that happen after the signal.
 pub(crate) fn io_aborted() -> bool {
     IO_ABORTED.load(Ordering::Relaxed)
 }
 
-/// Terminates the process with the caught signal, if any, once all cleanup has been done.
-///
-/// Mirrors `signals_exit()` from upstream xz: the default action of the signal is restored
-/// and the signal is raised again, so that the parent sees that the process was terminated
-/// by it. Returns if no signal has been caught.
+/// Re-raises the caught signal with its default action, so the parent sees the process
+/// killed by it. Call after all cleanup. Returns if no signal was caught.
 pub fn exit_if_signaled() {
     #[cfg(unix)]
     if let Some(sig) = caught_signal() {
         raise_with_default_action(sig);
 
-        // The default action of all the hooked signals terminates the process, so this is
-        // reached only if raising the signal failed. Don't exit successfully anyway.
+        // Reached only if raising failed; still don't exit successfully.
         std::process::exit(1);
     }
 }
@@ -951,11 +869,10 @@ fn raise_with_default_action(sig: libc::c_int) {
     }
 }
 
-/// Blocks the hooked signals until it is dropped.
+/// Blocks the handled signals until dropped.
 ///
-/// Like `signals_block()` in upstream xz, this is used while completing an output file, so
-/// that the steps are not interrupted. A signal caught meanwhile is handled once the signals
-/// are unblocked. Nothing is blocked if the handlers have not been installed.
+/// Used while finishing an output file so those steps aren't interrupted; pending signals are
+/// delivered on drop. Does nothing if the handlers aren't installed.
 pub(crate) struct BlockedSignals {
     /// The signal mask to restore, if the signals were blocked
     #[cfg(unix)]
@@ -1003,18 +920,14 @@ enum Direction {
     Write,
 }
 
-/// A reader or writer that fails once a signal has been caught.
+/// A reader or writer that fails once an abort signal has been caught.
 ///
-/// Mirrors how `io_read()` and `io_write()` in upstream xz check `user_abort`: reading and
-/// writing that was interrupted by a signal is retried, unless the signal is one that aborts
-/// the operation. Since the handlers don't use `SA_RESTART`, a read or write that blocks (e.g.
-/// on a pipe or a terminal) is interrupted when such a signal is caught. With
-/// [`Self::nonblocking`], a read or write that would block waits instead, until it can be
-/// done or such a signal has been caught.
+/// Interrupted calls are retried unless the signal aborts the operation. Because handlers
+/// don't use `SA_RESTART`, a blocked read or write returns when such a signal arrives. With
+/// `nonblocking`, an operation that would block waits for readiness or the signal.
 pub struct AbortOnSignal<T> {
     inner: T,
-    /// The file descriptor of `inner` to wait for when reading or writing would block, if it
-    /// may be in non-blocking mode.
+    /// Descriptor of `inner` to wait on when an operation would block (non-blocking mode).
     #[cfg(unix)]
     fd: Option<RawFd>,
 }
@@ -1029,12 +942,11 @@ impl<T> AbortOnSignal<T> {
         }
     }
 
-    /// Wraps `inner`, whose file descriptor may be in non-blocking mode, like xz reads and
-    /// writes standard input and output and special files.
+    /// Wraps `inner`, whose descriptor may be in non-blocking mode (standard streams and
+    /// special files).
     ///
-    /// Like upstream `io_read()` and `io_write()`, a read or write that would block waits
-    /// with [`wait_until_ready`] until it can be done, so that a signal caught right before
-    /// it starts aborts it too.
+    /// An operation that would block waits with [`wait_until_ready`], so a signal caught
+    /// right before it still aborts it.
     #[cfg(unix)]
     pub(crate) fn nonblocking(inner: T) -> Self
     where
@@ -1047,8 +959,7 @@ impl<T> AbortOnSignal<T> {
         }
     }
 
-    /// Wraps `inner` like [`Self::new`], as non-blocking mode isn't used on non-Unix
-    /// platforms.
+    /// Same as [`Self::new`]; non-blocking mode isn't used on non-Unix platforms.
     #[cfg(not(unix))]
     pub(crate) fn nonblocking(inner: T) -> Self {
         Self::new(inner)
@@ -1063,9 +974,8 @@ impl<T> AbortOnSignal<T> {
         }
     }
 
-    /// Runs `op`, which reads or writes in `direction`, on the inner reader or writer,
-    /// retrying it when it is interrupted or, with [`Self::nonblocking`], once it would no
-    /// longer block, unless a signal has been caught.
+    /// Runs `op` on the inner value, retrying after `EINTR` and, in non-blocking mode, after
+    /// waiting for readiness. Stops once an abort signal has been caught.
     fn retry<R>(
         &mut self,
         direction: Direction,
@@ -1113,8 +1023,7 @@ impl<T: io::Write> io::Write for AbortOnSignal<T> {
     }
 }
 
-/// Seeking isn't interrupted by signals, so like in upstream xz, it is neither checked nor
-/// retried.
+/// Seeking isn't interrupted by signals, so it is neither checked nor retried.
 impl<T: io::Seek> io::Seek for AbortOnSignal<T> {
     fn seek(&mut self, pos: io::SeekFrom) -> io::Result<u64> {
         self.inner.seek(pos)
@@ -1127,10 +1036,8 @@ mod tests {
 
     use super::AbortOnSignal;
 
-    /// Test that, like with the self-pipe of upstream, waiting for a file descriptor ends
-    /// once the pipe that the signal handler writes to is readable, even if the file
-    /// descriptor isn't ready, and otherwise once it is ready or the timeout has passed,
-    /// both with `poll()` and with the way used on this platform.
+    /// Waiting ends when the self-pipe is readable, when the descriptor is ready, or on
+    /// timeout, both with `poll()` and with the platform's preferred method.
     #[cfg(unix)]
     #[test]
     fn waiting_ends_once_abort_pipe_is_readable() {
@@ -1170,8 +1077,7 @@ mod tests {
         }
     }
 
-    /// Test that waiting for a FIFO ends once its writer has closed it, which `poll()` on
-    /// Apple platforms doesn't report.
+    /// Waiting on a FIFO ends once its writer closes it (Apple's `poll()` misses this).
     #[cfg(unix)]
     #[test]
     fn waiting_for_fifo_ends_once_writer_closes_it() {
@@ -1208,8 +1114,7 @@ mod tests {
         assert_eq!(reader.read(&mut buf).unwrap(), 0);
     }
 
-    /// Test that reading and writing a file descriptor in non-blocking mode waits until it
-    /// can be done instead of failing when it would block.
+    /// Non-blocking reads and writes wait for readiness instead of failing with `WouldBlock`.
     #[cfg(unix)]
     #[test]
     fn nonblocking_io_waits_until_ready() {
