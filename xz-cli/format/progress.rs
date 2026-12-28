@@ -13,8 +13,8 @@ use std::io::{self, IsTerminal};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use xz_core::config::StreamSummary;
-use xz_core::pipeline::FailedCoder;
+use xz_pipeline::config::StreamSummary;
+use xz_pipeline::pipeline::FailedCoder;
 
 use crate::config::{CliConfig, OperationMode};
 use crate::signals;

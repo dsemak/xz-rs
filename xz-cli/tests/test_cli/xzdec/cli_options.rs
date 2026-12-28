@@ -1,4 +1,4 @@
-use xz_core::LiblzmaVersion;
+use xz_pipeline::LiblzmaVersion;
 
 use crate::add_test;
 use crate::common::{generate_random_data, generated_text, Fixture};

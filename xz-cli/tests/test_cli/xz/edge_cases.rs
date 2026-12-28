@@ -1,7 +1,7 @@
 use std::io::Cursor;
 
-use xz_core::options::DecompressionOptions;
-use xz_core::pipeline::decompress;
+use xz_pipeline::options::DecompressionOptions;
+use xz_pipeline::pipeline::decompress;
 
 use crate::add_test;
 use crate::common::{

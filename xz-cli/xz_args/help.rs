@@ -4,8 +4,8 @@
 //! Utils, not this implementation), and the version names this implementation. The other
 //! programs and scripts follow the same rule.
 
-use xz_core::options::{default_mt_memlimit, total_ram};
-use xz_core::{cpu_threads, LiblzmaVersion};
+use xz_pipeline::options::{default_mt_memlimit, total_ram};
+use xz_pipeline::{cpu_threads, LiblzmaVersion};
 
 use crate::args::Limits;
 use crate::utils::bytes::round_up_to_mib;

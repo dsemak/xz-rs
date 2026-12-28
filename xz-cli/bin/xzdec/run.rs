@@ -9,7 +9,7 @@ use xz_cli::{
     run_cli_with_stdout, BufferedStdout, CliConfig, Diagnostic, DiagnosticCause, Error, ExitStatus,
     IoErrorNoCode, Warning,
 };
-use xz_core::BackendError;
+use xz_pipeline::BackendError;
 
 use crate::opts::{Tool, XzDecOpts};
 

@@ -2,9 +2,9 @@ use std::ffi::OsStr;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 
-use xz_core::config::{DecodeMode, StreamSummary};
-use xz_core::options::CompressionOptions;
-use xz_core::pipeline::compress;
+use xz_pipeline::config::{DecodeMode, StreamSummary};
+use xz_pipeline::options::CompressionOptions;
+use xz_pipeline::pipeline::compress;
 
 use super::*;
 use crate::error::WarningSink;
@@ -781,7 +781,8 @@ fn decompress_reports_unsupported_check_before_later_output() {
         DecompressionEvent::Warning(
             Warning::UnsupportedCheck,
             Some(StreamSummary {
-                bytes_read: (UNSUPPORTED_CHECK_XZ.len() + xz_core::XZ_STREAM_HEADER_SIZE) as u64,
+                bytes_read: (UNSUPPORTED_CHECK_XZ.len() + xz_pipeline::XZ_STREAM_HEADER_SIZE)
+                    as u64,
                 bytes_written: hello.len() as u64,
             }),
         ),

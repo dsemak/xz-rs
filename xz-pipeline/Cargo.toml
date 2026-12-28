@@ -1,5 +1,5 @@
 [package]
-name = "xz-core"
+name = "xz-pipeline"
 version.workspace = true
 edition.workspace = true
 authors.workspace = true

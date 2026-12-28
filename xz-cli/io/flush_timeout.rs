@@ -5,7 +5,7 @@ use std::io::{self, Read};
 use std::os::fd::{AsRawFd, RawFd};
 use std::time::{Duration, Instant};
 
-use xz_core::pipeline::FlushTimeout;
+use xz_pipeline::pipeline::FlushTimeout;
 
 use crate::signals;
 
@@ -13,7 +13,7 @@ use crate::signals;
 ///
 /// After some input has been read, a read fails with [`FlushTimeout`] if nothing more
 /// arrives within the timeout, which makes the encoder flush (see
-/// [`xz_core::options::CompressionOptions::with_flush_on_timeout`]). The timer restarts with
+/// [`xz_pipeline::options::CompressionOptions::with_flush_on_timeout`]). The timer restarts with
 /// the next input; until then reads wait indefinitely since there is nothing to flush. In
 /// non-blocking mode such a read fails with [`io::ErrorKind::WouldBlock`] instead (see
 /// [`signals::AbortOnSignal::nonblocking`]).

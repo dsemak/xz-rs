@@ -3,8 +3,8 @@
 use std::num::NonZeroU64;
 use std::time::Duration;
 
-use xz_core::options::total_ram;
-pub use xz_core::options::BlockListEntry;
+use xz_pipeline::options::total_ram;
+pub use xz_pipeline::options::BlockListEntry;
 
 use crate::error::Error;
 use crate::utils::nonprint::mask_arg;

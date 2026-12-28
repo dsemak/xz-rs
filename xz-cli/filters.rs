@@ -12,8 +12,8 @@
 
 use std::collections::BTreeMap;
 
-use xz_core::options::lzma1::{Lzma1Options, MatchFinder, Mode};
-use xz_core::options::{
+use xz_pipeline::options::lzma1::{Lzma1Options, MatchFinder, Mode};
+use xz_pipeline::options::{
     encoder_filters_help, parse_filter_chain, BcjOptions, Compression, DeltaOptions, FilterConfig,
     FilterOptions, FilterType, LzmaOptions,
 };

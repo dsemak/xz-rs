@@ -11,7 +11,7 @@
 //! ```rust
 //! use std::io::Cursor;
 //!
-//! use xz_core::{
+//! use xz_pipeline::{
 //!     options::CompressionOptions,
 //!     pipeline::compress,
 //! };
@@ -38,7 +38,7 @@
 //! ```rust
 //! use std::io::Cursor;
 //!
-//! use xz_core::{
+//! use xz_pipeline::{
 //!     options::CompressionOptions,
 //!     options::DecompressionOptions,
 //!     pipeline::compress,
@@ -71,7 +71,7 @@
 //! ```rust
 //! use std::io::Cursor;
 //!
-//! use xz_core::{
+//! use xz_pipeline::{
 //!     options::CompressionOptions,
 //!     pipeline::compress_async,
 //! };
@@ -102,7 +102,7 @@
 //!
 //! use lzma_safe::encoder::options::{Compression, IntegrityCheck};
 //!
-//! use xz_core::{
+//! use xz_pipeline::{
 //!     options::CompressionOptions,
 //!     Threading,
 //! };
@@ -117,7 +117,7 @@
 //! ### Secure Decompression
 //!
 //! ```rust
-//! use xz_core::{
+//! use xz_pipeline::{
 //!     options::DecompressionOptions,
 //!     config::DecodeMode,
 //! };

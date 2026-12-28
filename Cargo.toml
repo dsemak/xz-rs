@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["lzma-safe", "xz-cli", "xz-core"]
+members = ["lzma-safe", "xz-cli", "xz-pipeline"]
 
 [workspace.package]
 version = "0.1.1"

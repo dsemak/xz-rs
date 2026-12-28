@@ -6,7 +6,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use xz_core::{
+use xz_pipeline::{
     config::{EncodeFormat, StreamSummary},
     file_info,
     options::lzma1::Lzma1Options,
@@ -19,7 +19,7 @@ use xz_core::{
         prepare_compress, prepare_decompress, FailedCoder, PreparedCompression,
         PreparedDecompression, ProgressSink,
     },
-    BackendError, Error as CoreError, UnknownInputPolicy, XZ_STREAM_HEADER_SIZE,
+    BackendError, Error as PipelineError, UnknownInputPolicy, XZ_STREAM_HEADER_SIZE,
 };
 
 use crate::config::CliConfig;
@@ -37,19 +37,19 @@ use crate::utils::numeric::format_int;
 /// `--format=lzip` is rejected for compression during argument parsing, so it never gets here.
 fn resolve_encode_format(config: &CliConfig) -> EncodeFormat {
     match config.format {
-        xz_core::config::DecodeMode::Lzma => EncodeFormat::Lzma,
-        xz_core::config::DecodeMode::Raw => EncodeFormat::Raw,
-        xz_core::config::DecodeMode::Auto
-        | xz_core::config::DecodeMode::Xz
-        | xz_core::config::DecodeMode::Lzip => EncodeFormat::Xz,
+        xz_pipeline::config::DecodeMode::Lzma => EncodeFormat::Lzma,
+        xz_pipeline::config::DecodeMode::Raw => EncodeFormat::Raw,
+        xz_pipeline::config::DecodeMode::Auto
+        | xz_pipeline::config::DecodeMode::Xz
+        | xz_pipeline::config::DecodeMode::Lzip => EncodeFormat::Xz,
     }
 }
 
-/// Returns a human-readable error message corresponding to a `CoreError`.
-fn xz_message_from_core_error(err: &CoreError) -> String {
+/// Returns a human-readable error message corresponding to a `PipelineError`.
+fn xz_message_from_pipeline_error(err: &PipelineError) -> String {
     match err {
-        CoreError::Backend(backend) => backend.xz_message().to_string(),
-        CoreError::InvalidOption(message) => message.clone(),
+        PipelineError::Backend(backend) => backend.xz_message().to_string(),
+        PipelineError::InvalidOption(message) => message.clone(),
         _ => err.to_string(),
     }
 }
@@ -61,12 +61,15 @@ fn xz_message_from_core_error(err: &CoreError) -> String {
 /// [`crate::io::OutputFile::abort`] rewrites them. Memory limit errors keep both numbers for the
 /// second line (see [`Error::detail`]), and filter chain changes keep the chain number for the
 /// fatal error (see [`Error::is_fatal`]).
-fn diagnostic_from_core_error(err: CoreError, to_error: fn(String) -> Error) -> DiagnosticCause {
+fn diagnostic_from_pipeline_error(
+    err: PipelineError,
+    to_error: fn(String) -> Error,
+) -> DiagnosticCause {
     match err {
-        CoreError::Read(source) => DiagnosticCause::from(Error::ReadInput {
+        PipelineError::Read(source) => DiagnosticCause::from(Error::ReadInput {
             source: IoErrorNoCode::new(source),
         }),
-        CoreError::Write(source) => match source.downcast::<SeekError>() {
+        PipelineError::Write(source) => match source.downcast::<SeekError>() {
             Ok(seek) => DiagnosticCause::from(Error::SeekSparseOutput {
                 path: None,
                 source: IoErrorNoCode::new(seek.into_inner()),
@@ -75,19 +78,19 @@ fn diagnostic_from_core_error(err: CoreError, to_error: fn(String) -> Error) -> 
                 source: IoErrorNoCode::new(source),
             }),
         },
-        CoreError::MemlimitTooLow {
+        PipelineError::MemlimitTooLow {
             required, limit, ..
         } => DiagnosticCause::from(Error::MemlimitTooLow { required, limit }),
-        CoreError::MemlimitExceeded { required, limit } => {
+        PipelineError::MemlimitExceeded { required, limit } => {
             DiagnosticCause::from(Error::MemlimitExceeded { required, limit })
         }
-        CoreError::FilterChainChange { chain, source } => {
+        PipelineError::FilterChainChange { chain, source } => {
             DiagnosticCause::from(Error::FilterChainChange {
                 chain,
                 message: source.xz_message().to_string(),
             })
         }
-        err => DiagnosticCause::from(to_error(xz_message_from_core_error(&err))),
+        err => DiagnosticCause::from(to_error(xz_message_from_pipeline_error(&err))),
     }
 }
 
@@ -237,7 +240,7 @@ fn apply_threads_for_compression(
     }
 
     options
-        .with_threads(xz_core::Threading::Exact(threads))
+        .with_threads(xz_pipeline::Threading::Exact(threads))
         .with_force_mt(config.force_mt)
 }
 
@@ -313,7 +316,7 @@ fn build_compression_options(config: &CliConfig) -> Result<CompressionOptions> {
 /// [`Error::UnsupportedCompressionSettings`] (e.g. no LZMA filter at the end of a chain or a
 /// too large `--block-size`) or [`Error::MemlimitTooLow`].
 pub fn check_compression_settings(config: &CliConfig, program: &str) -> Result<()> {
-    let raw = config.format == xz_core::config::DecodeMode::Raw;
+    let raw = config.format == xz_pipeline::config::DecodeMode::Raw;
     match config.mode {
         crate::config::OperationMode::Compress => {}
         crate::config::OperationMode::List => return Ok(()),
@@ -356,7 +359,7 @@ pub fn check_compression_settings(config: &CliConfig, program: &str) -> Result<(
 
     let (adjustments, result) = match options.memlimit_adjustments() {
         Ok(adjustments) => (adjustments, Ok(())),
-        Err(CoreError::MemlimitTooLow {
+        Err(PipelineError::MemlimitTooLow {
             required,
             limit,
             adjustments,
@@ -366,7 +369,7 @@ pub fn check_compression_settings(config: &CliConfig, program: &str) -> Result<(
         }
         // Settings whose memory usage can't be computed (an invalid chain, a Block size too
         // large for the multi-threaded encoder) are rejected up front.
-        Err(CoreError::Backend(BackendError::OptionsError)) => {
+        Err(PipelineError::Backend(BackendError::OptionsError)) => {
             return Err(DiagnosticCause::from(Error::UnsupportedCompressionSettings));
         }
         Err(_) => return Ok(()),
@@ -499,13 +502,13 @@ fn check_raw_decompression_settings(config: &CliConfig, program: &str) -> Result
         return Ok(());
     };
     match options.validate() {
-        Err(CoreError::MemlimitTooLow {
+        Err(PipelineError::MemlimitTooLow {
             required, limit, ..
         }) => Err(DiagnosticCause::from(Error::MemlimitTooLow {
             required,
             limit,
         })),
-        Err(CoreError::Backend(BackendError::OptionsError)) => {
+        Err(PipelineError::Backend(BackendError::OptionsError)) => {
             Err(DiagnosticCause::from(Error::UnsupportedCompressionSettings))
         }
         _ => Ok(()),
@@ -592,7 +595,7 @@ pub(crate) fn start_compression<R: io::Read>(
 ) -> Result<PreparedCompression<R>> {
     let options = build_compression_options(config)?;
     prepare_compress(input, &options)
-        .map_err(|e| diagnostic_from_core_error(e, |message| Error::Compression { message }))
+        .map_err(|e| diagnostic_from_pipeline_error(e, |message| Error::Compression { message }))
 }
 
 /// Runs a compression from [`start_compression`] into `output`, reporting to `progress` (see
@@ -608,7 +611,7 @@ pub(crate) fn finish_compression<R: io::Read>(
 ) -> Result<()> {
     compression
         .run_tracked(output, progress)
-        .map_err(|e| diagnostic_from_core_error(e, |message| Error::Compression { message }))?;
+        .map_err(|e| diagnostic_from_pipeline_error(e, |message| Error::Compression { message }))?;
     Ok(())
 }
 
@@ -639,7 +642,7 @@ fn decompression_memlimits(config: &CliConfig) -> (NonZeroU64, NonZeroU64) {
 fn decompresses_with_one_thread(config: &CliConfig) -> bool {
     match config.threads {
         Some(1) => true,
-        Some(0) | None => xz_core::cpu_threads() == 1,
+        Some(0) | None => xz_pipeline::cpu_threads() == 1,
         Some(_) => false,
     }
 }
@@ -664,12 +667,12 @@ fn apply_threads_for_decompression(
 
     if matches!(
         config.format,
-        xz_core::config::DecodeMode::Lzma | xz_core::config::DecodeMode::Lzip
+        xz_pipeline::config::DecodeMode::Lzma | xz_pipeline::config::DecodeMode::Lzip
     ) {
         return options;
     }
 
-    options.with_threads(xz_core::Threading::Exact(threads))
+    options.with_threads(xz_pipeline::Threading::Exact(threads))
 }
 
 /// Returns the decoder flags for `config`.
@@ -846,8 +849,9 @@ pub(crate) fn start_decompression<R: io::Read>(
     for _ in take_unsupported_checks(&unsupported_checks) {
         warnings.warn(Warning::UnsupportedCheck);
     }
-    let decompression = result
-        .map_err(|e| diagnostic_from_core_error(e, |message| Error::Decompression { message }))?;
+    let decompression = result.map_err(|e| {
+        diagnostic_from_pipeline_error(e, |message| Error::Decompression { message })
+    })?;
 
     Ok(StartedDecompression {
         decompression,
@@ -877,7 +881,7 @@ impl<R: io::Read> StartedDecompression<R> {
         let result = self.decompression.run_tracked(output, &mut progress);
         report_unsupported_checks(&self.unsupported_checks, report);
         result.map_err(|e| {
-            diagnostic_from_core_error(e, |message| Error::Decompression { message })
+            diagnostic_from_pipeline_error(e, |message| Error::Decompression { message })
         })?;
         Ok(())
     }
@@ -892,7 +896,7 @@ fn build_decompression_options(
     config: &CliConfig,
     unsupported_checks: &Arc<UnsupportedChecks>,
 ) -> Result<DecompressionOptions> {
-    if config.format == xz_core::config::DecodeMode::Raw {
+    if config.format == xz_pipeline::config::DecodeMode::Raw {
         return build_raw_decompression_options(config);
     }
 
@@ -939,20 +943,20 @@ fn build_decompression_options(
 /// [`Error::ListFormatUnsupported`] for any other format.
 pub(crate) fn check_list_format(config: &CliConfig) -> Result<()> {
     match config.format {
-        xz_core::config::DecodeMode::Auto | xz_core::config::DecodeMode::Xz => Ok(()),
+        xz_pipeline::config::DecodeMode::Auto | xz_pipeline::config::DecodeMode::Xz => Ok(()),
         format => Err(DiagnosticCause::from(Error::ListFormatUnsupported {
-            lzma: format == xz_core::config::DecodeMode::Lzma,
+            lzma: format == xz_pipeline::config::DecodeMode::Lzma,
         })),
     }
 }
 
 /// Converts an error from reading `--list` information.
-fn list_error(err: CoreError) -> DiagnosticCause {
+fn list_error(err: PipelineError) -> DiagnosticCause {
     match err {
-        CoreError::Io(source) => DiagnosticCause::from(Error::SeekInput {
+        PipelineError::Io(source) => DiagnosticCause::from(Error::SeekInput {
             source: IoErrorNoCode::new(source),
         }),
-        err => diagnostic_from_core_error(err, |message| Error::FileInfoExtraction { message }),
+        err => diagnostic_from_pipeline_error(err, |message| Error::FileInfoExtraction { message }),
     }
 }
 
@@ -1010,10 +1014,12 @@ pub(crate) fn list_file_with<W: io::Write>(
 mod tests {
     use std::num::NonZeroU64;
 
-    use xz_core::options::{default_mt_memlimit, FilterType, MemlimitAdjustment};
-    use xz_core::Error as CoreError;
+    use xz_pipeline::options::{default_mt_memlimit, FilterType, MemlimitAdjustment};
+    use xz_pipeline::Error as PipelineError;
 
-    use super::{decompression_memlimits, diagnostic_from_core_error, memlimit_adjustment_message};
+    use super::{
+        decompression_memlimits, diagnostic_from_pipeline_error, memlimit_adjustment_message,
+    };
     use crate::config::CliConfig;
     use crate::error::{Diagnostic, Error};
     use crate::io::SeekError;
@@ -1030,7 +1036,7 @@ mod tests {
             ),
         ];
         for (err, message) in cases {
-            let cause = diagnostic_from_core_error(CoreError::Write(err), |message| {
+            let cause = diagnostic_from_pipeline_error(PipelineError::Write(err), |message| {
                 Error::Decompression { message }
             });
             let diagnostic = Diagnostic::new(cause, "xz", Some(std::path::Path::new("input")));

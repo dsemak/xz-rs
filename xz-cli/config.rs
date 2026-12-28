@@ -5,8 +5,8 @@ use std::ffi::OsString;
 use std::num::NonZeroU64;
 use std::time::Duration;
 
-use xz_core::config::DecodeMode;
-use xz_core::options::{BlockListEntry, FilterConfig, IntegrityCheck};
+use xz_pipeline::config::DecodeMode;
+use xz_pipeline::options::{BlockListEntry, FilterConfig, IntegrityCheck};
 
 /// Default buffer size for file I/O operations
 pub const DEFAULT_BUFFER_SIZE: usize = 512 * 1024;
@@ -102,7 +102,7 @@ pub struct CliConfig {
     /// Refuse to read compressed data from, or write it to, a terminal
     pub refuse_terminal: bool,
     /// Let the decoder detect the input format instead of checking it first, as `xzdec`
-    /// and `lzmadec` do (see [`xz_core::UnknownInputPolicy::Decode`])
+    /// and `lzmadec` do (see [`xz_pipeline::UnknownInputPolicy::Decode`])
     pub leave_format_to_decoder: bool,
 }
 

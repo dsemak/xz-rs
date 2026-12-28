@@ -167,7 +167,7 @@ where
     };
     let (result_tx, result_rx) = oneshot::channel();
     std::thread::Builder::new()
-        .name("xz-core-coder".to_owned())
+        .name("xz-coder".to_owned())
         .spawn(move || {
             let result = panic::catch_unwind(AssertUnwindSafe(|| coder(input, output)));
             // The receiver is gone only if the future has been dropped.
@@ -1560,7 +1560,8 @@ mod tests {
     impl TempDir {
         /// Creates a new directory named after `name` in the temporary directory.
         fn new(name: &str) -> Self {
-            let path = std::env::temp_dir().join(format!("xz-core-{name}-{}", std::process::id()));
+            let path =
+                std::env::temp_dir().join(format!("xz-pipeline-{name}-{}", std::process::id()));
             std::fs::create_dir_all(&path).unwrap();
             Self(path)
         }

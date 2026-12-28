@@ -127,7 +127,7 @@ libc = "0.2"
 thiserror = "2.0"
 tempfile = "3.8"
 tokio = { workspace = true }
-xz-core = { path = "../xz-core" }
+xz-pipeline = { path = "../xz-pipeline" }
 
 [dev-dependencies]
 which = "4.4"

@@ -7,7 +7,7 @@ mod opts;
 mod run;
 
 use opts::Tool;
-use xz_core::config::DecodeMode;
+use xz_pipeline::config::DecodeMode;
 
 /// `xzdec` decodes only the `.xz` format.
 const XZDEC: Tool = Tool {

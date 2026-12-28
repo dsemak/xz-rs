@@ -8,8 +8,8 @@ use std::fmt;
 use std::io::{self, IsTerminal, Write};
 use std::path::Path;
 
-use xz_core::file_info::{BlockDetails, BlockInfo, FileInfo, StreamInfo};
-use xz_core::options::FilterType;
+use xz_pipeline::file_info::{BlockDetails, BlockInfo, FileInfo, StreamInfo};
+use xz_pipeline::options::FilterType;
 
 use crate::config::CliConfig;
 use crate::error::{DiagnosticCause, Error, IoErrorNoCode, Result};

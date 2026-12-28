@@ -323,7 +323,7 @@ add_test!(decompression_has_no_limit_by_default, async {
     let mut fixture = Fixture::with_file("input", b"");
     let mut compressed = compress_with(&mut fixture, &["--format=lzma", "-0", "-c"], b"data").await;
     // Declare a 384 MiB dictionary: the smallest the `.lzma` decoder accepts above the
-    // 256 MiB default limit of `xz-core`. It is allocated but not used.
+    // 256 MiB default limit of `xz-pipeline`. It is allocated but not used.
     compressed[1..5].copy_from_slice(&(384u32 << 20).to_le_bytes());
 
     let output = fixture

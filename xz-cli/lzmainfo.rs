@@ -6,7 +6,7 @@ use std::io::{self, Read, Write};
 use std::path::Path;
 use std::process;
 
-use xz_core::{BackendError, Lzma1Properties, LZMA_ALONE_HEADER_SIZE};
+use xz_pipeline::{BackendError, Lzma1Properties, LZMA_ALONE_HEADER_SIZE};
 
 use crate::error::IoErrorNoCode;
 use crate::io::{stdin, BufferedStdout};

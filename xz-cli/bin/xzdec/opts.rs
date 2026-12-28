@@ -6,8 +6,8 @@ use std::path::PathBuf;
 use xz_cli::{
     exit_success, parse_xzdec_args, write_stdout, CliConfig, OperationMode, XzdecCommand,
 };
-use xz_core::config::DecodeMode;
-use xz_core::LiblzmaVersion;
+use xz_pipeline::config::DecodeMode;
+use xz_pipeline::LiblzmaVersion;
 
 /// A small single-format decompressor: `xzdec` or `lzmadec`.
 ///
@@ -69,7 +69,7 @@ impl XzDecOpts {
             mt_memory_limit: None,
             extreme: false,
             format,
-            check: xz_core::options::IntegrityCheck::Crc64,
+            check: xz_pipeline::options::IntegrityCheck::Crc64,
             filters: Vec::new(),
             block_filters: BTreeMap::new(),
             block_size: None,

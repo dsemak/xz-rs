@@ -9,7 +9,7 @@ mod opts;
 mod run;
 
 use opts::Tool;
-use xz_core::config::DecodeMode;
+use xz_pipeline::config::DecodeMode;
 
 /// `lzmadec` decodes only the `.lzma` format.
 const LZMADEC: Tool = Tool {

@@ -104,7 +104,7 @@ fn submodule_is_the_release_of_the_pages() {
 
     let [major, minor, patch] = RELEASE;
     assert_eq!(
-        xz_core::LiblzmaVersion::HEADER_NUMBER,
+        xz_pipeline::LiblzmaVersion::HEADER_NUMBER,
         major * 10_000_000 + minor * 10_000 + patch * 10 + 2,
         "`liblzma-sys` bundles another release: bump the submodule to it"
     );

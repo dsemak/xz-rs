@@ -813,8 +813,8 @@ pub(crate) fn user_abort() -> bool {
 }
 
 /// Abort check for the coder (see
-/// [`xz_core::options::CompressionOptions::with_abort_check`] and
-/// [`xz_core::options::DecompressionOptions::with_abort_check`]).
+/// [`xz_pipeline::options::CompressionOptions::with_abort_check`] and
+/// [`xz_pipeline::options::DecompressionOptions::with_abort_check`]).
 ///
 /// Notices a signal when no I/O happens, e.g. while threaded coders wait for workers or
 /// `--test` produces no output. Records the abort like [`aborted_io_error`].

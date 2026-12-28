@@ -6,7 +6,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use xz_core::config::DecodeMode;
+use xz_pipeline::config::DecodeMode;
 
 use crate::config::{CliConfig, OperationMode, DEFAULT_BUFFER_SIZE};
 use crate::error::{DiagnosticCause, Error, IoErrorNoCode, Result, Warning};

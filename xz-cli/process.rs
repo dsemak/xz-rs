@@ -5,8 +5,8 @@ use std::io;
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 
-use xz_core::config::StreamSummary;
-use xz_core::pipeline::{FailedCoder, PreparedCompression, ProgressSink};
+use xz_pipeline::config::StreamSummary;
+use xz_pipeline::pipeline::{FailedCoder, PreparedCompression, ProgressSink};
 
 use crate::config::{CliConfig, OperationMode};
 use crate::error::{

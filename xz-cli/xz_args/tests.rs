@@ -1,6 +1,6 @@
 use std::num::NonZeroU64;
 
-use xz_core::options::{Compression, FilterConfig, FilterOptions, LzmaOptions};
+use xz_pipeline::options::{Compression, FilterConfig, FilterOptions, LzmaOptions};
 
 use super::*;
 use crate::error::format_option_error;
@@ -88,7 +88,7 @@ fn dict_size(filter: &FilterConfig) -> u32 {
 /// Returns the dictionary size of the preset `level`.
 fn preset_dict_size(level: u32) -> u32 {
     let preset = Compression::try_from(level).unwrap();
-    let options = xz_core::options::lzma1::Lzma1Options::from_preset(preset).unwrap();
+    let options = xz_pipeline::options::lzma1::Lzma1Options::from_preset(preset).unwrap();
     LzmaOptions::from(&options).dict_size
 }
 
@@ -466,7 +466,7 @@ fn memory_usage_limits() {
     ] {
         assert_eq!(config(args).compression_memory_limit, expected, "{args:?}");
     }
-    let total = xz_core::options::total_ram();
+    let total = xz_pipeline::options::total_ram();
     assert_eq!(config(&["-M", "50%"]).memory_limit, Some(total / 2));
 }
 
@@ -755,13 +755,13 @@ fn texts_are_printed_at_their_option() {
     assert!(version.starts_with("xz (xz-rs) "), "{version}");
     let robot = printed(Invocation::Xz, &["--robot", "-V"]);
     // The version number is that of the bundled liblzma headers.
-    let headers = xz_core::LiblzmaVersion::HEADER_NUMBER;
+    let headers = xz_pipeline::LiblzmaVersion::HEADER_NUMBER;
     assert_eq!(headers / 10_000_000, 5);
     assert_eq!(
         robot,
         format!(
             "XZ_VERSION={headers}\nLIBLZMA_VERSION={}\n",
-            xz_core::LiblzmaVersion::number()
+            xz_pipeline::LiblzmaVersion::number()
         )
     );
 
@@ -799,7 +799,7 @@ fn help_and_version_name_this_implementation() {
         format!(
             "xz (xz-rs) {}\nliblzma {}\n",
             env!("CARGO_PKG_VERSION"),
-            xz_core::LiblzmaVersion
+            xz_pipeline::LiblzmaVersion
         )
     );
 }
@@ -852,7 +852,7 @@ fn environment_options_come_first() {
     assert!(parsed.config.stdout);
     assert_eq!(parsed.config.quiet, 1);
 
-    let total = xz_core::options::total_ram();
+    let total = xz_pipeline::options::total_ram();
     let parsed = parse_env(
         Invocation::Unxz,
         &["-M", "5MiB"],

@@ -21,8 +21,8 @@ use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use xz_core::config::DecodeMode;
-use xz_core::options::{BlockListEntry, FilterType, IntegrityCheck};
+use xz_pipeline::config::DecodeMode;
+use xz_pipeline::options::{BlockListEntry, FilterType, IntegrityCheck};
 
 use crate::args::{
     parse_block_list, parse_block_size, parse_flush_timeout, Limits, MemlimitOption,

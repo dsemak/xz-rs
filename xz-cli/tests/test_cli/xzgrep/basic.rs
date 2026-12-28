@@ -84,7 +84,7 @@ add_test!(stdin_passthrough_uncompressed, async {
     assert!(out.stdout.contains("hello world"));
 });
 
-// Decompression has no memory usage limit, although `xz-core` has a default one.
+// Decompression has no memory usage limit, although `xz-pipeline` has a default one.
 add_test!(decompression_has_no_memory_limit, async {
     const FILE: &str = "big-dict.lzma";
 

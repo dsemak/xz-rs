@@ -1,6 +1,6 @@
-# xz-core
+# xz-pipeline
 
-`xz-core` provides a high-level, memory-safe streaming pipeline for
+`xz-pipeline` provides a high-level, memory-safe streaming pipeline for
 XZ (LZMA2) compression and decompression built on top of the `lzma-safe` bindings to liblzma.
 It offers synchronous and asynchronous adapters, strong defaults for security-sensitive workloads,
 and ergonomic configuration builders for production deployments.
@@ -21,7 +21,7 @@ and can be consumed either by version (once published) or via Git:
 
 ```toml
 [dependencies]
-xz-core = "0.1.1"
+xz-pipeline = "0.1.1"
 ```
 
 ### Feature Flags
@@ -34,7 +34,7 @@ Disable it with `default-features = false` if you only need the blocking API.
 ```rust
 use std::io::Cursor;
 
-use xz_core::{
+use xz_pipeline::{
     options::{CompressionOptions, DecompressionOptions},
     pipeline,
     Result,
@@ -91,7 +91,7 @@ use std::io::Cursor;
 use tokio::io::duplex;
 use tokio::task;
 
-use xz_core::{
+use xz_pipeline::{
     options::{CompressionOptions, DecompressionOptions},
     pipeline,
     Result,
@@ -138,7 +138,7 @@ use std::time::Duration;
 
 use lzma_safe::encoder::options::{Compression, IntegrityCheck};
 
-use xz_core::{
+use xz_pipeline::{
     config::DecodeMode,
     options::{CompressionOptions, DecompressionOptions},
     Threading,
@@ -168,7 +168,7 @@ while `DecodeMode` lets you pick between XZ, legacy LZMA, or auto-detection.
 
 ## Legacy `.lzma` Support
 
-`xz-core` supports decoding and encoding the legacy `.lzma` (LZMA_Alone) container via:
+`xz-pipeline` supports decoding and encoding the legacy `.lzma` (LZMA_Alone) container via:
 
 - `EncodeFormat::Lzma` for compression (LZMA1 only)
 - `DecodeMode::Lzma` for decompression
@@ -188,7 +188,7 @@ Built-in helpers zero buffers on allocation and wipe them on drop to reduce info
 
 ## Error Handling
 
-All fallible APIs return `xz_core::Result<T>` with the crate-wide `Error` enum. It distinguishes I/O failures,
+All fallible APIs return `xz_pipeline::Result<T>` with the crate-wide `Error` enum. It distinguishes I/O failures,
 liblzma backend errors, invalid configuration, unsupported threading, allocation limits,
 and compromised backend detection, while preserving the original sources for debugging.
 
@@ -197,7 +197,7 @@ and compromised backend detection, while preserving the original sources for deb
 Run the crate's unit and integration suite with:
 
 ```bash
-cargo test -p xz-core
+cargo test -p xz-pipeline
 ```
 
 ## License

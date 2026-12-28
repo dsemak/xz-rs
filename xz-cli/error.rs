@@ -4,7 +4,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use thiserror::Error;
-use xz_core::config::StreamSummary;
+use xz_pipeline::config::StreamSummary;
 
 use crate::io::{print_message, write_stderr};
 use crate::utils::bytes::round_up_to_mib;
