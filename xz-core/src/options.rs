@@ -1,4 +1,4 @@
-//! High-level configuration builders for XZ compression and decompression operations.
+//! Builders for compression and decompression options.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -37,7 +37,7 @@ pub use memlimit::{default_mt_memlimit, total_ram, MemlimitAdjustment, MemoryUsa
 const DEFAULT_INPUT_BUFFER: usize = 64 * 1024;
 const DEFAULT_OUTPUT_BUFFER: usize = 64 * 1024;
 
-/// Configuration builder for XZ compression operations.
+/// Compression options.
 #[derive(Debug, Clone)]
 pub struct CompressionOptions {
     level: Compression,
@@ -91,11 +91,11 @@ impl Default for CompressionOptions {
 /// A Block of `.xz` output in the list set with [`CompressionOptions::with_block_list`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BlockListEntry {
-    /// Number of the filter chain of the Block, where 0 is the default filter chain and the
-    /// others are set with [`CompressionOptions::with_block_filters`]
+    /// Filter chain of the Block: 0 is the default chain, others are set with
+    /// [`CompressionOptions::with_block_filters`]
     pub chain: u32,
-    /// Uncompressed size of the Block in bytes, where [`NonZeroU64::MAX`] means all the rest
-    /// of the input
+    /// Uncompressed size of the Block in bytes; [`NonZeroU64::MAX`] means the rest of the
+    /// input
     pub size: NonZeroU64,
 }
 
@@ -117,14 +117,12 @@ impl fmt::Debug for AbortCheck {
     }
 }
 
-/// Callback set with [`DecompressionOptions::with_unsupported_check_handler`] that learns
-/// about the Streams whose integrity check isn't supported.
+/// Callback set with [`DecompressionOptions::with_unsupported_check_handler`].
 #[derive(Clone)]
 pub(crate) struct UnsupportedCheckHandler(Arc<dyn Fn(u32, StreamSummary) + Send + Sync>);
 
 impl UnsupportedCheckHandler {
-    /// Reports a Stream whose integrity check with the Check ID `check_id` isn't supported,
-    /// reached at `position`.
+    /// Reports a Stream with the unsupported Check ID `check_id`, reached at `position`.
     pub(crate) fn report(&self, check_id: u32, position: StreamSummary) {
         (self.0)(check_id, position);
     }
@@ -152,7 +150,7 @@ pub(crate) enum BuiltEncoder {
 impl BuiltEncoder {
     /// Advances the encoder by one step like [`Encoder::process_with_status`].
     ///
-    /// Only the `.xz` encoder supports all flushing actions. The raw encoder supports
+    /// Only the `.xz` encoder supports every flushing action; the raw encoder supports
     /// [`lzma_safe::Action::SyncFlush`] if its filter chain does.
     pub(crate) fn process(
         &mut self,
@@ -167,13 +165,11 @@ impl BuiltEncoder {
         }
     }
 
-    /// Changes the filter chain of the `.xz` encoder to `chain`, which must be one of the
-    /// chains of the Blocks, for the following Blocks.
+    /// Switches the `.xz` encoder to filter chain `chain` for the following Blocks.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::FilterChainChange`] with the error of liblzma if the chain can't be
-    /// changed.
+    /// Returns [`Error::FilterChainChange`] if liblzma can't change the chain.
     pub(crate) fn change_chain(&mut self, chain: u32) -> Result<()> {
         match self {
             BuiltEncoder::Xz {
@@ -190,12 +186,8 @@ impl BuiltEncoder {
         }
     }
 
-    /// Returns the input the encoder has processed and how far the output it has produced
-    /// runs ahead of the output it has returned, as `(progress_in, unreturned_out)`.
-    ///
-    /// The multi-threaded `.xz` encoder buffers input that its threads haven't compressed
-    /// yet and output that it hasn't returned yet (see [`Encoder::progress`]). The other
-    /// encoders process all the input they consume and return all the output they produce.
+    /// Returns `(progress_in, unreturned_out)`: the input processed and the output produced
+    /// but not yet returned. Only the multi-threaded encoder has unreturned output.
     pub(crate) fn progress(&mut self) -> (u64, u64) {
         match self {
             BuiltEncoder::Xz { encoder, .. } => {
@@ -210,6 +202,7 @@ impl BuiltEncoder {
         }
     }
 
+    /// Returns `true` once the whole stream has been written.
     pub(crate) fn is_finished(&self) -> bool {
         match self {
             BuiltEncoder::Xz { encoder, .. } => encoder.is_finished(),
@@ -226,13 +219,11 @@ pub(crate) enum BuiltDecoder {
 }
 
 impl BuiltDecoder {
-    /// Advances the decoder by one step, reporting its status like
-    /// [`Decoder::process_with_status`].
+    /// Advances the decoder by one step like [`Decoder::process_with_status`].
     ///
     /// # Errors
     ///
-    /// Returns the error of the decoder together with the input consumed and the output
-    /// produced by the step before the error was detected.
+    /// Returns the error with the input consumed and output produced before it.
     pub(crate) fn process(
         &mut self,
         input: &[u8],
@@ -245,6 +236,7 @@ impl BuiltDecoder {
         }
     }
 
+    /// Returns `true` once the end of the stream has been reached.
     pub(crate) fn is_finished(&self) -> bool {
         match self {
             BuiltDecoder::Standard(dec) => dec.is_finished(),
@@ -252,12 +244,8 @@ impl BuiltDecoder {
         }
     }
 
-    /// Returns how far the progress of the decoder lags behind the input passed to it and
-    /// runs ahead of the output it has returned, as `(unprocessed_in, unreturned_out)`.
-    ///
-    /// The multi-threaded decoder buffers input that its threads haven't decoded yet and
-    /// output that it hasn't returned yet (see [`Decoder::progress`]). The other decoders
-    /// process all the input they consume and return all the output they produce.
+    /// Returns `(unprocessed_in, unreturned_out)`: input passed in but not yet decoded and
+    /// output decoded but not yet returned. Only the multi-threaded decoder has either.
     pub(crate) fn progress_backlog(&mut self) -> (u64, u64) {
         match self {
             BuiltDecoder::Standard(dec) => {
@@ -271,10 +259,8 @@ impl BuiltDecoder {
         }
     }
 
-    /// Converts an error returned by [`Self::process`] into the crate error.
-    ///
-    /// [`BackendError::MemLimitError`] becomes [`Error::MemlimitExceeded`] with the memory
-    /// usage the decoder needs, which upstream `xz` reports after the error.
+    /// Converts an error of [`Self::process`] into the crate error, adding the memory usage
+    /// to [`BackendError::MemLimitError`] so it can be reported.
     pub(crate) fn error(&self, err: BackendError) -> Error {
         match (self, err) {
             (BuiltDecoder::Standard(dec), BackendError::MemLimitError) => Error::MemlimitExceeded {
@@ -287,110 +273,75 @@ impl BuiltDecoder {
 }
 
 impl CompressionOptions {
-    /// Sets the compression level (preset).
-    ///
-    /// Compression levels balance between speed and compression ratio:
-    ///
-    /// - `Level0-Level3`: Fast compression, lower ratios
-    /// - `Level4-Level6`: Balanced (Level6 is default)
-    /// - `Level7-Level9`: Slower compression, higher ratios
+    /// Sets the compression preset (default `Level6`). Higher levels compress better and
+    /// slower.
     #[must_use]
     pub fn with_level(mut self, level: Compression) -> Self {
         self.level = level;
         self
     }
 
-    /// Sets the integrity check algorithm for the compressed stream.
+    /// Sets the integrity check.
     ///
-    /// Available options:
-    ///
-    /// - `None`: No integrity check (fastest, least secure)
-    /// - `Crc32`: Fast CRC32 checksum
-    /// - `Crc64`: Balanced CRC64 checksum (default for [`EncodeFormat::Xz`])
-    /// - `Sha256`: Cryptographic SHA-256 hash (slowest, most secure)
-    ///
-    /// If no check is set, `.xz` output uses `Crc64`, like upstream `xz`. The
-    /// [`EncodeFormat::Lzma`] and [`EncodeFormat::Raw`] formats can't store an integrity
-    /// check, so they use none by default and building the encoder fails if any check other
-    /// than `None` is set.
+    /// `.xz` output defaults to `Crc64`. [`EncodeFormat::Lzma`] and [`EncodeFormat::Raw`]
+    /// can't store a check, so building their encoder fails with any check but `None`.
     #[must_use]
     pub fn with_check(mut self, check: IntegrityCheck) -> Self {
         self.check = Some(check);
         self
     }
 
-    /// Configures the threading strategy for compression.
-    ///
-    /// - `Threading::Auto`: Use one thread per processor thread, with the multi-threaded
-    ///   `.xz` encoder even if there is only one
-    /// - `Threading::Exact(n)`: Use exactly `n` threads (subject to the memory usage limit)
+    /// Sets the number of threads (see [`Threading`]).
     #[must_use]
     pub fn with_threads(mut self, threads: Threading) -> Self {
         self.threads = threads;
         self
     }
 
-    /// Sets whether the `.xz` encoder is the multi-threaded one even if only one thread is
-    /// used (default `false`), like with `xz --threads=+1`.
+    /// Sets whether to use the multi-threaded `.xz` encoder even with one thread (default
+    /// `false`), like `xz --threads=+1`.
     ///
-    /// The multi-threaded encoder splits the input into blocks, so its output differs from
-    /// that of the single-threaded encoder. Like in upstream, an automatic number of threads
-    /// (see [`Threading::Auto`]) always selects the multi-threaded encoder.
+    /// The multi-threaded encoder splits the input into Blocks, so its output differs.
+    /// [`Threading::Auto`] always uses it.
     #[must_use]
     pub fn with_force_mt(mut self, force_mt: bool) -> Self {
         self.force_mt = force_mt;
         self
     }
 
-    /// Sets the size of the Blocks of `.xz` output in bytes of uncompressed data, like
-    /// `xz --block-size`.
+    /// Sets the uncompressed size of `.xz` Blocks, like `xz --block-size`.
     ///
-    /// Block size affects both compression ratio and memory usage:
-    ///
-    /// - Larger blocks: Better compression ratio, more memory usage
-    /// - Smaller blocks: Lower memory usage, potentially worse compression
-    ///
-    /// The multi-threaded encoder splits the input into Blocks of this size, and the
-    /// single-threaded encoder starts a new Block whenever this much input has been
-    /// compressed into the current one. If `None` (default), the multi-threaded encoder uses
-    /// a size determined by the filter chain, and the single-threaded encoder puts all input
-    /// into one Block unless [`Self::with_block_list`] is used.
+    /// Both encoders start a new Block after this much input. If `None` (default), the
+    /// multi-threaded encoder picks a size from the filter chain and the single-threaded one
+    /// writes a single Block unless [`Self::with_block_list`] is used.
     #[must_use]
     pub fn with_block_size(mut self, block_size: Option<NonZeroU64>) -> Self {
         self.block_size = block_size;
         self
     }
 
-    /// Sets the sizes and filter chains of the Blocks of `.xz` output, like `xz --block-list`
-    /// (default none).
+    /// Sets the sizes and filter chains of `.xz` Blocks, like `xz --block-list` (default
+    /// none).
     ///
-    /// A new Block is started after each of the given sizes of uncompressed data in turn,
-    /// and once the list has been used up, after every last size. A size of
-    /// [`NonZeroU64::MAX`] puts all the rest of the input into one Block. Blocks of the
-    /// single-threaded encoder larger than the size set with [`Self::with_block_size`] are
-    /// split further.
+    /// Blocks follow the list in turn, and the last size repeats once it is used up.
+    /// [`NonZeroU64::MAX`] puts the rest of the input into one Block. With the
+    /// single-threaded encoder, Blocks larger than [`Self::with_block_size`] are split.
     ///
-    /// Each Block is compressed with its filter chain: 0 is the default filter chain (see
-    /// [`Self::with_filters`]), and the others are those set with
-    /// [`Self::with_block_filters`]. Like upstream, only the chains of the list are used,
-    /// and building the encoder fails if one of them is not set.
+    /// Chain 0 is the default chain ([`Self::with_filters`]), others come from
+    /// [`Self::with_block_filters`]; building the encoder fails if a listed chain isn't set.
     ///
-    /// Unless a Block size is set, the Block size of the multi-threaded encoder is the largest
-    /// default Block size of the filter chains (see
-    /// [`lzma_safe::encoder::options::mt_block_size`]), reduced to the largest size in the
-    /// list, which saves memory, like upstream `xz` does.
+    /// Without a Block size, the multi-threaded encoder uses the largest default Block size
+    /// of the listed chains, capped at the largest listed size to save memory.
     #[must_use]
     pub fn with_block_list(mut self, block_list: Vec<BlockListEntry>) -> Self {
         self.block_list = block_list;
         self
     }
 
-    /// Sets the filter chain `chain`, which the Blocks of the list set with
-    /// [`Self::with_block_list`] can use, like `xz --filters1` to `--filters9` set the chains
-    /// 1 to 9. Setting chain 0 has no effect, as it is the default filter chain.
+    /// Sets filter chain `chain` for use in [`Self::with_block_list`], like
+    /// `xz --filters1` to `--filters9`. Chain 0 is the default chain and can't be set here.
     ///
-    /// The encoder changes the filter chain between Blocks, so the chains can be used only
-    /// with `.xz` output.
+    /// Only `.xz` output can change chains between Blocks.
     #[must_use]
     pub fn with_block_filters(mut self, chain: u32, filters: Vec<FilterConfig>) -> Self {
         if chain != 0 {
@@ -399,77 +350,56 @@ impl CompressionOptions {
         self
     }
 
-    /// Sets whether a read of the input that fails with the error of
-    /// [`crate::pipeline::FlushTimeout`] flushes the `.xz` encoder instead of failing
-    /// compression (default `false`).
+    /// Sets whether a read failing with [`crate::pipeline::FlushTimeout`] flushes the
+    /// encoder instead of failing compression (default `false`), for `xz --flush-timeout`.
     ///
-    /// This is how `xz --flush-timeout` is implemented: a reader that times out when no
-    /// input has arrived for a while makes all the input read so far get compressed and
-    /// written to the writer, which is then flushed, so that the output can be decompressed
-    /// up to that point. Reading then continues.
-    ///
-    /// The multi-threaded encoder can't flush, so the single-threaded one is used. Flushing
-    /// also requires that all filters in the chain support it, which only LZMA2 and Delta
-    /// do.
+    /// After a flush, everything read so far is written and can be decompressed, and
+    /// reading continues. The multi-threaded encoder can't flush, so the single-threaded one
+    /// is used, and every filter in the chain must support flushing (only LZMA2 and Delta
+    /// do).
     #[must_use]
     pub fn with_flush_on_timeout(mut self, flush_on_timeout: bool) -> Self {
         self.flush_on_timeout = flush_on_timeout;
         self
     }
 
-    /// Returns the Block size set with [`Self::with_block_size`] and the list set with
-    /// [`Self::with_block_list`].
+    /// Returns the Block size and the Block list.
     pub(crate) fn block_sizes(&self) -> (Option<NonZeroU64>, &[BlockListEntry]) {
         (self.block_size, &self.block_list)
     }
 
-    /// Returns `true` if a read that times out flushes the encoder (see
-    /// [`Self::with_flush_on_timeout`]).
+    /// Returns `true` if a timed out read flushes the encoder.
     pub(crate) fn flushes_on_timeout(&self) -> bool {
         self.flush_on_timeout
     }
 
-    /// Sets a timeout for multi-threaded compression operations.
+    /// Sets how long a step of the multi-threaded encoder may wait for its threads before
+    /// returning (default `None`, no limit).
     ///
-    /// This timeout applies to internal synchronization in the multi-threaded
-    /// encoder. It does not limit the total compression time, but rather prevents
-    /// indefinite blocking on thread coordination.
-    ///
-    /// If `None` (default), no timeout is applied. This setting only affects
-    /// multi-threaded compression.
+    /// It doesn't limit the total compression time; it bounds how long the caller can go
+    /// without control, e.g. to run the abort check.
     #[must_use]
     pub fn with_timeout(mut self, timeout: Option<Duration>) -> Self {
         self.timeout = timeout;
         self
     }
 
-    /// Sets a callback that is called before each step of the encoder and stops compression
-    /// with [`Error::Aborted`] once it returns `true`.
+    /// Sets a callback, run before each encoder step, that stops compression with
+    /// [`Error::Aborted`] once it returns `true`.
     ///
-    /// Without a timeout (see [`Self::with_timeout`]), a step of the multi-threaded encoder
-    /// can wait until a worker thread has compressed a whole block, so the callback may not
-    /// be called for a long time. With a timeout, it is called at least that often.
+    /// Without [`Self::with_timeout`], a multi-threaded step can wait for a whole Block, so
+    /// the callback may not run for a long time.
     #[must_use]
     pub fn with_abort_check(mut self, check: impl Fn() -> bool + Send + Sync + 'static) -> Self {
         self.abort_check = Some(AbortCheck(Arc::new(check)));
         self
     }
 
-    /// Sets a custom filter chain (advanced usage).
+    /// Sets a custom filter chain for `.xz` and raw output.
     ///
-    /// Filters define the compression algorithm and its parameters. By default,
-    /// filters are chosen based on the compression level preset: LZMA2 with the options of
-    /// the preset, and with [`EncodeFormat::Raw`], LZMA1 if LZMA1 options are set (see
-    /// [`Self::with_lzma1_options`]).
-    ///
-    /// The `.xz` and raw formats use the chain. The [`EncodeFormat::Lzma`] format supports
-    /// only LZMA1, whose options are set with [`Self::with_lzma1_options`] instead.
-    ///
-    /// # Warning
-    ///
-    /// Custom filter chains require deep understanding of LZMA2 compression.
-    /// Incorrect filter configurations can result in poor compression ratios
-    /// or compression failures. Most users should rely on compression level presets.
+    /// By default the chain is LZMA2 with the options of the preset, or for
+    /// [`EncodeFormat::Raw`] LZMA1 if [`Self::with_lzma1_options`] is set.
+    /// [`EncodeFormat::Lzma`] supports only LZMA1 and rejects a custom chain.
     #[must_use]
     pub fn with_filters(mut self, filters: Vec<FilterConfig>) -> Self {
         self.filters = filters;
@@ -483,11 +413,8 @@ impl CompressionOptions {
         self
     }
 
-    /// Sets explicit LZMA1 parameters, used by [`EncodeFormat::Lzma`] and, without a custom
-    /// filter chain (see [`Self::with_filters`]), by [`EncodeFormat::Raw`].
-    ///
-    /// If not specified, the `.lzma` format derives the LZMA1 options from the selected
-    /// compression preset.
+    /// Sets LZMA1 options for [`EncodeFormat::Lzma`], and for [`EncodeFormat::Raw`] without
+    /// a custom filter chain. By default they come from the preset.
     #[must_use]
     pub fn with_lzma1_options(mut self, options: Option<lzma1::Lzma1Options>) -> Self {
         self.lzma1 = options;
@@ -496,48 +423,36 @@ impl CompressionOptions {
 
     /// Sets the memory usage limit for compression.
     ///
-    /// Like upstream `xz`, if the multi-threaded encoder would need more memory, the number of
-    /// threads is reduced first. If even one thread needs too much, the single-threaded
-    /// encoder is used instead, and if that is not enough either, the dictionary size of the
-    /// LZMA1 or LZMA2 filter is reduced. Both of these change the compressed output, so they
-    /// can be disabled with [`Self::with_auto_adjust`]. The single-threaded encoder ignores
-    /// the timeout setting. With [`EncodeFormat::Raw`], the settings are never adjusted.
+    /// To meet it, the thread count is reduced first, then the single-threaded encoder is
+    /// used, then the LZMA1/LZMA2 dictionary is shrunk, as `xz` does. The last two change the
+    /// output and can be disabled with [`Self::with_auto_adjust`]. Raw output is never
+    /// adjusted.
     ///
-    /// If `None` (default), the memory usage isn't limited, except that with
-    /// [`Threading::Auto`] the number of threads is reduced to keep the memory usage of the
-    /// multi-threaded encoder within a quarter of the physical memory if possible.
-    ///
-    /// Use [`Self::memlimit_adjustments`] to find out how the settings are adjusted.
+    /// With `None` (default) there is no limit, except that [`Threading::Auto`] keeps the
+    /// multi-threaded encoder within a quarter of physical memory if possible.
+    /// [`Self::memlimit_adjustments`] tells what was adjusted.
     #[must_use]
     pub fn with_memlimit(mut self, limit: Option<NonZeroU64>) -> Self {
         self.memlimit = limit;
         self
     }
 
-    /// Sets whether settings that change the compressed output may be adjusted to meet the
-    /// memory usage limit set with [`Self::with_memlimit`] (default `true`).
-    ///
-    /// The number of threads of the multi-threaded encoder is reduced either way.
+    /// Sets whether settings that change the output may be adjusted to meet the memory
+    /// limit (default `true`). The thread count is reduced either way.
     #[must_use]
     pub fn with_auto_adjust(mut self, auto_adjust: bool) -> Self {
         self.auto_adjust = auto_adjust;
         self
     }
 
-    /// Sets the input buffer size for reading source data.
-    ///
-    /// Larger buffers can improve performance by reducing the number of read
-    /// operations, but use more memory. The default (64KB) works well for most cases.
+    /// Sets the input buffer size (default 64 KiB).
     #[must_use]
     pub fn with_input_buffer_size(mut self, size: NonZeroUsize) -> Self {
         self.input_buffer_size = size;
         self
     }
 
-    /// Sets the output buffer size for compressed data.
-    ///
-    /// This buffer holds compressed data before it's written to the output.
-    /// Larger buffers can improve performance by reducing write operations.
+    /// Sets the output buffer size (default 64 KiB).
     #[must_use]
     pub fn with_output_buffer_size(mut self, size: NonZeroUsize) -> Self {
         self.output_buffer_size = size;
@@ -581,13 +496,13 @@ impl CompressionOptions {
         self.block_list.first().map_or(0, |entry| entry.chain)
     }
 
-    /// Returns the filter chains of the Blocks by number: those of the Block list (see
-    /// [`Self::with_block_list`]), or only the default one without a list.
+    /// Returns the filter chains used by the Block list by number, or just the default chain
+    /// without a list.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::InvalidOption`] if a chain of the list isn't set, and the error of
-    /// the preset if the default chain is the preset and it isn't supported.
+    /// Returns [`Error::InvalidOption`] if a listed chain isn't set, or the error of an
+    /// unsupported preset.
     pub(super) fn block_chains(&self) -> Result<BTreeMap<u32, Vec<FilterConfig>>> {
         let mut numbers: Vec<u32> = self.block_list.iter().map(|entry| entry.chain).collect();
         if numbers.is_empty() {
@@ -615,16 +530,14 @@ impl CompressionOptions {
         self.check.unwrap_or(IntegrityCheck::Crc64)
     }
 
-    /// Returns `true` if an integrity check other than `None` has been set, which the
-    /// `.lzma` and raw formats can't store.
+    /// Returns `true` if a check other than `None` is set.
     fn stores_check(&self) -> bool {
         self.check
             .is_some_and(|check| check != IntegrityCheck::None)
     }
 
-    /// Returns the options of the multi-threaded `.xz` encoder using `threads` threads and
-    /// the filter chain `filters`, where `chains` are the filter chains of the Blocks (see
-    /// [`Self::block_chains`]).
+    /// Returns the multi-threaded encoder options for `threads` threads and the initial
+    /// chain `filters`.
     fn mt_options(
         &self,
         threads: u32,
@@ -648,12 +561,11 @@ impl CompressionOptions {
         options
     }
 
-    /// Returns the Block size of the multi-threaded encoder with the filter chains of the
-    /// Blocks `chains`, or `None` for the default of the chain.
+    /// Returns the Block size of the multi-threaded encoder, or `None` for the chain's
+    /// default.
     ///
-    /// Without an explicit Block size, upstream `xz` uses the largest default Block size of
-    /// the chains of the Block list, reduced to the largest size in the list, since larger
-    /// Blocks would only waste memory.
+    /// With a Block list and no explicit size, it is the largest default of the chains
+    /// capped at the largest listed size, since larger Blocks would only waste memory.
     fn mt_block_size(&self, chains: &BTreeMap<u32, Vec<FilterConfig>>) -> Option<u64> {
         if let Some(block_size) = self.block_size {
             return Some(block_size.get());
@@ -753,9 +665,8 @@ impl CompressionOptions {
         RawEncoder::new(&filters, Stream::default()).map_err(Error::from)
     }
 
-    /// Returns the filter chain of the raw encoder: the custom one (see
-    /// [`Self::with_filters`]), LZMA1 with the options set with
-    /// [`Self::with_lzma1_options`], or LZMA2 with the options of the preset.
+    /// Returns the raw encoder's chain: the custom one, LZMA1 with the set options, or
+    /// LZMA2 with the preset.
     pub(super) fn raw_filters(&self) -> Result<Vec<FilterConfig>> {
         if !self.filters.is_empty() {
             return Ok(self.filters.clone());
@@ -783,7 +694,7 @@ impl CompressionOptions {
     }
 }
 
-/// Configuration builder for XZ decompression operations with security-focused defaults.
+/// Decompression options. The defaults limit memory usage to 256 MiB.
 #[derive(Debug, Clone)]
 pub struct DecompressionOptions {
     threads: Threading,
@@ -820,97 +731,65 @@ impl Default for DecompressionOptions {
 }
 
 impl DecompressionOptions {
-    /// Configures the threading strategy for decompression.
-    ///
-    /// - `Threading::Auto`: Use one thread per processor thread
-    /// - `Threading::Exact(n)`: Use exactly `n` threads (subject to format limitations)
+    /// Sets the number of threads (see [`Threading`]). Only `.xz` input can use more than
+    /// one.
     #[must_use]
     pub fn with_threads(mut self, threads: Threading) -> Self {
         self.threads = threads;
         self
     }
 
-    /// Sets the soft memory limit for decompression.
+    /// Sets the soft memory limit (default 256 MiB).
     ///
-    /// This is the preferred memory limit of multi-threaded decompression (of `.xz` input
-    /// in [`DecodeMode::Xz`] and [`DecodeMode::Auto`]): when exceeded, the decoder falls
-    /// back to using fewer threads or single-threaded operation to reduce memory usage. It
-    /// never makes decompression fail by itself, apart from being the hard limit too when
-    /// [`Self::with_memlimit_stop`] is `None`. Single-threaded decompression uses only the
+    /// Above it, the multi-threaded `.xz` decoder uses fewer threads or falls back to
+    /// single-threaded decoding. It fails decompression only by also being the hard limit
+    /// when [`Self::with_memlimit_stop`] is `None`. Single-threaded decoders use only the
     /// hard limit.
-    ///
-    /// The default is 256 MiB.
     #[must_use]
     pub fn with_memlimit(mut self, limit: NonZeroU64) -> Self {
         self.memlimit = limit;
         self
     }
 
-    /// Sets the hard memory limit for decompression.
+    /// Sets the hard memory limit, above which decompression fails with
+    /// [`Error::MemlimitExceeded`].
     ///
-    /// If memory usage exceeds this limit, decompression fails with
-    /// [`Error::MemlimitExceeded`] in every decode mode. This provides a hard boundary
-    /// against memory exhaustion attacks. In [`DecodeMode::Raw`], the memory usage of the
-    /// filter chain is known in advance, so building the decoder fails with
-    /// [`Error::MemlimitTooLow`] instead, like upstream `xz` does.
-    ///
-    /// If `None` (default), the hard limit equals the soft limit (see
-    /// [`Self::with_memlimit`]). The hard limit must be greater than or equal to the soft
-    /// limit. Use [`NonZeroU64::MAX`] to disable the hard limit.
+    /// In [`DecodeMode::Raw`] the usage is known up front, so building the decoder fails
+    /// with [`Error::MemlimitTooLow`] instead. `None` (default) means the soft limit. It must
+    /// not be below the soft limit; [`NonZeroU64::MAX`] disables it.
     #[must_use]
     pub fn with_memlimit_stop(mut self, limit: Option<NonZeroU64>) -> Self {
         self.memlimit_stop = limit;
         self
     }
 
-    /// Sets decoder flags to control parsing behavior.
+    /// Sets the decoder flags, replacing the default `CONCATENATED`.
     ///
-    /// Available flags:
-    ///
-    /// - `CONCATENATED`: Decode the whole input instead of stopping after the first stream
-    /// - `IGNORE_CHECK`: Skip integrity check verification (not recommended)
-    ///
-    /// The default is `CONCATENATED`, which handles the input like upstream `xz` does unless
-    /// `--single-stream` is used: all concatenated `.xz` streams and `.lz` members are
-    /// decoded, and the `.lzma` and raw formats, which can't be concatenated, fail with
-    /// [`BackendError::DataError`] if any input follows their stream. Without it, decoding
-    /// stops after the first stream or member and the remaining input is ignored. Flags set
-    /// here replace the default rather than being added to it.
-    ///
-    /// # Warning
-    ///
-    /// Using `IGNORE_CHECK` disables integrity verification and should only be used
-    /// when you have other means of ensuring data integrity.
+    /// With `CONCATENATED`, all concatenated `.xz` streams and `.lz` members are decoded, and
+    /// input after a `.lzma` or raw stream fails with [`BackendError::DataError`]. Without
+    /// it, decoding stops after the first stream or member, like `xz --single-stream`.
+    /// `IGNORE_CHECK` skips integrity verification.
     #[must_use]
     pub fn with_flags(mut self, flags: DecoderFlags) -> Self {
         self.flags = flags;
         self
     }
 
-    /// Selects the decompression format and decoder type.
-    ///
-    /// Available modes:
-    ///
-    /// - `DecodeMode::Auto`: Automatically detect XZ, legacy `.lzma` or lzip `.lz` format
-    ///   (multi-threading applies to XZ input only)
-    /// - `DecodeMode::Xz`: Force XZ format parsing (supports multi-threading)
-    /// - `DecodeMode::Lzma`: Force LZMA format parsing (single-threaded only)
-    /// - `DecodeMode::Lzip`: Force lzip format parsing (single-threaded only)
+    /// Selects the input format (see [`DecodeMode`]).
     #[must_use]
     pub fn with_mode(mut self, mode: DecodeMode) -> Self {
         self.mode = mode;
         self
     }
 
-    /// Controls how input that doesn't look like a container of the selected mode is handled.
+    /// Sets how input not in the format of the mode is handled.
     #[must_use]
     pub fn with_unknown_input_policy(mut self, policy: UnknownInputPolicy) -> Self {
         self.unknown_input_policy = policy;
         self
     }
 
-    /// Sets explicit LZMA1 filter parameters for raw decoding, which sets the filter chain
-    /// (see [`Self::with_raw_filters`]) to LZMA1 with these options, or clears it if `None`.
+    /// Sets the raw filter chain to LZMA1 with `options`, or clears it if `None`.
     #[must_use]
     pub fn with_raw_lzma1_options(mut self, options: Option<lzma1::Lzma1Options>) -> Self {
         self.raw_filters = options
@@ -924,50 +803,39 @@ impl DecompressionOptions {
         self
     }
 
-    /// Sets the filter chain that raw data was compressed with, which raw decoding requires
-    /// (see [`DecodeMode::Raw`]).
+    /// Sets the filter chain of raw input, required by [`DecodeMode::Raw`].
     #[must_use]
     pub fn with_raw_filters(mut self, filters: Vec<FilterConfig>) -> Self {
         self.raw_filters = filters;
         self
     }
 
-    /// Sets a timeout for multi-threaded decompression operations.
-    ///
-    /// This timeout applies to internal thread coordination in the multi-threaded
-    /// decoder. It does not limit the total decompression time, but prevents
-    /// indefinite blocking on thread synchronization.
+    /// Sets how long a step of the multi-threaded decoder may wait for its threads before
+    /// returning (default `None`, no limit). It doesn't limit the total time.
     #[must_use]
     pub fn with_timeout(mut self, timeout: Option<Duration>) -> Self {
         self.timeout = timeout;
         self
     }
 
-    /// Sets a callback that is called before each step of the decoder and stops
-    /// decompression with [`Error::Aborted`] once it returns `true`.
+    /// Sets a callback, run before each decoder step, that stops decompression with
+    /// [`Error::Aborted`] once it returns `true`.
     ///
-    /// Without a timeout (see [`Self::with_timeout`]), a step of the multi-threaded decoder
-    /// can wait until a worker thread has decoded a large part of a Block, so the callback
-    /// may not be called for a long time. With a timeout, it is called at least that often.
+    /// Without [`Self::with_timeout`], a multi-threaded step can wait for a large part of a
+    /// Block, so the callback may not run for a long time.
     #[must_use]
     pub fn with_abort_check(mut self, check: impl Fn() -> bool + Send + Sync + 'static) -> Self {
         self.abort_check = Some(AbortCheck(Arc::new(check)));
         self
     }
 
-    /// Sets a callback that is called with the Check ID of each `.xz` Stream whose integrity
-    /// check isn't supported by liblzma and so isn't verified, in input order.
+    /// Sets a callback called with the Check ID of each `.xz` Stream whose integrity check
+    /// liblzma doesn't support and so can't verify.
     ///
-    /// liblzma reports such Streams only if the decoder flags include
-    /// [`DecoderFlags::UNSUPPORTED_CHECK`] (see [`Self::with_flags`]). The callback is called
-    /// as soon as the decoder has read the Stream Header, so it also learns about the Streams
-    /// met before decompression fails, which upstream `xz` warns about before reporting the
-    /// error. Asynchronous decompression calls it on the thread of the decoder.
-    ///
-    /// The callback is also passed the position at which the Stream Header has been read:
-    /// the input the decoder has consumed so far, including the Stream Header, and the output
-    /// it has produced so far, like the progress indicator of upstream `xz` shows them before
-    /// the warning.
+    /// Requires [`DecoderFlags::UNSUPPORTED_CHECK`]. The callback runs right after the
+    /// Stream Header is read, so it also sees Streams before a later failure, and gets the
+    /// input consumed and output produced up to that point. Async decompression calls it on
+    /// the decoder thread.
     #[must_use]
     pub fn with_unsupported_check_handler(
         mut self,
@@ -977,56 +845,41 @@ impl DecompressionOptions {
         self
     }
 
-    /// Sets the input buffer size for reading compressed data.
-    ///
-    /// Larger buffers can improve performance by reducing the number of read
-    /// operations, but use more memory. The default (64KB) works well for most cases.
+    /// Sets the input buffer size (default 64 KiB).
     #[must_use]
     pub fn with_input_buffer_size(mut self, size: NonZeroUsize) -> Self {
         self.input_buffer_size = size;
         self
     }
 
-    /// Sets the output buffer size for decompressed data.
-    ///
-    /// This buffer holds decompressed data before it's written to the output.
-    /// Larger buffers can improve performance by reducing write operations.
+    /// Sets the output buffer size (default 64 KiB).
     #[must_use]
     pub fn with_output_buffer_size(mut self, size: NonZeroUsize) -> Self {
         self.output_buffer_size = size;
         self
     }
 
-    /// Checks the options by building a decoder without decoding anything.
-    ///
-    /// In [`DecodeMode::Raw`], this includes checking the memory usage of the filter chain
-    /// against the hard memory usage limit (see [`Self::with_memlimit_stop`]), like upstream
-    /// `xz` does before decoding any raw data.
+    /// Checks the options by building a decoder, without decoding anything.
     ///
     /// # Errors
     ///
-    /// Returns the error that decompressing with these options fails with before decoding
-    /// any input, e.g. [`Error::InvalidOption`] for invalid limits or
-    /// [`Error::MemlimitTooLow`] if the raw decoder needs more memory than allowed.
+    /// Returns the error decompression would fail with before reading input, e.g.
+    /// [`Error::InvalidOption`] for invalid limits or [`Error::MemlimitTooLow`] if the raw
+    /// filter chain needs more memory than the hard limit.
     pub fn validate(&self) -> Result<()> {
         self.build_decoder().map(drop)
     }
 
-    /// Builds the decoder of the decode mode before the format of the input is known.
-    ///
-    /// In [`DecodeMode::Auto`], this is the `.xz` decoder, which checks all the options;
-    /// [`Self::build_decoder_for`] builds the decoder of the detected format.
+    /// Builds the decoder of the mode before the input format is known; in
+    /// [`DecodeMode::Auto`] that is the `.xz` decoder, which checks every option.
     pub(crate) fn build_decoder(&self) -> Result<BuiltDecoder> {
         self.build_decoder_for(InputFormat::of_input(self.mode, &[]))
     }
 
-    /// Builds the decoder of input in `format`, like upstream `xz` does once it has detected
-    /// the format: the multithreaded decoder for `.xz` input, and the single-threaded
-    /// decoders of the other formats, which ignore the number of threads in
-    /// [`DecodeMode::Auto`].
+    /// Builds the decoder for input in `format`: multi-threaded for `.xz`, single-threaded
+    /// otherwise (the thread count is ignored for those in [`DecodeMode::Auto`]).
     ///
-    /// The lzip decoder decodes a single member, as the decoder session decodes
-    /// concatenated members with a new decoder each.
+    /// The lzip decoder handles one member; the session builds a new one per member.
     pub(crate) fn build_decoder_for(&self, format: InputFormat) -> Result<BuiltDecoder> {
         let memlimit = self.memlimit.get();
         let memlimit_stop = self
@@ -1086,8 +939,7 @@ impl DecompressionOptions {
                 RawDecoder::new(memlimit_stop, self.flags, filters, stream)
                     .map(BuiltDecoder::Raw)
                     .map_err(|err| match err {
-                        // Like upstream `xz`, the memory usage of the raw decoder is checked
-                        // before decoding anything, with the requirement in the error.
+                        // Report the requirement so the caller can show it, as `xz` does.
                         BackendError::MemLimitError => Error::MemlimitTooLow {
                             required: raw_decoder_memusage(filters).unwrap_or(u64::MAX),
                             limit: memlimit_stop,
@@ -1130,21 +982,12 @@ impl DecompressionOptions {
     }
 }
 
-/// Returns the message of the error that the filter chain `chain` isn't set although a Block
-/// of the Block list uses it.
+/// Returns the error message for a Block list chain that isn't set.
 fn missing_chain_message(chain: u32) -> String {
     format!("filter chain {chain} is used by the Block list but not set")
 }
 
-/// Converts a `Duration` to a timeout value in milliseconds for the LZMA library.
-///
-/// # Parameters
-///
-/// * `duration` - The timeout duration to convert
-///
-/// # Returns
-///
-/// The timeout in milliseconds as a `u32`.
+/// Converts `duration` to liblzma's timeout in milliseconds, saturating at `u32::MAX`.
 fn duration_to_timeout(duration: Duration) -> u32 {
     duration.as_millis().try_into().unwrap_or(u32::MAX)
 }
@@ -1190,7 +1033,6 @@ mod tests {
             .with_timeout(Some(Duration::from_secs(30)))
             .with_filters(vec![]);
 
-        // Test that the builder pattern returns Self and allows chaining
         assert_eq!(options.level, Compression::Level9);
         assert_eq!(options.check, Some(IntegrityCheck::Sha256));
         assert_eq!(options.threads, Threading::Exact(4));
@@ -1251,7 +1093,7 @@ mod tests {
         let options = DecompressionOptions::default();
         assert_eq!(options.input_capacity(), DEFAULT_INPUT_BUFFER);
         assert_eq!(options.output_capacity(), DEFAULT_OUTPUT_BUFFER);
-        assert_eq!(options.memlimit.get(), 256 * 1024 * 1024); // 256MB default
+        assert_eq!(options.memlimit.get(), 256 * 1024 * 1024);
         assert_eq!(options.threads, Threading::Auto);
         assert_eq!(options.mode, DecodeMode::Auto);
         assert_eq!(options.unknown_input_policy, UnknownInputPolicy::Error);
@@ -1323,13 +1165,12 @@ mod tests {
             .with_memlimit(limit)
             .with_memlimit_stop(Some(limit));
 
-        // Should not fail validation
         let result = options.build_decoder();
         assert!(result.is_ok() || matches!(result, Err(Error::ThreadingUnsupported { .. })));
     }
 
-    /// Test that the Block size of the multi-threaded encoder is reduced to the largest size
-    /// in the Block list unless a Block size is set.
+    /// Test that the multi-threaded Block size is capped at the largest listed size unless a
+    /// Block size is set.
     #[test]
     fn mt_block_size_is_reduced_to_largest_block_list_size() {
         /// Returns the Block size of the multi-threaded encoder with `options`.
@@ -1436,8 +1277,8 @@ mod tests {
         }
     }
 
-    /// Test that Auto mode accepts explicit multi-threading, which applies to `.xz` input,
-    /// and builds the decoders of the other formats with it, which ignore it like upstream.
+    /// Test that Auto mode accepts explicit multi-threading, which only `.xz` input uses;
+    /// the decoders of the other formats ignore it.
     #[test]
     fn auto_mode_accepts_explicit_multi_threading() {
         let options = DecompressionOptions::default()
@@ -1502,11 +1343,11 @@ mod tests {
     /// Test that timeout conversion handles edge cases.
     #[test]
     fn timeout_conversion_edge_cases() {
-        // Test maximum safe Duration that fits in u32 milliseconds
+        // The largest duration that fits in `u32` milliseconds.
         let max_safe = Duration::from_millis(u64::from(u32::MAX));
         assert_eq!(duration_to_timeout(max_safe), u32::MAX);
 
-        // Test very large Duration
+        // Far beyond `u32` milliseconds.
         let huge = Duration::from_secs(u64::MAX);
         assert_eq!(duration_to_timeout(huge), u32::MAX);
     }
@@ -1517,7 +1358,6 @@ mod tests {
         let compression_default = CompressionOptions::default();
         let compression_new = CompressionOptions::default();
 
-        // Both should have the same buffer sizes
         assert_eq!(
             compression_default.input_capacity(),
             compression_new.input_capacity()
