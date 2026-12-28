@@ -12,6 +12,9 @@ use crate::utils::nonprint::mask_nonprint;
 use crate::utils::numeric::format_int;
 
 /// An [`io::Error`] that displays like `strerror(3)`, without Rust's `(os error N)` suffix.
+///
+/// On Windows the common errors have the text of the C library, as in XZ Utils, instead of the
+/// localized one of the system.
 #[derive(Debug)]
 pub struct IoErrorNoCode {
     inner: io::Error,
@@ -31,6 +34,12 @@ impl IoErrorNoCode {
 
 impl std::fmt::Display for IoErrorNoCode {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if cfg!(windows) && self.inner.get_ref().is_none() {
+            if let Some(text) = c_error_text(self.inner.kind()) {
+                return f.write_str(text);
+            }
+        }
+
         let mut msg = self.inner.to_string();
 
         if msg.ends_with(')') {
@@ -40,6 +49,20 @@ impl std::fmt::Display for IoErrorNoCode {
         }
 
         write!(f, "{msg}")
+    }
+}
+
+/// Returns the C library's text for the common errors of `kind`, or `None` for other errors.
+fn c_error_text(kind: io::ErrorKind) -> Option<&'static str> {
+    match kind {
+        io::ErrorKind::NotFound => Some("No such file or directory"),
+        io::ErrorKind::PermissionDenied => Some("Permission denied"),
+        io::ErrorKind::AlreadyExists => Some("File exists"),
+        io::ErrorKind::NotADirectory => Some("Not a directory"),
+        io::ErrorKind::IsADirectory => Some("Is a directory"),
+        io::ErrorKind::BrokenPipe => Some("Broken pipe"),
+        io::ErrorKind::StorageFull => Some("No space left on device"),
+        _ => None,
     }
 }
 
@@ -1112,6 +1135,26 @@ mod tests {
     use std::path::Path;
 
     use super::{DiagnosticCause, Error, Report, Warning};
+
+    /// The texts of the common errors are those of the C library.
+    #[cfg(unix)]
+    #[test]
+    fn c_error_text_matches_strerror() {
+        for errno in [
+            libc::ENOENT,
+            libc::EACCES,
+            libc::EEXIST,
+            libc::ENOTDIR,
+            libc::EISDIR,
+            libc::EPIPE,
+            libc::ENOSPC,
+        ] {
+            let error = std::io::Error::from_raw_os_error(errno);
+            let text = super::c_error_text(error.kind()).unwrap();
+            assert_eq!(super::IoErrorNoCode::new(error).to_string(), text);
+        }
+        assert_eq!(super::c_error_text(std::io::ErrorKind::Other), None);
+    }
 
     /// Progress messages keep their recorded position among diagnostics, also under `-q`.
     #[test]

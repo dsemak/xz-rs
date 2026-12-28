@@ -4,7 +4,9 @@ use xz_core::options::DecompressionOptions;
 use xz_core::pipeline::decompress;
 
 use crate::add_test;
-use crate::common::{generate_random_data, BinaryType, Fixture, Vector, SAMPLE_TEXT};
+use crate::common::{
+    generate_random_data, with_forward_slashes, BinaryType, Fixture, Vector, SAMPLE_TEXT,
+};
 use crate::MB;
 
 #[cfg(unix)]
@@ -347,11 +349,11 @@ add_test!(
         let output = fixture.run_cargo("xz", &["-d", &input_path]).await;
         assert_eq!(output.status.code(), Some(1));
         assert_eq!(
-            output.stderr,
-            format!(
+            with_forward_slashes(&output.stderr),
+            with_forward_slashes(&format!(
                 "xz: {input_path}: Unsupported type of integrity check; not verifying file \
              integrity\nxz: {output_path}: File exists\n"
-            )
+            ))
         );
         fixture.assert_files(
             &[vector.name(), "unsupported-check"],
@@ -376,7 +378,10 @@ add_test!(decompress_raw_keeps_existing_output, async {
     args.extend(["-d", &raw_path]);
     let output = fixture.run_cargo("xz", &args).await;
     assert_eq!(output.status.code(), Some(1));
-    assert_eq!(output.stderr, format!("xz: {data_path}: File exists\n"));
+    assert_eq!(
+        with_forward_slashes(&output.stderr),
+        with_forward_slashes(&format!("xz: {data_path}: File exists\n"))
+    );
     fixture.assert_files(&["data", "data.raw"], &[b"data\n", &raw]);
 });
 
@@ -643,6 +648,7 @@ add_test!(input_symlink_is_skipped, async {
 });
 
 // An input with several hard links is skipped unless --keep or --force is given.
+#[cfg(unix)]
 add_test!(input_with_hard_links_is_skipped, async {
     let data = SAMPLE_TEXT.as_bytes();
     let mut fixture = Fixture::with_file("linked", data);

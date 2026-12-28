@@ -3,6 +3,7 @@
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::{self, Read, Write};
+use std::path::Path;
 use std::process;
 
 use xz_core::{BackendError, Lzma1Properties, LZMA_ALONE_HEADER_SIZE};
@@ -90,6 +91,14 @@ pub fn lzmainfo_main() {
             match File::open(file) {
                 Ok(mut input) => {
                     succeeded &= show(program, &mut input, Some(file), &mut out);
+                    out.print("\n");
+                }
+                // Windows denies access to a directory instead of opening it. Report it as if
+                // reading it had failed, like elsewhere.
+                Err(_) if cfg!(windows) && Path::new(file).is_dir() => {
+                    let err = io::ErrorKind::IsADirectory.into();
+                    report_error(program, file, IoErrorNoCode::new(err));
+                    succeeded = false;
                     out.print("\n");
                 }
                 Err(err) => {

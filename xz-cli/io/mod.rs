@@ -625,12 +625,18 @@ fn open_read_only(path: &Path, flags: libc::c_int) -> io::Result<File> {
 }
 
 /// Opens `path` for reading. Without `O_NOFOLLOW`, symlinks are always followed.
+///
+/// Windows denies access to a directory instead of opening it, so that is checked here.
 #[cfg(not(unix))]
 fn open_input_nofollow(path: &Path, _follow_symlinks: bool, _nonblocking: bool) -> Result<File> {
     File::open(path).map_err(|source| {
-        DiagnosticCause::from(Error::OpenInput {
-            source: IoErrorNoCode::new(source),
-        })
+        if path.is_dir() {
+            DiagnosticCause::from(Warning::Directory)
+        } else {
+            DiagnosticCause::from(Error::OpenInput {
+                source: IoErrorNoCode::new(source),
+            })
+        }
     })
 }
 

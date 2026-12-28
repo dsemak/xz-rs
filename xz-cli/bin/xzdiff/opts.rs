@@ -201,7 +201,8 @@ mod tests {
             ("XZCMP", "XZCMP", upper_cmp),
         ] {
             let parsed = parse_args(OsStr::new(argv0), &[]);
-            assert_eq!(parsed.program_path, argv0, "{argv0}");
+            let path = if cfg!(windows) { name } else { argv0 };
+            assert_eq!(parsed.program_path, path, "{argv0}");
             assert_eq!(parsed.program_name, name, "{argv0}");
             assert_eq!(parsed.mode, mode, "{argv0}");
             assert_eq!(parsed.mode.program(), program, "{argv0}");

@@ -15,10 +15,11 @@ add_test!(missing_file_is_reported_and_others_are_shown, async {
 
     assert_eq!(out.status.code(), Some(0), "{}", out.stderr);
     assert!(out.stdout.ends_with("hello\n"), "{}", out.stdout);
-    assert_eq!(
-        out.stderr,
-        format!("xz: {missing}: No such file or directory\n")
-    );
+    let message = format!("{missing}: No such file or directory\n");
+    // On Windows `less` reports the file too.
+    let accepted = [format!("xz: {message}"), format!("xz: {message}{message}")];
+    let accepted = &accepted[..if cfg!(windows) { 2 } else { 1 }];
+    assert!(accepted.contains(&out.stderr), "{}", out.stderr);
 });
 
 // Data in an unknown format is shown unchanged.

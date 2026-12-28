@@ -375,6 +375,15 @@ pub fn strip_program_names(stderr: &str, programs: &[&str]) -> String {
         .join("\n")
 }
 
+/// Replaces `\` with `/` on Windows, where output paths may have either separator.
+pub fn with_forward_slashes(text: &str) -> String {
+    if cfg!(windows) {
+        text.replace('\\', "/")
+    } else {
+        text.to_owned()
+    }
+}
+
 /// Creates the executable file `path` that runs `script` with `sh`.
 ///
 /// A `sh` child writes the file, so this process never holds it open for writing. Otherwise
