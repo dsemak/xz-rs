@@ -1,17 +1,16 @@
-//! Command line of `xz` and of the programs that are `xz` under another name, like `unxz`.
+//! Command line of `xz` and its aliases such as `unxz`.
 //!
-//! Like upstream `xz` (`args.c`), all of these programs accept the same options, which are
-//! parsed with the rules of `getopt_long()` (see [`crate::utils::getopt`]) and handled in
-//! command line order as soon as they are read:
+//! All aliases accept the same options, parsed with `getopt_long()` rules (see
+//! [`crate::utils::getopt`]) and applied in order as they are read:
 //!
-//! - Of the options that override each other, the last one wins: `-d -t` tests, `-9 -1` uses
-//!   the preset 1, and `-T2 -T1` uses one thread. Flags such as `-c` may be repeated.
+//! - Among options that override each other the last wins: `-d -t` tests, `-9 -1` uses
+//!   preset 1, `-T2 -T1` uses one thread. Flags such as `-c` may be repeated.
 //! - `-v` and `-q` raise and lower the verbosity, so that `-qv` cancels out.
-//! - The first invalid option or value is reported, with the verbosity set by the options
-//!   before it, and parsing stops there. `--help`, `--long-help`, `--version`,
-//!   `--filters-help` and `--info-memory` print their text as soon as they are read.
-//! - The options in the environment variables `XZ_DEFAULTS` and then `XZ_OPT` are parsed
-//!   before those on the command line, where the operands in them are ignored.
+//! - Parsing stops at the first invalid option or value, reported with the verbosity set so
+//!   far. `--help`, `--long-help`, `--version`, `--filters-help` and `--info-memory` print
+//!   their text immediately.
+//! - Options from `XZ_DEFAULTS` and then `XZ_OPT` come before the command line; operands in
+//!   them are ignored.
 
 mod help;
 #[cfg(test)]
@@ -36,19 +35,17 @@ use crate::utils::argfiles::{Delimiter, ListSource, NameList};
 use crate::utils::getopt::{self, Arg, HasArg, LongOption, Parser, ShortOption};
 use crate::utils::nonprint::{arg_text, mask_arg};
 
-/// Environment variables with options that are parsed before those on the command line, in
-/// this order.
+/// Environment variables whose options precede the command line, in this order.
 const OPTION_VARIABLES: [&str; 2] = ["XZ_DEFAULTS", "XZ_OPT"];
 
-/// Default verbosity, with which warnings and errors are reported.
+/// Default verbosity: warnings and errors.
 const V_WARNING: u8 = 2;
-/// Verbosity of `-v`, with which the progress of each file is reported.
+/// Verbosity of `-v`: also per-file progress.
 const V_VERBOSE: u8 = 3;
-/// Verbosity of `-vv`, with which debugging information is reported too.
+/// Verbosity of `-vv`: also debugging information.
 const V_DEBUG: u8 = 4;
 
-/// Program that `xz` runs as, which sets the defaults of the options like the name that
-/// upstream `xz` is invoked with does.
+/// The program `xz` runs as, chosen by its invoked name; it sets option defaults.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Invocation {
     /// `xz`, which compresses by default.
@@ -66,7 +63,7 @@ pub enum Invocation {
 }
 
 impl Invocation {
-    /// Returns the name of the program, which selects it (see [`Invocation::from_name`]).
+    /// Returns the program name (see [`Invocation::from_name`]).
     pub fn program_name(self) -> &'static str {
         match self {
             Invocation::Xz => "xz",
@@ -78,13 +75,10 @@ impl Invocation {
         }
     }
 
-    /// Returns the program that upstream `xz` runs as when it is invoked with the name
-    /// `program` (see [`crate::progname`]).
+    /// Returns the program selected by the invoked name `program` (see [`crate::progname`]).
     ///
-    /// Like upstream, the file name of `program` is searched for the full names of the
-    /// programs rather than for parts like `un` and `cat`, in the order `xzcat`, `unxz`,
-    /// `lzcat`, `unlzma` and `lzma`, so that a link like `xz.unxz` or `lzcat2` works too.
-    /// Any other name, like an empty one, is `xz`.
+    /// The file name is searched for `xzcat`, `unxz`, `lzcat`, `unlzma` and `lzma`, in that
+    /// order, so links like `xz.unxz` or `lzcat2` work too. Anything else is `xz`.
     pub fn from_name(program: &str) -> Self {
         const NAMES: [(&str, Invocation); 5] = [
             ("xzcat", Invocation::Xzcat),
@@ -110,34 +104,32 @@ pub(crate) struct XzArgs {
     pub(crate) config: CliConfig,
     /// Files named on the command line
     pub(crate) files: Vec<PathBuf>,
-    /// List of further input file names given with `--files` or `--files0`, which is opened
-    /// but not read yet
+    /// `--files`/`--files0` list, opened but not read yet
     pub(crate) file_list: Option<NameList>,
 }
 
 /// Why parsing the command line ended before any file is processed.
 #[derive(Debug)]
 pub(crate) enum Exit {
-    /// `--help`, `--long-help`, `--version`, `--filters-help` or `--info-memory` asks for
-    /// `text` to be printed to standard output.
+    /// An option such as `--help` or `--version` asks to print `text` to stdout.
     Print {
         /// Text to print
         text: String,
         /// Quiet level (see [`CliConfig::quiet`]) for reporting a write error
         quiet: u8,
     },
-    /// Options are used wrongly. Like upstream, the error that `getopt_long()` reports is
-    /// printed even with `-qq`, and a hint to try `--help` follows unless `-q` is given.
+    /// Options are used wrongly. The `getopt_long()` error is printed even with `-qq`; the
+    /// "Try --help" hint is suppressed by `-q`.
     Usage {
-        /// Error found by `getopt_long()`, or `None` for an option that it accepts but that
-        /// upstream doesn't handle (`-r`)
+        /// Error found by `getopt_long()`, or `None` for `-r`, which is accepted but not
+        /// handled
         error: Option<getopt::Error>,
         /// Quiet level (see [`CliConfig::quiet`])
         quiet: u8,
     },
     /// An option has an invalid value, or the options don't go together.
     Invalid {
-        /// The error, worded like upstream
+        /// The error
         error: Box<dyn std::error::Error>,
         /// Quiet level (see [`CliConfig::quiet`])
         quiet: u8,
@@ -217,8 +209,8 @@ enum Opt {
     LongHelp,
     /// `-V`, `--version`
     Version,
-    /// `-r`, which upstream accepts in `getopt_long()` but doesn't handle, so that it fails
-    /// with just the hint to try `--help`
+    /// `-r`: in the XZ Utils option string but unhandled, so it fails with just the
+    /// "Try --help" hint
     NotHandled,
 }
 
@@ -232,7 +224,7 @@ const fn long(name: &'static str, has_arg: HasArg, id: Opt) -> LongOption<Opt> {
     LongOption { name, has_arg, id }
 }
 
-/// Short options, like upstream's `cC:defF:hHlkM:qQrS:tT:vVz0123456789`.
+/// Short options, equivalent to `cC:defF:hHlkM:qQrS:tT:vVz0123456789`.
 const SHORT_OPTIONS: &[ShortOption<Opt>] = &[
     short(b'c', HasArg::No, Opt::Stdout),
     short(b'C', HasArg::Required, Opt::Check),
@@ -266,8 +258,8 @@ const SHORT_OPTIONS: &[ShortOption<Opt>] = &[
     short(b'9', HasArg::No, Opt::Preset(9)),
 ];
 
-/// Long options, in the order of upstream, in which GNU `getopt_long()` lists the
-/// possibilities of an ambiguous abbreviation.
+/// Long options, in XZ Utils order: GNU `getopt_long()` lists ambiguous candidates in this
+/// order.
 const LONG_OPTIONS: &[LongOption<Opt>] = &[
     long("compress", HasArg::No, Opt::Compress),
     long("decompress", HasArg::No, Opt::Decompress),
@@ -360,19 +352,16 @@ const LONG_OPTIONS: &[LongOption<Opt>] = &[
     long("version", HasArg::No, Opt::Version),
 ];
 
-/// Parses the command line arguments `args` (without the program name) of `invocation`,
-/// whose messages are prefixed with the name `program`, after the options in the
-/// environment variables `XZ_DEFAULTS` and `XZ_OPT`, whose values `var` returns.
+/// Parses `args` (without the program name), preceded by the options in `XZ_DEFAULTS` and
+/// `XZ_OPT` as returned by `var`.
 ///
-/// Like upstream, the options of each variable are split at whitespace, without any quoting,
-/// and the operands in them are ignored. Like `getopt_long()`, the options end at the first
-/// operand if `POSIXLY_CORRECT` is set.
+/// Variable values are split at whitespace without quoting, and operands in them are
+/// ignored. Options end at the first operand if `POSIXLY_CORRECT` is set.
 ///
 /// # Errors
 ///
-/// Returns why processing ends before any file: an option asks for a text to be printed,
-/// an option is unknown, lacks its argument or has an invalid one, or the options don't go
-/// together.
+/// Returns why processing ends before any file: text to print, an unknown option, a missing
+/// or invalid argument, or conflicting options.
 pub(crate) fn parse_args(
     invocation: Invocation,
     program: &str,
@@ -397,21 +386,19 @@ pub(crate) fn parse_args(
     state.finish()
 }
 
-/// Splits the value of an environment variable with options into arguments at whitespace,
-/// like upstream `xz` does with `isspace()` in the C locale.
+/// Splits an option variable's value at C-locale `isspace()` whitespace.
 fn split_environment(value: &OsStr) -> Vec<OsString> {
     value
         .as_encoded_bytes()
         .split(|&byte| matches!(byte, b' ' | b'\t' | b'\n' | b'\x0b' | b'\x0c' | b'\r'))
         .filter(|arg| !arg.is_empty())
-        // SAFETY: The arguments come from `value`, split at ASCII characters, which are never
-        // part of a longer encoded character.
+        // SAFETY: the pieces come from `value`, split at ASCII bytes, which never occur
+        // inside a multi-byte character.
         .map(|arg| unsafe { OsStr::from_encoded_bytes_unchecked(arg) }.to_owned())
         .collect()
 }
 
-/// Settings of `xz` while its options are parsed, which mirror the global state of upstream
-/// `xz`.
+/// Settings accumulated while parsing options.
 #[allow(clippy::struct_excessive_bools)]
 #[derive(Debug)]
 struct State<'a> {
@@ -427,17 +414,15 @@ struct State<'a> {
     force: bool,
     /// Whether to keep the input files (`--keep`)
     keep: bool,
-    /// Whether to synchronize output files before removing the input files (no
-    /// `--no-sync`)
+    /// Whether to sync output files before removing inputs (cleared by `--no-sync`)
     synchronous: bool,
     /// Whether to decompress only the first stream (`--single-stream`)
     single_stream: bool,
-    /// Whether to create sparse files (no `--no-sparse`)
+    /// Whether to create sparse files (cleared by `--no-sparse`)
     sparse: bool,
     /// Whether to skip verifying the integrity checks (`--ignore-check`)
     ignore_check: bool,
-    /// Whether to fail instead of adjusting the settings to the memory usage limit
-    /// (`--no-adjust`)
+    /// Whether to fail instead of adjusting settings to the memory limit (`--no-adjust`)
     no_adjust: bool,
     /// Whether warnings keep the exit status 0 (`--no-warn`)
     no_warn: bool,
@@ -524,8 +509,7 @@ impl<'a> State<'a> {
         }
     }
 
-    /// Applies the options of `parser`, and keeps the operands as file names if `operands`
-    /// is `true`.
+    /// Applies the options from `parser`, keeping operands as file names if `operands`.
     fn parse(&mut self, parser: Parser<'_, Opt>, operands: bool) -> Result<(), Exit> {
         for arg in parser {
             match arg {
@@ -546,12 +530,10 @@ impl<'a> State<'a> {
         Ok(())
     }
 
-    /// Applies the option `opt` with the argument `value`, if any.
+    /// Applies option `opt` with its argument `value`, if any.
     ///
-    /// Like upstream, the arguments are text, except for `--suffix` and the name of the list
-    /// of `--files` and `--files0`, whose bytes are used as they are. The others are
-    /// parsed as the text that [`arg_text`] returns, in which bytes that aren't valid UTF-8
-    /// make an invalid value but are reported as they are.
+    /// `--suffix` and the `--files`/`--files0` path use raw bytes. Other arguments are parsed
+    /// via [`arg_text`], so non-UTF-8 bytes make the value invalid but are reported as given.
     fn apply(&mut self, opt: Opt, value: Option<OsString>) -> Result<(), Exit> {
         let text = value.as_deref().map(arg_text);
         // The argument of an option that requires one.
@@ -592,7 +574,7 @@ impl<'a> State<'a> {
             Opt::Stdout => self.stdout = true,
             Opt::NoSync => self.synchronous = false,
             Opt::SingleStream => {
-                // Like upstream since 5.7.1alpha, `--single-stream` implies `--keep`.
+                // `--single-stream` implies `--keep`, as in XZ Utils 5.7.1 and later.
                 self.single_stream = true;
                 self.keep = true;
             }
@@ -644,17 +626,13 @@ impl<'a> State<'a> {
         Ok(())
     }
 
-    /// Returns the files to process and how to process them.
-    ///
-    /// Like upstream, `--block-list` is ignored with a warning unless compressing to the
-    /// `.xz` format.
+    /// Returns the files to process and the final configuration. `--block-list` is ignored,
+    /// with a warning, unless compressing to `.xz`.
     ///
     /// # Errors
     ///
-    /// Returns an error if the lzip format is used to compress, if the raw format is used to
-    /// compress or decompress files without `--suffix`, or if `--block-list` uses a filter
-    /// chain that isn't set with `--filters1` to `--filters9`, of which the lowest number is
-    /// reported.
+    /// Returns an error when compressing to lzip, when raw files lack `--suffix`, or when
+    /// `--block-list` uses an undefined `--filtersN` chain (the lowest such N is reported).
     fn finish(self) -> Result<XzArgs, Exit> {
         let quiet = self.quiet();
         let invalid = |err: Error| Exit::Invalid {
@@ -662,7 +640,7 @@ impl<'a> State<'a> {
             quiet,
         };
 
-        // Like upstream, the lzip format can only be decompressed, which is checked first.
+        // lzip is decompression-only; this check takes precedence.
         if self.mode == OperationMode::Compress && self.format == DecodeMode::Lzip {
             return Err(invalid(Error::LzipCompressionUnsupported));
         }
@@ -701,7 +679,7 @@ impl<'a> State<'a> {
             mt_memory_limit: self.limits.mt_decompress,
             extreme,
             format: self.format,
-            // Like upstream, the integrity check is used only in the `.xz` format.
+            // Only `.xz` has an integrity check field.
             check: match self.format {
                 DecodeMode::Auto | DecodeMode::Xz => self.check.unwrap_or(IntegrityCheck::Crc64),
                 DecodeMode::Lzma | DecodeMode::Lzip | DecodeMode::Raw => IntegrityCheck::None,
@@ -722,8 +700,7 @@ impl<'a> State<'a> {
             leave_format_to_decoder: false,
         };
 
-        // Like upstream, this is refused before anything is processed if any input other
-        // than standard input is named on the command line or in a list.
+        // Refuse up front if any input besides standard input is named.
         let names_files =
             self.file_list.is_some() || self.files.iter().any(|file| file != Path::new("-"));
         if names_files && config.raw_format_requires_suffix() {
@@ -752,13 +729,12 @@ impl<'a> State<'a> {
 ///
 /// # Errors
 ///
-/// Returns an error worded like upstream if the format is unknown, which is reported with
-/// non-printable characters masked.
+/// Returns an error (with the value masked) if the format is unknown.
 fn parse_format(format: &str) -> Result<DecodeMode, String> {
     match format {
         "auto" => Ok(DecodeMode::Auto),
         "xz" => Ok(DecodeMode::Xz),
-        // Like upstream, `alone` is accepted too, which LZMA Utils used.
+        // `alone` is the LZMA Utils name for `.lzma`.
         "lzma" | "alone" => Ok(DecodeMode::Lzma),
         "lzip" => Ok(DecodeMode::Lzip),
         "raw" => Ok(DecodeMode::Raw),
@@ -770,8 +746,7 @@ fn parse_format(format: &str) -> Result<DecodeMode, String> {
 ///
 /// # Errors
 ///
-/// Returns an error worded like upstream if the type of integrity check is unknown, which is
-/// reported with non-printable characters masked.
+/// Returns an error (with the value masked) if the check type is unknown.
 fn parse_check(check: &str) -> Result<IntegrityCheck, String> {
     match check {
         "none" => Ok(IntegrityCheck::None),

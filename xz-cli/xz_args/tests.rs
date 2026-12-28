@@ -8,8 +8,7 @@ use crate::BlockListEntry;
 
 const MIB: u64 = 1 << 20;
 
-/// Parses the command line arguments `args` of `invocation` with the environment variables
-/// `env`.
+/// Parses `args` for `invocation` with environment variables `env`.
 fn parse_env(invocation: Invocation, args: &[&str], env: &[(&str, &str)]) -> Result<XzArgs, Exit> {
     let args = args.iter().map(OsString::from).collect();
     parse_args(invocation, invocation.program_name(), args, |name| {
@@ -19,12 +18,12 @@ fn parse_env(invocation: Invocation, args: &[&str], env: &[(&str, &str)]) -> Res
     })
 }
 
-/// Parses the command line arguments `args` of `xz` without environment variables.
+/// Parses `args` for `xz` without environment variables.
 fn parse(args: &[&str]) -> Result<XzArgs, Exit> {
     parse_env(Invocation::Xz, args, &[])
 }
 
-/// Returns the configuration of `xz` for the command line arguments `args`.
+/// Returns the `xz` configuration for `args`.
 fn config(args: &[&str]) -> CliConfig {
     match parse(args) {
         Ok(parsed) => parsed.config,
@@ -32,12 +31,9 @@ fn config(args: &[&str]) -> CliConfig {
     }
 }
 
-/// Returns what `xz` prints to stderr for the command line arguments `args` of
-/// `invocation` with the environment variables `env`, which must make it exit early with an
-/// error, and the quiet level that applies to the message.
+/// Returns the stderr message and quiet level for `args` that must exit early with an error.
 ///
-/// The message of `getopt_long()` depends on whether `env` sets `POSIXLY_CORRECT`, rather
-/// than on the environment of the tests.
+/// `getopt_long()` wording follows `POSIXLY_CORRECT` in `env`, not the test environment.
 fn failure_env(invocation: Invocation, args: &[&str], env: &[(&str, &str)]) -> (String, u8) {
     let program = invocation.program_name();
     let posixly_correct = env.iter().any(|&(name, _)| name == "POSIXLY_CORRECT");
@@ -55,14 +51,12 @@ fn failure_env(invocation: Invocation, args: &[&str], env: &[(&str, &str)]) -> (
     }
 }
 
-/// Returns the message of the error that `xz` reports for the command line arguments
-/// `args`.
+/// Returns the error message `xz` reports for `args`.
 fn error(args: &[&str]) -> String {
     failure_env(Invocation::Xz, args, &[]).0
 }
 
-/// Returns the text that `xz` prints to stdout for the command line arguments `args` of
-/// `invocation`, which must make it exit early.
+/// Returns the stdout text for `args` that must make `xz` exit early.
 fn printed(invocation: Invocation, args: &[&str]) -> String {
     match parse_env(invocation, args, &[]) {
         Err(Exit::Print { text, .. }) => text,
@@ -71,8 +65,8 @@ fn printed(invocation: Invocation, args: &[&str]) -> String {
     }
 }
 
-/// Returns the message of `getopt_long()` of the platform: `bsd` on macOS and the BSDs and
-/// `gnu` elsewhere.
+/// Picks the platform's `getopt_long()` message: `bsd` on macOS and the BSDs, `gnu`
+/// elsewhere.
 fn getopt_message(bsd: &str, gnu: &str) -> String {
     let message = if getopt::BSD_MESSAGES { bsd } else { gnu };
     format!("xz: {message}")
@@ -98,8 +92,8 @@ fn preset_dict_size(level: u32) -> u32 {
     LzmaOptions::from(&options).dict_size
 }
 
-/// Test that each program starts with the defaults of its name and accepts all the options
-/// of `xz`, which override them like upstream.
+/// Test that each alias starts with its own defaults and accepts all `xz` options, which
+/// override them.
 #[test]
 fn programs_accept_all_options() {
     use DecodeMode::{Auto, Lzma, Xz};
@@ -152,8 +146,8 @@ fn programs_accept_all_options() {
     assert_eq!(parsed.memory_limit, Some(MIB));
 }
 
-/// Test that the program is selected by the full names of the programs in the file name it
-/// is invoked with, in the order of upstream, and that the name of each program selects it.
+/// Test alias selection by full program names within the invoked file name, in priority
+/// order.
 #[test]
 fn name_selects_program() {
     use Invocation::{Lzcat, Lzma, Unlzma, Unxz, Xz, Xzcat};
@@ -202,7 +196,7 @@ fn help_names_program() {
     }
 }
 
-/// Test that the aliases of the long options are accepted like upstream.
+/// Test that long option aliases are accepted.
 #[test]
 fn long_option_aliases() {
     let parsed = parse_env(
@@ -224,7 +218,7 @@ fn long_option_aliases() {
     assert_eq!(config(&["--memory=1M"]).memory_limit, Some(MIB));
 }
 
-/// Test that, like upstream, the last of `-z`, `-d`, `-t` and `-l` sets the operation mode.
+/// Test that the last of `-z`, `-d`, `-t` and `-l` sets the operation mode.
 #[test]
 fn last_operation_mode_wins() {
     use OperationMode::{Compress, Decompress, List, Test};
@@ -242,7 +236,7 @@ fn last_operation_mode_wins() {
     }
 }
 
-/// Test that flags may be repeated like upstream.
+/// Test that flags may be repeated.
 #[test]
 fn flags_may_be_repeated() {
     let parsed = config(&[
@@ -253,8 +247,8 @@ fn flags_may_be_repeated() {
     assert!(!parsed.synchronous && !parsed.sparse);
 }
 
-/// Test that `-v` and `-q` raise and lower the verbosity in command line order like upstream,
-/// from silent to debugging, so that they cancel out.
+/// Test that `-v` and `-q` adjust verbosity in order, from silent to debugging, and cancel
+/// out.
 #[test]
 fn verbosity_counts_verbose_and_quiet() {
     for (args, quiet, verbose, very_verbose) in [
@@ -281,8 +275,7 @@ fn verbosity_counts_verbose_and_quiet() {
     }
 }
 
-/// Test that the presets may be given more than once, the last one being used like in
-/// upstream, and that `--fast` and `--best` are `-0` and `-9`.
+/// Test that the last preset wins and that `--fast`/`--best` are `-0`/`-9`.
 #[test]
 fn last_preset_wins() {
     for (args, level, extreme) in [
@@ -302,9 +295,8 @@ fn last_preset_wins() {
     }
 }
 
-/// Test that the filter options build the filter chain in command line order, that a filter
-/// option resets the preset and a later preset forgets the chain, and that `--filters`
-/// replaces the chain, like upstream.
+/// Test chain building in command line order: filter options reset the preset, a later
+/// preset drops the chain, and `--filters` replaces it.
 #[test]
 fn filter_options_build_chain_in_order() {
     let parsed = config(&["-9", "--x86", "--delta=dist=4", "--lzma2=preset=1", "-e"]);
@@ -356,8 +348,7 @@ fn filter_options_build_chain_in_order() {
     }
 }
 
-/// Test that the filter options take their options only after `=` like upstream, so that
-/// the next argument is a file.
+/// Test that filter options take values only after `=`, so the next argument is a file.
 #[test]
 fn filter_options_require_equals() {
     let parsed = parse(&["--lzma2", "dict=1MiB", "--x86="]).unwrap();
@@ -391,8 +382,7 @@ fn filter_chain_strings() {
     );
 }
 
-/// Test that invalid values are reported like upstream, which reports the first invalid
-/// option on the command line, whatever the kinds of the options.
+/// Test that the first invalid option on the command line is reported, whatever its kind.
 #[test]
 fn first_invalid_option_is_reported() {
     let not_integer = "xz: foo: Value is not a non-negative decimal integer";
@@ -448,8 +438,7 @@ fn first_invalid_option_is_reported() {
     }
 }
 
-/// Test that the values that upstream `str_to_uint64()` and `parse_memlimit()` accept set
-/// the limits, the last option that sets a limit winning.
+/// Test that valid memory limit values set the limits and the last option wins.
 #[test]
 fn memory_usage_limits() {
     let parsed = config(&[
@@ -546,8 +535,8 @@ fn block_and_flush_options() {
     assert_eq!(chains, [3, 0, 2]);
 }
 
-/// Test that, like upstream, the integrity check is used only in the `.xz` format, that
-/// `alone` is the `.lzma` format, and that `lzip` is accepted for decompression.
+/// Test that the check applies only to `.xz`, `alone` means `.lzma`, and `lzip` is accepted
+/// for decompression.
 #[test]
 fn integrity_check_and_format() {
     for (args, format, check) in [
@@ -605,7 +594,7 @@ fn operands_are_files() {
     assert!(!parsed.config.stdout);
 }
 
-/// Test that `--single-stream` implies `--keep` like upstream since 5.7.1alpha.
+/// Test that `--single-stream` implies `--keep`.
 #[test]
 fn single_stream_implies_keep() {
     assert!(!config(&["-d"]).keep);
@@ -639,8 +628,7 @@ fn file_lists() {
     );
 }
 
-/// Test that, like upstream, the lzip format is refused for compression, before the other
-/// checks of the options.
+/// Test that compressing to lzip is refused before the other option checks.
 #[test]
 fn lzip_format_cannot_compress() {
     let refused = "xz: Compression of lzip files (.lz) is not supported";
@@ -676,8 +664,8 @@ fn raw_format_requires_suffix() {
     }
 }
 
-/// Test that options that `getopt_long()` rejects are reported with its message, and that
-/// `-r`, which upstream accepts but doesn't handle, fails without one.
+/// Test that `getopt_long()` rejections use its message, and that `-r` (accepted but
+/// unhandled) fails without one.
 #[test]
 fn usage_errors_are_reported_like_getopt_long() {
     for (args, bsd, gnu) in [
@@ -731,8 +719,7 @@ fn usage_errors_are_reported_like_getopt_long() {
     assert_eq!(filter_types(&parsed.filters), [FilterType::X86]);
 }
 
-/// Test that, like upstream, an error is reported with the verbosity set by the options
-/// before it.
+/// Test that an error uses the verbosity set by the options before it.
 #[test]
 fn errors_use_verbosity_of_options_before_them() {
     for (args, quiet) in [
@@ -748,9 +735,8 @@ fn errors_use_verbosity_of_options_before_them() {
     }
 }
 
-/// Test that the help, the version and the memory usage limits are printed as soon as their
-/// option is read, so that the options after it don't matter, and that the help names the
-/// program.
+/// Test that help, version and memory info print as soon as their option is read, ignoring
+/// later options, and that the help names the program.
 #[test]
 fn texts_are_printed_at_their_option() {
     let help = printed(Invocation::Unxz, &["--help", "-T", "x"]);
@@ -768,8 +754,7 @@ fn texts_are_printed_at_their_option() {
     let version = printed(Invocation::Xz, &["-V", "--help"]);
     assert!(version.starts_with("xz (xz-rs) "), "{version}");
     let robot = printed(Invocation::Xz, &["--robot", "-V"]);
-    // Like upstream, the version number is that of the liblzma headers, here of the XZ
-    // Utils 5.x release whose behaviour is followed.
+    // The version number is that of the bundled liblzma headers.
     let headers = xz_core::LiblzmaVersion::HEADER_NUMBER;
     assert_eq!(headers / 10_000_000, 5);
     assert_eq!(
@@ -796,8 +781,8 @@ fn texts_are_printed_at_their_option() {
     );
 }
 
-/// Test that, unlike those of upstream, the help and the long help end before where to report
-/// bugs and the home page of XZ Utils, and that the version names this implementation.
+/// Test that the help texts omit the XZ Utils bug-report address and home page, and that
+/// the version names this implementation.
 #[test]
 fn help_and_version_name_this_implementation() {
     use Invocation::{Lzcat, Lzma, Unlzma, Unxz, Xz, Xzcat};
@@ -819,9 +804,8 @@ fn help_and_version_name_this_implementation() {
     );
 }
 
-/// Test that `--filters-help` is shown without the introduction if `--robot` is given
-/// before it, and that errors in the options before it are reported instead, but not those
-/// after it.
+/// Test that `--robot` before `--filters-help` drops the introduction, and that only errors
+/// in earlier options take precedence.
 #[test]
 fn filters_help_follows_command_line_order() {
     let intro = filters_help(false).unwrap();
@@ -841,8 +825,8 @@ fn filters_help_follows_command_line_order() {
     );
 }
 
-/// Test that the options of `XZ_DEFAULTS` and then `XZ_OPT` are parsed before those on the
-/// command line, ignoring the operands in them, like upstream.
+/// Test that `XZ_DEFAULTS` and then `XZ_OPT` precede the command line and their operands
+/// are ignored.
 #[test]
 fn environment_options_come_first() {
     for (env, args, level) in [
@@ -897,9 +881,8 @@ fn environment_options_come_first() {
     assert_eq!(parsed.mode, OperationMode::Decompress);
 }
 
-/// Test that errors in the environment variables are reported like those on the command
-/// line, before them, and that `POSIXLY_CORRECT` changes the wording like it does for
-/// `getopt_long()`.
+/// Test that environment variable errors are reported like command line ones, first, and
+/// that `POSIXLY_CORRECT` changes the `getopt_long()` wording.
 #[test]
 fn environment_errors_are_reported() {
     for (env, expected) in [
@@ -940,8 +923,8 @@ fn environment_errors_are_reported() {
     assert_eq!(quiet, 2);
 }
 
-/// Test that, like `getopt_long()`, the options end at the first operand if
-/// `POSIXLY_CORRECT` is set, also in the environment variables.
+/// Test that `POSIXLY_CORRECT` ends options at the first operand, also in the environment
+/// variables.
 #[test]
 fn posixly_correct_ends_options_at_first_operand() {
     let parsed = parse_env(
@@ -965,8 +948,7 @@ fn environment_is_split_at_whitespace() {
     assert!(split_environment(OsStr::new(" \t ")).is_empty());
 }
 
-/// Test that, like upstream, the bytes of a suffix that isn't valid UTF-8 are used as they
-/// are, and masked when the suffix is refused.
+/// Test that non-UTF-8 suffix bytes are used as is and masked when the suffix is refused.
 #[cfg(unix)]
 #[test]
 fn non_unicode_suffix_is_used_as_it_is() {
@@ -995,8 +977,8 @@ fn non_unicode_suffix_is_used_as_it_is() {
     }
 }
 
-/// Test that non-printable characters in the values of options are masked in the messages
-/// like upstream does, which in the C locale are also the bytes of non-ASCII characters.
+/// Test that non-printable characters in option values are masked; in the C locale that
+/// includes non-ASCII bytes.
 #[test]
 fn option_values_are_masked() {
     for (args, message) in [
@@ -1034,8 +1016,8 @@ fn option_values_are_masked() {
     }
 }
 
-/// Test that the bytes of the values of options that aren't valid UTF-8 are masked as they
-/// are, and that the error in a filter chain string is shown at its position in the bytes.
+/// Test that non-UTF-8 option values are masked byte by byte, and that filter chain errors
+/// point at the byte position.
 #[cfg(unix)]
 #[test]
 fn non_unicode_option_values_are_masked() {

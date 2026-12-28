@@ -1,5 +1,4 @@
-//! Command line of the small decompressors `xzdec` and `lzmadec`, which is parsed like upstream
-//! does with `getopt_long()` (see [`crate::utils::getopt`]).
+//! Command line parsing for `xzdec` and `lzmadec` (see [`crate::utils::getopt`]).
 
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -10,8 +9,8 @@ use crate::utils::getopt::{self, Arg, HasArg, LongOption, Parser, ShortOption};
 /// The options of `xzdec` and `lzmadec`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Opt {
-    /// `-c`, `--stdout`, `--to-stdout`, `-d`, `--decompress`, `--uncompress`, `-k`, `--keep`,
-    /// `-Q` and `--no-warn`, which are accepted for compatibility with `xz` and ignored
+    /// `xz` options accepted for compatibility and ignored: `-c`, `--stdout`, `--to-stdout`,
+    /// `-d`, `--decompress`, `--uncompress`, `-k`, `--keep`, `-Q` and `--no-warn`
     Ignored,
     /// `-q`, `--quiet`
     Quiet,
@@ -21,7 +20,7 @@ enum Opt {
     Version,
 }
 
-/// The short options, like those of upstream.
+/// Short options.
 const SHORT_OPTIONS: &[ShortOption<Opt>] = &[
     short(b'c', Opt::Ignored),
     short(b'd', Opt::Ignored),
@@ -32,7 +31,7 @@ const SHORT_OPTIONS: &[ShortOption<Opt>] = &[
     short(b'V', Opt::Version),
 ];
 
-/// The long options, in the order of upstream.
+/// Long options, in the same order as in XZ Utils.
 const LONG_OPTIONS: &[LongOption<Opt>] = &[
     long("stdout", Opt::Ignored),
     long("to-stdout", Opt::Ignored),
@@ -45,7 +44,7 @@ const LONG_OPTIONS: &[LongOption<Opt>] = &[
     long("version", Opt::Version),
 ];
 
-/// Returns the short option `name`, which takes no argument, like all options of `xzdec`.
+/// Builds a short option without an argument (no `xzdec` option takes one).
 const fn short(name: u8, id: Opt) -> ShortOption<Opt> {
     ShortOption {
         name,
@@ -54,7 +53,7 @@ const fn short(name: u8, id: Opt) -> ShortOption<Opt> {
     }
 }
 
-/// Returns the long option `name`, which takes no argument, like all options of `xzdec`.
+/// Builds a long option without an argument.
 const fn long(name: &'static str, id: Opt) -> LongOption<Opt> {
     LongOption {
         name,
@@ -79,18 +78,15 @@ pub enum XzdecCommand {
 pub struct XzdecArgs {
     /// What the command line asks for
     pub command: XzdecCommand,
-    /// Number of `-q` given, up to the `-h` or `-V` that ends the parsing, the second of
-    /// which suppresses errors
+    /// Number of `-q` before any `-h`/`-V` that ends parsing; two suppress errors
     pub quiet: u8,
 }
 
-/// Parses the command line arguments of this process as those of `xzdec` or `lzmadec` named
-/// `program` in messages, like upstream, where the options end at the first operand if
-/// `POSIXLY_CORRECT` is set.
+/// Parses this process's arguments for `xzdec` or `lzmadec`; options end at the first operand
+/// if `POSIXLY_CORRECT` is set.
 ///
-/// Like upstream, the first `-h` or `-V` is acted upon without parsing the rest, and an
-/// invalid option is reported like `getopt_long()` does, even after `-qq`, and the program
-/// exits with status 1.
+/// The first `-h` or `-V` wins without parsing the rest. An invalid option is reported (even
+/// after `-qq`) and the process exits with status 1.
 pub fn parse_xzdec_args(program: &str) -> XzdecArgs {
     let args = std::env::args_os().skip(1).collect();
     let stop_at_operand = std::env::var_os("POSIXLY_CORRECT").is_some();
@@ -103,8 +99,8 @@ pub fn parse_xzdec_args(program: &str) -> XzdecArgs {
     }
 }
 
-/// Parses the arguments `args` of `xzdec` or `lzmadec` like `getopt_long()`, where the
-/// options end at the first operand if `stop_at_operand` is `true`.
+/// Parses `args` like `getopt_long()`; options end at the first operand if
+/// `stop_at_operand`.
 ///
 /// # Errors
 ///
@@ -138,7 +134,7 @@ fn parse_args(args: Vec<OsString>, stop_at_operand: bool) -> Result<XzdecArgs, g
 mod tests {
     use super::*;
 
-    /// Returns what the arguments `args` ask for.
+    /// Parses `args`.
     fn parse(args: &[&str], stop_at_operand: bool) -> Result<XzdecArgs, getopt::Error> {
         parse_args(args.iter().map(OsString::from).collect(), stop_at_operand)
     }
@@ -151,8 +147,7 @@ mod tests {
         }
     }
 
-    /// Test that the options of `xz` that upstream `xzdec` accepts are ignored, including
-    /// abbreviated long ones, and that `-q` is counted.
+    /// Test that compatibility options (also abbreviated) are ignored and `-q` is counted.
     #[test]
     fn compatibility_options_are_ignored() {
         assert_eq!(
@@ -186,8 +181,8 @@ mod tests {
         }
     }
 
-    /// Test that the options of `xz` that upstream `xzdec` lacks are invalid, including the
-    /// memory usage limit, and that options take no argument.
+    /// Test that other `xz` options, such as memory limits, are invalid and that options
+    /// take no argument.
     #[test]
     fn other_options_are_invalid() {
         for (args, error) in [

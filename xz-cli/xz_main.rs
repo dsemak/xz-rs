@@ -1,4 +1,4 @@
-//! Program of `xz` and of the programs that are `xz` under another name, like `unxz`.
+//! The `xz` program and its aliases such as `unxz`.
 
 use std::process;
 
@@ -20,22 +20,19 @@ use crate::utils::numeric::use_c_numeric_locale;
 use crate::utils::progname::progname;
 use crate::xz_args::{parse_args, Exit, Invocation, XzArgs};
 
-/// Runs `xz` with the command line arguments and the environment of this process, like
-/// upstream `xz` invoked with the same name, and exits with the status of upstream if it
-/// isn't zero.
+/// Runs `xz` with this process's arguments and environment, exiting with a non-zero status
+/// on failure.
 ///
-/// Like upstream, the program that `xz` runs as is selected by the name it is invoked with
-/// (see [`Invocation::from_name`]), which prefixes its messages (see [`crate::progname`]),
-/// so that a link named `unxz` decompresses. `invocation` is the program of this binary,
-/// whose name is used if the arguments of this process lack the program name.
+/// Behavior follows the invoked name (see [`Invocation::from_name`]), so a link named `unxz`
+/// decompresses. `invocation` supplies the name when `argv[0]` is missing.
 pub fn xz_main(invocation: Invocation) {
-    // Like upstream, the locale is selected first, which decides what is masked in messages.
+    // The locale decides what gets masked in messages, so set it first.
     init_locale();
     let name = progname(invocation.program_name());
     let program = name.as_str();
 
-    // Like upstream, the pipe that the signal handlers write to is created, and the signals
-    // that request the progress are handled, before the command line is parsed.
+    // Set up the self-pipe and progress signals before parsing, so a progress signal during
+    // parsing doesn't kill the process.
     if let Err(source) = create_abort_pipe() {
         eprintln!(
             "{program}: Error creating a pipe: {}",
@@ -58,13 +55,12 @@ pub fn xz_main(invocation: Invocation) {
         Err(exit) => exit_early(program, exit),
     };
 
-    // Like upstream, numbers are formatted as in the C locale with `--robot`.
+    // `--robot` output must not depend on the locale.
     if config.robot {
         use_c_numeric_locale();
     }
 
-    // Like upstream, the compression settings are checked against the memory usage limit
-    // before anything else is done.
+    // Fail on settings that exceed the memory limit before touching any file.
     if let Err(err) = check_compression_settings(&config, program) {
         exit_with_error(&config, &Diagnostic::new(err, program, None));
     }
@@ -74,15 +70,14 @@ pub fn xz_main(invocation: Invocation) {
         exit_with_error(&config, &Diagnostic::new(err, program, None));
     }
 
-    // Like upstream, this is checked before reading any name from the list, which may be
-    // typed on the terminal.
+    // Check before reading the file list, which may be typed on the terminal.
     if let Err(err) = check_compressed_output(&config, &files, file_list.is_some()) {
         print_usage_error(config.quiet, &Diagnostic::new(err, program, None));
         process::exit(1);
     }
 
-    // Like upstream, signals that abort the operation and `SIGTSTP` are not handled in --list
-    // mode, which creates no files, so a closed pipe on stdout terminates xz.
+    // `--list` creates no files, so it needs no abort handling; a closed stdout pipe simply
+    // terminates it.
     if config.mode == OperationMode::List {
         restore_default_sigpipe();
     } else if install_signal_handlers()
@@ -92,12 +87,10 @@ pub fn xz_main(invocation: Invocation) {
         exit_without_signal_handlers(program, config.quiet);
     }
 
-    // Like upstream, the diagnostics are printed while the files are processed, and the names
-    // in the list are read one at a time once the files named before them are processed, so
-    // that an error in reading the list is reported after them.
+    // Diagnostics are printed as files are processed, and list names are read lazily, so a
+    // list read error is reported after the files before it.
     let report = run_cli_printing(&files, file_list, &config, program);
-    // If a signal aborted the operation, terminate with it now that the output file has been
-    // removed and the diagnostics have been printed.
+    // Cleanup and diagnostics are done; now die from the caught signal, if any.
     exit_if_signaled();
     let code = report.status.code();
     if code != 0 {
@@ -105,12 +98,10 @@ pub fn xz_main(invocation: Invocation) {
     }
 }
 
-/// Ends `program` the way upstream `xz` does when parsing its command line ends before any
-/// file is processed (see [`Exit`]).
+/// Exits when command line parsing finishes before any file is processed (see [`Exit`]).
 ///
-/// A text is printed to stdout, and like upstream, which hasn't established its signal
-/// handlers yet, a closed pipe on stdout terminates `program`. Errors are reported unless
-/// the quiet level suppresses them, except for those of `getopt_long()`.
+/// Abort handlers aren't installed yet, so a closed stdout pipe terminates the process.
+/// Errors are reported unless quiet suppresses them; `getopt_long()` errors always are.
 fn exit_early(program: &str, exit: Exit) -> ! {
     let (error, quiet): (Box<dyn std::error::Error>, u8) = match exit {
         Exit::Print { text, quiet } => {
@@ -140,9 +131,7 @@ fn exit_early(program: &str, exit: Exit) -> ! {
     process::exit(1);
 }
 
-/// Reports that the signal handlers of `program` cannot be established, unless the quiet
-/// level `quiet` suppresses errors, and exits with status 1, like upstream
-/// `message_signal_handler()`.
+/// Reports that signal handlers can't be installed (unless quiet) and exits with status 1.
 fn exit_without_signal_handlers(program: &str, quiet: u8) -> ! {
     if quiet < 2 {
         eprintln!("{program}: Cannot establish signal handlers");
@@ -150,7 +139,7 @@ fn exit_without_signal_handlers(program: &str, quiet: u8) -> ! {
     process::exit(1);
 }
 
-/// Prints `diagnostic` like upstream `xz` reports a fatal error and exits with status 1.
+/// Prints a fatal `diagnostic` and exits with status 1.
 fn exit_with_error(config: &CliConfig, diagnostic: &Diagnostic) -> ! {
     if let Some(msg) = format_diagnostic_for_stderr(config.quiet, diagnostic) {
         eprintln!("{msg}");

@@ -1,10 +1,8 @@
-//! Texts that the options of `xz` print before exiting: the help, the version and the
-//! memory usage limits.
+//! Texts printed by `--help`, `--long-help`, `--version` and `--info-memory`.
 //!
-//! Deliberately unlike upstream, the help doesn't say where to report bugs or name the home
-//! page of XZ Utils, which are for XZ Utils rather than this implementation, and the version
-//! names this implementation (see [`version`]). The help and the version of `xzdec`,
-//! `lzmadec`, `lzmainfo` and the scripts differ from upstream in the same way.
+//! Unlike XZ Utils, the help omits the bug-report address and home page (they belong to XZ
+//! Utils, not this implementation), and the version names this implementation. The other
+//! programs and scripts follow the same rule.
 
 use xz_core::options::{default_mt_memlimit, total_ram};
 use xz_core::{cpu_threads, LiblzmaVersion};
@@ -13,8 +11,7 @@ use crate::args::Limits;
 use crate::utils::bytes::round_up_to_mib;
 use crate::utils::numeric::format_int;
 
-/// Text of `--help` after the usage line, like that of upstream `xz`, without the addresses
-/// for reporting bugs and of the home page of XZ Utils.
+/// Text of `--help` after the usage line.
 const HELP: &str = r"Compress or decompress FILEs in the .xz format.
 
 Mandatory arguments to long options are mandatory for short options too.
@@ -41,8 +38,7 @@ Mandatory arguments to long options are mandatory for short options too.
 With no FILE, or when FILE is -, read standard input.
 ";
 
-/// Text of `--long-help` after the usage line, like that of upstream `xz`, without the
-/// addresses for reporting bugs and of the home page of XZ Utils.
+/// Text of `--long-help` after the usage line.
 const LONG_HELP: &str = r"Compress or decompress FILEs in the .xz format.
 
 Mandatory arguments to long options are mandatory for short options too.
@@ -159,23 +155,18 @@ Mandatory arguments to long options are mandatory for short options too.
 With no FILE, or when FILE is -, read standard input.
 ";
 
-/// Returns the text of `--help`, or of `--long-help` if `long` is `true`, of the program
-/// `program`.
+/// Returns the `--help` text, or the `--long-help` text if `long`.
 pub(super) fn help(program: &str, long: bool) -> String {
     let options = if long { LONG_HELP } else { HELP };
     format!("Usage: {program} [OPTION]... [FILE]...\n{options}")
 }
 
-/// Returns the text of `--version`: the versions of this implementation and of liblzma, or
-/// if `robot` is `true`, the version numbers of upstream `xz` and of liblzma.
+/// Returns the `--version` text.
 ///
-/// Upstream prints as its version number the `LZMA_VERSION` of the liblzma headers that it is
-/// built with, which is its own version. This implementation follows the behaviour of the XZ
-/// Utils release whose headers it is built with, so it prints their version number too, which
-/// scripts that require a minimum version of `xz` compare like that of upstream.
-///
-/// Without `robot`, the first line deliberately names this implementation and its own version
-/// number, `xz (xz-rs) VERSION`, where upstream prints `xz (XZ Utils) 5.8.4`.
+/// With `robot`, `XZ_VERSION` is the `LZMA_VERSION` of the bundled liblzma headers: this
+/// implementation behaves like that XZ Utils release, and scripts compare the number to
+/// check for a minimum `xz` version. Otherwise the first line names this implementation and
+/// its own version, `xz (xz-rs) VERSION`.
 pub(super) fn version(robot: bool) -> String {
     if robot {
         format!(
@@ -191,13 +182,11 @@ pub(super) fn version(robot: bool) -> String {
     }
 }
 
-/// Returns the text of `--info-memory` like upstream `xz` prints it: the amount of physical
-/// memory, the number of processor threads and the memory usage limits `limits` set by the
-/// options before `--info-memory`, or if `robot` is `true`, these numbers separated by tabs.
+/// Returns the `--info-memory` text: RAM, processor threads and the memory limits set by
+/// earlier options; tab-separated numbers with `robot`.
 ///
-/// Like upstream, an unset limit is zero, the limit for multi-threaded decompression is at
-/// most that for decompression, and the default for `-T0` is the default of multi-threaded
-/// coding (see [`default_mt_memlimit`]).
+/// An unset limit is zero, the multi-threaded decompression limit is capped by the
+/// decompression limit, and the `-T0` default comes from [`default_mt_memlimit`].
 pub(super) fn info_memory(limits: &Limits, robot: bool) -> String {
     let ram = total_ram();
     let threads = cpu_threads();
