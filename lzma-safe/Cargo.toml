@@ -1,6 +1,6 @@
 [package]
 name = "lzma-safe"
-version = "0.1.1+xz.5.8.4"
+version.workspace = true
 edition.workspace = true
 authors.workspace = true
 license.workspace = true
@@ -11,5 +11,5 @@ categories = ["api-bindings", "compression"]
 
 [dependencies]
 bitflags = "2.0.0"
-liblzma-sys = { path = "liblzma-sys", version = "0.1.1" }
+liblzma-sys = { version = "0.4.11", features = ["parallel", "static"] }
 libc = "0.2"

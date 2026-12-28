@@ -41,16 +41,16 @@ mod tests {
 
     /// `.xz` file from the XZ Utils test suite with a CRC32 check.
     pub const CRC32_CHECK_XZ: &[u8] =
-        include_bytes!("../../../lzma-safe/liblzma-sys/xz/tests/files/good-1-check-crc32.xz");
+        include_bytes!("../../../third_party/xz/tests/files/good-1-check-crc32.xz");
 
     /// `.xz` file from the XZ Utils test suite with Check ID 0x02, which liblzma doesn't
     /// support.
     pub const UNSUPPORTED_CHECK_XZ: &[u8] =
-        include_bytes!("../../../lzma-safe/liblzma-sys/xz/tests/files/unsupported-check.xz");
+        include_bytes!("../../../third_party/xz/tests/files/unsupported-check.xz");
 
     /// `.xz` file from the XZ Utils test suite whose CRC32 doesn't match its contents.
     pub const BAD_CRC32_CHECK_XZ: &[u8] =
-        include_bytes!("../../../lzma-safe/liblzma-sys/xz/tests/files/bad-1-check-crc32.xz");
+        include_bytes!("../../../third_party/xz/tests/files/bad-1-check-crc32.xz");
 
     /// Uncompressed contents of [`CRC32_CHECK_XZ`], [`UNSUPPORTED_CHECK_XZ`] and
     /// [`BAD_CRC32_CHECK_XZ`].

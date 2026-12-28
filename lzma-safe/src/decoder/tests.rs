@@ -125,7 +125,8 @@ fn decoder_alone_stream_support() {
 /// only the first one without it.
 #[test]
 fn decoder_lzip_member_support() {
-    const TWO_MEMBERS: &[u8] = include_bytes!("../../liblzma-sys/xz/tests/files/good-2-v1-v1.lz");
+    const TWO_MEMBERS: &[u8] =
+        include_bytes!("../../../third_party/xz/tests/files/good-2-v1-v1.lz");
 
     for (flags, expected) in [
         (Flags::CONCATENATED, &b"Hello\nWorld!\n"[..]),
@@ -147,7 +148,7 @@ fn decoder_lzip_member_support() {
 /// needs more memory than allowed, and reports the memory usage it needs.
 #[test]
 fn decoder_lzip_memory_limit_error() {
-    const MEMBER: &[u8] = include_bytes!("../../liblzma-sys/xz/tests/files/good-1-v1.lz");
+    const MEMBER: &[u8] = include_bytes!("../../../third_party/xz/tests/files/good-1-v1.lz");
 
     let mut decoder = Stream::default()
         .lzip_decoder(1, Flags::CONCATENATED)
@@ -700,7 +701,7 @@ fn raw_decoder_empty_input_is_truncated() {
 
 /// `.xz` file of the XZ Utils test suite whose Check ID 0x02 isn't supported by liblzma.
 const UNSUPPORTED_CHECK_XZ: &[u8] =
-    include_bytes!("../../liblzma-sys/xz/tests/files/unsupported-check.xz");
+    include_bytes!("../../../third_party/xz/tests/files/unsupported-check.xz");
 /// Uncompressed contents of [`UNSUPPORTED_CHECK_XZ`].
 const UNSUPPORTED_CHECK_DATA: &[u8] = b"Hello\nWorld!\n";
 
@@ -991,7 +992,7 @@ fn decoder_progress_of_single_threaded_decoder_is_totals() {
 /// decoded, which lags behind the input it has consumed.
 #[test]
 fn decoder_progress_of_multithreaded_decoder_after_error() {
-    const CORRUPT: &[u8] = include_bytes!("../../liblzma-sys/xz/tests/files/bad-1-lzma2-9.xz");
+    const CORRUPT: &[u8] = include_bytes!("../../../third_party/xz/tests/files/bad-1-lzma2-9.xz");
     let options = Options {
         threads: 2,
         memlimit: u64::MAX,

@@ -276,7 +276,7 @@ fn find_system_binary(name: &str) -> Option<String> {
 }
 
 /// XZ Utils release that the comparisons with installed system binaries expect.
-pub const UPSTREAM_VERSION: &str = "5.8.4";
+pub const UPSTREAM_VERSION: &str = "5.8.5";
 
 /// Removes the inherited environment variables that would change the results of the tests;
 /// a test may still set them on the command explicitly.
@@ -299,7 +299,7 @@ fn isolate_environment(command: &mut std::process::Command) {
 /// Results of [`find_upstream_binary`], by binary name.
 static UPSTREAM_BINARIES: Mutex<BTreeMap<String, Option<String>>> = Mutex::new(BTreeMap::new());
 
-/// Returns the XZ Utils version of the binary at `path`, such as `5.8.4`.
+/// Returns the XZ Utils version of the binary at `path`, such as `5.8.5`.
 ///
 /// Returns `None` if the binary cannot be run or is not XZ Utils, such as a BusyBox applet or
 /// one of our own installed binaries.

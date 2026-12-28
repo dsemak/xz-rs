@@ -668,11 +668,11 @@ fn single_stream_ignores_trailing_stream() {
 
 /// XZ Utils test file whose Check ID 0x02 isn't supported by liblzma.
 const UNSUPPORTED_CHECK_XZ: &[u8] =
-    include_bytes!("../lzma-safe/liblzma-sys/xz/tests/files/unsupported-check.xz");
+    include_bytes!("../third_party/xz/tests/files/unsupported-check.xz");
 
 /// XZ Utils test file whose CRC32 doesn't match its contents.
 const BAD_CRC32_CHECK_XZ: &[u8] =
-    include_bytes!("../lzma-safe/liblzma-sys/xz/tests/files/bad-1-check-crc32.xz");
+    include_bytes!("../third_party/xz/tests/files/bad-1-check-crc32.xz");
 
 /// Test that decompression warns once per decoded Stream with an unsupported check (not
 /// with `--ignore-check`), also multi-threaded. `--no-warn` doesn't hide the warnings; it

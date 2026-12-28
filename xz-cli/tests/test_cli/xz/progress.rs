@@ -209,7 +209,7 @@ add_test!(
 // Both lines of the memory limit error are preceded by the statistics so far. Only the
 // second Stream of `m09.xz` exceeds the limit.
 //
-// Upstream 5.8.4 has a bug that prints "5332 B MiB of memory is required"; it isn't copied,
+// Upstream has a bug that prints "5332 B MiB of memory is required"; it isn't copied,
 // but upstream is allowed either line.
 #[cfg(unix)]
 add_test!(verbose_shows_statistics_before_each_line_of_error, async {
@@ -236,10 +236,10 @@ add_test!(verbose_shows_statistics_before_each_line_of_error, async {
         "m09.xz: 55.2 %, 5332 B / 52.4 KiB = 0.099\n",
         "m09.xz: Memory usage limit reached\n",
         "m09.xz: 55.2 %, 5332 B / 52.4 KiB = 0.099\n",
-        "2 MiB of memory is required. The limit is 5 MiB.\n",
+        "65 MiB of memory is required. The limit is 5 MiB.\n",
         "m09.xz: 55.2 %, 5332 B / 52.4 KiB = 0.099",
     );
-    let upstream_bug = expected.replace("2 MiB of memory", "5332 B MiB of memory");
+    let upstream_bug = expected.replace("65 MiB of memory", "5332 B MiB of memory");
     let runs = [
         Some((BinaryType::cargo("xz"), vec![expected])),
         find_upstream_binary("xz")

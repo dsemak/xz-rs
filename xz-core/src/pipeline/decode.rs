@@ -864,23 +864,23 @@ mod tests {
 
     /// Two concatenated lzip members decompressing to `"Hello\n"` and `"World!\n"`.
     const TWO_LZIP_MEMBERS: &[u8] =
-        include_bytes!("../../../lzma-safe/liblzma-sys/xz/tests/files/good-2-v1-v1.lz");
+        include_bytes!("../../../third_party/xz/tests/files/good-2-v1-v1.lz");
 
     /// A version 1 lzip member decompressing to `"Hello\nWorld!\n"`.
     const LZIP_V1_MEMBER: &[u8] =
-        include_bytes!("../../../lzma-safe/liblzma-sys/xz/tests/files/good-1-v1.lz");
+        include_bytes!("../../../third_party/xz/tests/files/good-1-v1.lz");
 
     /// A version 0 lzip member decompressing to `"Hello\nWorld!\n"`.
     const LZIP_V0_MEMBER: &[u8] =
-        include_bytes!("../../../lzma-safe/liblzma-sys/xz/tests/files/good-1-v0.lz");
+        include_bytes!("../../../third_party/xz/tests/files/good-1-v0.lz");
 
     /// An lzip member followed by trailing data that starts with `"LZI"`.
     const LZIP_TRAILING_PARTIAL_MAGIC: &[u8] =
-        include_bytes!("../../../lzma-safe/liblzma-sys/xz/tests/files/good-1-v1-trailing-2.lz");
+        include_bytes!("../../../third_party/xz/tests/files/good-1-v1-trailing-2.lz");
 
     /// An lzip member followed by the complete lzip magic bytes and nothing else.
     const LZIP_TRAILING_MAGIC: &[u8] =
-        include_bytes!("../../../lzma-safe/liblzma-sys/xz/tests/files/bad-1-v1-trailing-magic.lz");
+        include_bytes!("../../../third_party/xz/tests/files/bad-1-v1-trailing-magic.lz");
 
     /// Output of one [`LZIP_V1_MEMBER`] or of [`TWO_LZIP_MEMBERS`].
     const HELLO_WORLD: &[u8] = b"Hello\nWorld!\n";

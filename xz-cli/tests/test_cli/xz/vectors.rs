@@ -226,7 +226,7 @@ add_test!(bad_xz_vectors_are_rejected, async {
     }
 });
 
-// The bad Indexes of the XZ Utils 5.8.4 test files are rejected after the data before them
+// The bad Indexes of the XZ Utils test files are rejected after the data before them
 // is written, whether decompressing, testing or listing.
 add_test!(bad_index_vectors_are_rejected, async {
     let cases: [(&str, &[&str], &str); 5] = [

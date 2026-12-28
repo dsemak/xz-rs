@@ -19,8 +19,8 @@ decompression without sprinkling `unsafe` throughout your codebase.
 lzma-safe = "0.1"
 ```
 
-The bundled `liblzma-sys` crate expects the system to provide liblzma. Install the development headers for
-your platform (for example `sudo apt install liblzma-dev` on Debian-based systems). See `liblzma-sys` for details.
+liblzma 5.8.5 is compiled from the sources bundled with the [`liblzma-sys`](https://crates.io/crates/liblzma-sys)
+crate and linked statically, so only a C compiler is needed.
 
 ## Quick start
 
@@ -58,4 +58,4 @@ fn roundtrip(data: &[u8]) -> Result<Vec<u8>, lzma_safe::Error> {
 ## License
 
 `lzma-safe` is distributed under the terms of the MIT license. See [`LICENSE`](../LICENSE).
-The crate depends on the system `liblzma` library, which is available under the LGPL v2.1-or-later.
+The bundled `liblzma` is available under the BSD Zero Clause License.

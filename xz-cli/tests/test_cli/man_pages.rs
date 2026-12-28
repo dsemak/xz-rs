@@ -1,7 +1,7 @@
 //! Tests of the man pages in `man/man1` at the root of the workspace.
 //!
-//! The main pages are verbatim copies from the XZ Utils release that the `xz` submodule of
-//! `liblzma-sys` is pinned to; [`RELEASE`] makes a submodule bump fail until they are
+//! The main pages are verbatim copies from the XZ Utils release that the submodule
+//! `third_party/xz` is pinned to; [`RELEASE`] makes a submodule bump fail until they are
 //! refreshed. Aliases that XZ Utils installs as symbolic links are `.so man1/<page>.1` files
 //! instead, which `man` follows and which survive a checkout without symbolic links.
 
@@ -10,7 +10,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 /// The upstream release that the pages are copies of, as major, minor and patch version.
-const RELEASE: [u32; 3] = [5, 8, 4];
+const RELEASE: [u32; 3] = [5, 8, 5];
 
 /// Each main page, its source file in the submodule and the aliases that link to it.
 const PAGES: &[(&str, &str, &[&str])] = &[
@@ -42,7 +42,7 @@ fn man1_dir() -> PathBuf {
 
 /// Returns the checkout of the upstream sources.
 fn upstream_dir() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../lzma-safe/liblzma-sys/xz")
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../third_party/xz")
 }
 
 /// Returns the value of the macro `LZMA_VERSION_<part>` in the upstream `lzma/version.h`.
@@ -83,7 +83,7 @@ fn shipped_programs() -> BTreeSet<String> {
     programs
 }
 
-// Test that the submodule is the stable release that the pages are copies of.
+// Test that the submodule and `liblzma-sys` are the stable release that the pages are copies of.
 #[test]
 fn submodule_is_the_release_of_the_pages() {
     let header = fs::read_to_string(upstream_dir().join("src/liblzma/api/lzma/version.h"))
@@ -100,6 +100,13 @@ fn submodule_is_the_release_of_the_pages() {
     assert_eq!(
         upstream_version_macro(&header, "STABILITY"),
         "LZMA_VERSION_STABILITY_STABLE"
+    );
+
+    let [major, minor, patch] = RELEASE;
+    assert_eq!(
+        xz_core::LiblzmaVersion::HEADER_NUMBER,
+        major * 10_000_000 + minor * 10_000 + patch * 10 + 2,
+        "`liblzma-sys` bundles another release: bump the submodule to it"
     );
 }
 

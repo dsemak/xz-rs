@@ -919,15 +919,49 @@ pub(crate) fn lzma_check_is_supported(check_id: u32) -> bool {
 }
 
 /// Returns the amount of physical memory (RAM) in bytes, or 0 if it cannot be determined.
+///
+/// The liblzma built by the `liblzma-sys` crate doesn't enable the detection of liblzma on
+/// Unix, so the amount is then queried here.
 pub(crate) fn lzma_physmem() -> u64 {
     // SAFETY: `lzma_physmem` takes no arguments and has no preconditions.
-    unsafe { liblzma_sys::lzma_physmem() }
+    match unsafe { liblzma_sys::lzma_physmem() } {
+        0 => sysconf_physmem().unwrap_or(0),
+        bytes => bytes,
+    }
+}
+
+/// Queries the amount of physical memory with `sysconf`, as liblzma does.
+#[cfg(unix)]
+fn sysconf_physmem() -> Option<u64> {
+    // SAFETY: `sysconf` has no preconditions; it returns -1 for unsupported names.
+    let (page_size, pages) = unsafe {
+        (
+            libc::sysconf(libc::_SC_PAGESIZE),
+            libc::sysconf(libc::_SC_PHYS_PAGES),
+        )
+    };
+    u64::try_from(page_size)
+        .ok()?
+        .checked_mul(u64::try_from(pages).ok()?)
+}
+
+/// liblzma detects the memory of other systems itself.
+#[cfg(not(unix))]
+fn sysconf_physmem() -> Option<u64> {
+    None
 }
 
 /// Returns the number of processor threads, or 0 if it cannot be determined.
+///
+/// As with [`lzma_physmem`], falls back to a query of our own.
 pub(crate) fn lzma_cputhreads() -> u32 {
     // SAFETY: `lzma_cputhreads` takes no arguments and has no preconditions.
-    unsafe { liblzma_sys::lzma_cputhreads() }
+    match unsafe { liblzma_sys::lzma_cputhreads() } {
+        0 => std::thread::available_parallelism().map_or(0, |threads| {
+            u32::try_from(threads.get()).unwrap_or(u32::MAX)
+        }),
+        threads => threads,
+    }
 }
 
 #[cfg(test)]

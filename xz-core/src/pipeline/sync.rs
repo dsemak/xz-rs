@@ -1640,7 +1640,7 @@ mod tests {
     #[test]
     fn sync_concatenated_lzip_members_decode_with_any_read_size() {
         let two_members: &[u8] =
-            include_bytes!("../../../lzma-safe/liblzma-sys/xz/tests/files/good-2-v1-v1.lz");
+            include_bytes!("../../../third_party/xz/tests/files/good-2-v1-v1.lz");
         let input = [two_members, two_members, b"Trailing garbage\n"].concat();
         let expected = b"Hello\nWorld!\nHello\nWorld!\n";
         let options = DecompressionOptions::default().with_flags(Flags::CONCATENATED);
@@ -1986,7 +1986,7 @@ mod tests {
     #[test]
     fn progress_counts_input_decoded_by_threads() {
         const CORRUPT: &[u8] =
-            include_bytes!("../../../lzma-safe/liblzma-sys/xz/tests/files/bad-1-lzma2-9.xz");
+            include_bytes!("../../../third_party/xz/tests/files/bad-1-lzma2-9.xz");
 
         for threads in [1, 2] {
             let options = DecompressionOptions::default().with_threads(Threading::Exact(threads));
@@ -2031,7 +2031,7 @@ mod tests {
     #[test]
     fn failed_coder_is_handed_over() {
         const CORRUPT: &[u8] =
-            include_bytes!("../../../lzma-safe/liblzma-sys/xz/tests/files/bad-1-lzma2-9.xz");
+            include_bytes!("../../../third_party/xz/tests/files/bad-1-lzma2-9.xz");
 
         let options = CompressionOptions::default().with_threads(Threading::Exact(1));
         let mut compressed = Vec::new();
@@ -2518,8 +2518,7 @@ mod tests {
     /// Test that lzip members are decoded with the hard memory limit.
     #[test]
     fn sync_lzip_uses_hard_memlimit() {
-        let input: &[u8] =
-            include_bytes!("../../../lzma-safe/liblzma-sys/xz/tests/files/good-2-v1-v1.lz");
+        let input: &[u8] = include_bytes!("../../../third_party/xz/tests/files/good-2-v1-v1.lz");
         let options = DecompressionOptions::default()
             .with_flags(Flags::CONCATENATED)
             .with_memlimit(TINY_MEMLIMIT);

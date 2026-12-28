@@ -5,7 +5,7 @@
 //! `/dev/null` in place of any closed standard stream, exiting with status 1 if that fails.
 //! See [`exit_success`].
 //!
-//! The man pages are the XZ Utils 5.8.4 ones in `man/man1` at the repository root. Some
+//! The man pages are the XZ Utils 5.8.5 ones in `man/man1` at the repository root. Some
 //! man(1) implementations, such as macOS's, don't resolve a relative `-M` path, so pass an
 //! absolute one, e.g. `man -M "$PWD/man" xz` from the repository root.
 

@@ -15,12 +15,3 @@ categories = ["api-bindings", "command-line-utilities", "compression"]
 
 [workspace.dependencies]
 tokio = { version = "1.0", features = ["full"] }
-
-[workspace.dependencies.bindgen]
-version = "0.70"
-
-[workspace.dependencies.cc]
-version = "1.0"
-
-[workspace.dependencies.pkg-config]
-version = "0.3"

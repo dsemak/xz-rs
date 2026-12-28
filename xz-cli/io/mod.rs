@@ -521,12 +521,19 @@ fn open_checked_input_file(path: &Path, config: &CliConfig) -> Result<(File, Met
     {
         use std::os::unix::fs::MetadataExt;
 
+        // `mode_t` is narrower than `u32` on macOS, but not on Linux.
+        #[allow(clippy::useless_conversion)]
+        let (set_id, sticky) = (
+            u32::from(libc::S_ISUID | libc::S_ISGID),
+            u32::from(libc::S_ISVTX),
+        );
+
         if regular_files_only && !force && !config.keep {
             let mode = metadata.mode();
-            if mode & u32::from(libc::S_ISUID | libc::S_ISGID) != 0 {
+            if mode & set_id != 0 {
                 return Err(DiagnosticCause::from(Warning::SetuidOrSetgid));
             }
-            if mode & u32::from(libc::S_ISVTX) != 0 {
+            if mode & sticky != 0 {
                 return Err(DiagnosticCause::from(Warning::StickyBit));
             }
             if metadata.nlink() > 1 {

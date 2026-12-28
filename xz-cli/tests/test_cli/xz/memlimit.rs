@@ -208,11 +208,10 @@ add_test!(multi_threaded_decompression_enforces_limit, async {
         .await;
     assert_eq!(output.status.code(), Some(1));
     assert!(output.stdout_raw.is_empty());
-    // The multi-threaded decoder reports only the memory it used before failing.
     assert_eq!(
         output.stderr,
         "xz: (stdin): Memory usage limit reached\n\
-         xz: 1 MiB of memory is required. The limit is 1024 B.\n"
+         xz: 9 MiB of memory is required. The limit is 1024 B.\n"
     );
 
     let output = fixture
@@ -226,12 +225,12 @@ add_test!(multi_threaded_decompression_enforces_limit, async {
     assert_eq!(output.stdout_raw, b"data");
 });
 
-// Format auto-detection decodes `.xz` with the multi-threaded decoder, which reports only
-// the memory used before failing, whatever the thread count and multi-threaded limit.
+// Format auto-detection decodes `.xz` with the multi-threaded decoder, which reports
+// the required memory, whatever the thread count and multi-threaded limit.
 add_test!(auto_format_decodes_xz_with_multi_threaded_decoder, async {
     let mut fixture = Fixture::with_file("input", b"");
 
-    for level in ["-1", "-6", "-9"] {
+    for (level, required) in [("-1", 2), ("-6", 9), ("-9", 65)] {
         let compressed = compress_with(&mut fixture, &["-T1", level, "-c"], b"data").await;
 
         for (args, limit) in [
@@ -254,7 +253,7 @@ add_test!(auto_format_decodes_xz_with_multi_threaded_decoder, async {
                 output.stderr,
                 format!(
                     "xz: (stdin): Memory usage limit reached\n\
-                     xz: 1 MiB of memory is required. The limit is {limit}.\n"
+                     xz: {required} MiB of memory is required. The limit is {limit}.\n"
                 ),
                 "{level} {args:?}"
             );
@@ -274,7 +273,7 @@ add_test!(auto_format_decodes_xz_with_multi_threaded_decoder, async {
         assert_eq!(
             output.stderr,
             "xz: (stdin): Memory usage limit reached\n\
-             xz: 1 MiB of memory is required. The limit is 5 MiB.\n",
+             xz: 9 MiB of memory is required. The limit is 5 MiB.\n",
             "{args:?}"
         );
     }

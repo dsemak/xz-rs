@@ -1389,7 +1389,7 @@ mod tests {
     // whatever the size of the reads.
     async_test!(concatenated_lzip_members_decode_with_any_read_size, {
         let two_members: &[u8] =
-            include_bytes!("../../../lzma-safe/liblzma-sys/xz/tests/files/good-2-v1-v1.lz");
+            include_bytes!("../../../third_party/xz/tests/files/good-2-v1-v1.lz");
         let input = [two_members, two_members, b"Trailing garbage\n"].concat();
         let expected = b"Hello\nWorld!\nHello\nWorld!\n";
         let options = DecompressionOptions::default().with_flags(Flags::CONCATENATED);

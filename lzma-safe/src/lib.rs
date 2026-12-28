@@ -46,7 +46,7 @@ pub use error::{Error, Failure, Result};
 pub use stream::{BlockInfo, Index, IndexEntry, IndexIterMode, IndexIterator, Stream, StreamInfo};
 
 /// Size of the legacy `LZMA_Alone` header in bytes.
-pub const LZMA_ALONE_HEADER_SIZE: usize = liblzma_sys::LZMA_ALONE_HEADER_SIZE;
+pub const LZMA_ALONE_HEADER_SIZE: usize = 1 + 4 + 8;
 
 /// Access to the liblzma version reported by the linked C library.
 pub struct Version;
@@ -63,8 +63,8 @@ impl Version {
     /// Version number of the liblzma headers that this crate is built with, in the format of
     /// the `LZMA_VERSION` macro of liblzma: `MMMmmmmpps`, where `s` is the stability.
     ///
-    /// The bindings are generated from the headers of a stable release. bindgen doesn't
-    /// translate their `LZMA_VERSION_STABILITY`, which is defined as another macro.
+    /// The bindings are generated from the headers of a stable release. They lack
+    /// `LZMA_VERSION_STABILITY`, which the headers define as another macro.
     pub const HEADER_NUMBER: u32 = liblzma_sys::LZMA_VERSION_MAJOR * 10_000_000
         + liblzma_sys::LZMA_VERSION_MINOR * 10_000
         + liblzma_sys::LZMA_VERSION_PATCH * 10
