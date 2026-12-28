@@ -698,7 +698,7 @@ fn raw_decoder_empty_input_is_truncated() {
     assert_eq!(decoder.total_out(), 0);
 }
 
-/// `.xz` file of the upstream test suite whose Check ID 0x02 isn't supported by liblzma.
+/// `.xz` file of the XZ Utils test suite whose Check ID 0x02 isn't supported by liblzma.
 const UNSUPPORTED_CHECK_XZ: &[u8] =
     include_bytes!("../../liblzma-sys/xz/tests/files/unsupported-check.xz");
 /// Uncompressed contents of [`UNSUPPORTED_CHECK_XZ`].
@@ -987,9 +987,8 @@ fn decoder_progress_of_single_threaded_decoder_is_totals() {
     );
 }
 
-/// Test that the multi-threaded decoder reports the input it has decoded, which lags behind
-/// the input it has consumed once decoding of a corrupt Block has failed, like upstream
-/// `xz` shows in its progress indicator.
+/// Test that after a corrupt Block the multi-threaded decoder reports the input it has
+/// decoded, which lags behind the input it has consumed.
 #[test]
 fn decoder_progress_of_multithreaded_decoder_after_error() {
     const CORRUPT: &[u8] = include_bytes!("../../liblzma-sys/xz/tests/files/bad-1-lzma2-9.xz");

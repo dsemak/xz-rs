@@ -9,14 +9,13 @@ pub struct Options {
     /// Number of worker threads (1 means single-threaded).
     pub threads: u32,
 
-    /// Soft memory limit of the multithreaded decoder (`memlimit_threading`): the decoder
-    /// uses fewer threads, down to single-threaded decoding, to stay within it. It never
-    /// makes decoding fail and is capped to [`Self::memlimit_stop`] by liblzma.
+    /// Soft memory limit (`memlimit_threading`): the decoder uses fewer threads, down to
+    /// one, to stay within it. It never makes decoding fail, and liblzma caps it to
+    /// [`Self::memlimit_stop`].
     pub memlimit: u64,
 
-    /// Hard memory limit of the multithreaded decoder (`memlimit_stop`): decoding fails with
-    /// [`crate::Error::MemLimitError`] if it cannot stay within it. `u64::MAX` (the default)
-    /// disables the limit.
+    /// Hard memory limit (`memlimit_stop`): decoding fails with
+    /// [`crate::Error::MemLimitError`] beyond it. `u64::MAX`, the default, means no limit.
     pub memlimit_stop: u64,
 
     /// Behavioural flags, see [`Flags`].
@@ -74,10 +73,9 @@ impl Options {
 
     /// Convert to the raw `lzma_mt` structure expected by liblzma.
     pub(crate) fn to_lzma_options(&self) -> liblzma_sys::lzma_mt {
-        // SAFETY: lzma_mt is a POD struct; zeroed then filled with required fields.
+        // SAFETY: `lzma_mt` is a plain C struct; all-zero initialization is valid, and zero
+        // is the default of every field not set below.
         let mut options = unsafe { std::mem::zeroed::<liblzma_sys::lzma_mt>() };
-
-        // Set only the required fields; leave others at their default zeroed values.
         options.threads = self.threads;
         options.timeout = self.timeout;
         options.flags = self.flags.to_liblzma_flags();

@@ -1,24 +1,20 @@
-//! High-level, safe Rust wrapper for liblzma's file info decoder.
+//! Decoder for the metadata of a whole `.xz` file.
 
 use crate::stream::LzmaAllocator;
 use crate::{Action, Error, Index, Result, Stream};
 
-/// Safe wrapper around liblzma's file info decoder.
-///
-/// This decoder extracts index metadata from a complete XZ file by reading
-/// Stream Headers, Stream Footers, Index blocks, and Stream Padding.
-/// It can seek within the file to efficiently extract metadata without
-/// decompressing the actual data.
+/// Decoder that builds the combined index of a whole `.xz` file from its Stream Headers,
+/// Footers, Indexes and Stream Padding, seeking instead of decompressing the data.
 pub struct FileInfoDecoder {
-    /// The underlying stream
+    /// The underlying stream; `None` once decoding has finished.
     stream: Option<Stream>,
-    /// Boxed pointer to ensure stable address for liblzma to write to
+    /// Heap slot that liblzma fills with the decoded index; liblzma keeps its address.
     index_ptr_box: Box<*mut liblzma_sys::lzma_index>,
-    /// The extracted index (available only after decoding completes)
+    /// The decoded index, available once decoding has finished.
     index: Option<Index>,
-    /// Size of the input file (required by liblzma)
+    /// Size of the input file.
     file_size: u64,
-    /// Allocator from the stream, kept for cleanup
+    /// Allocator of the stream, which liblzma allocates the index with.
     allocator: Option<LzmaAllocator>,
     /// Total number of bytes consumed, preserved after finish.
     total_in: u64,
@@ -29,14 +25,13 @@ impl FileInfoDecoder {
     ///
     /// # Parameters
     ///
-    /// * `memlimit` - Maximum memory usage for the decoder
-    /// * `file_size` - Total size of the input XZ file in bytes
-    /// * `stream` - The underlying stream
+    /// * `memlimit` - Memory usage limit in bytes.
+    /// * `file_size` - Size of the input file in bytes.
+    /// * `stream` - Stream to decode with.
     ///
     /// # Errors
     ///
     /// Returns [`crate::Error::MemError`] if memory allocation fails.
-    /// Returns [`crate::Error::ProgError`] if the decoder is misused.
     pub fn new(memlimit: u64, file_size: u64, mut stream: Stream) -> Result<Self> {
         let mut index_ptr_box = Box::new(std::ptr::null_mut());
         let allocator = stream.allocator();
@@ -56,37 +51,33 @@ impl FileInfoDecoder {
         })
     }
 
-    /// Process input data and extract file information.
+    /// Decode the next part of the file.
     ///
     /// # Parameters
     ///
-    /// * `input` - Input data buffer
-    /// * `action` - Action to perform (Run or Finish)
+    /// * `input` - File data from the current position.
+    /// * `action` - [`Action::Run`] or [`Action::Finish`].
     ///
     /// # Returns
     ///
-    /// Returns the number of bytes consumed from input. Unconsumed input is not retained and
-    /// must be passed again on the next call.
+    /// The number of bytes consumed. Unconsumed input is not kept and must be passed again.
     ///
     /// # Errors
     ///
-    /// Returns [`crate::Error::SeekNeeded`] if the decoder needs the application to seek
-    /// to a different position in the file. Use [`seek_pos()`](Self::seek_pos) to get the target position.
-    /// Returns various other errors depending on the input data and decoder state.
+    /// Returns [`crate::Error::SeekNeeded`] when the caller has to continue from
+    /// [`Self::seek_pos`], [`crate::Error::ProgError`] if decoding has already finished, or
+    /// another error reported by liblzma, such as [`crate::Error::DataError`].
     pub fn process(&mut self, input: &[u8], action: Action) -> Result<usize> {
-        // Take ownership of the stream for this operation.
         let Some(mut stream) = self.stream.take() else {
-            // Stream is already finished or dropped; this is a logic error.
             return Err(crate::Error::ProgError);
         };
 
-        // Always replace the input window: `input` is only borrowed for this call, so a pointer
-        // left over from a previous call may already be dangling.
+        // `input` is borrowed only for this call, so a pointer left from a previous call may
+        // be dangling.
         stream.set_next_input(input);
 
         let input_before = stream.avail_in();
 
-        // Call lzma_code with proper mutable reference
         let mut result = crate::ffi::lzma_code(&mut stream, action);
         let mut bytes_read = input_before - stream.avail_in();
 
@@ -113,51 +104,39 @@ impl FileInfoDecoder {
 
         match result {
             Ok(()) => {
-                // Decoding continues; put the stream back for further use.
                 self.stream = Some(stream);
                 Ok(bytes_read)
             }
             Err(Error::SeekNeeded) => {
-                // Decoder needs seeking; put the stream back and return the error.
                 self.stream = Some(stream);
                 Err(Error::SeekNeeded)
             }
             Err(crate::Error::StreamEnd) => {
-                // Decoding is finished; extract the index if it's valid.
                 self.total_in = stream.total_in();
                 if !(*self.index_ptr_box).is_null() {
-                    // SAFETY: index_ptr is valid and was populated by liblzma
-                    // Pass the stream's allocator to the index
                     let allocator = stream.allocator();
+                    // SAFETY: liblzma has stored an index allocated with the stream's
+                    // allocator, and ownership moves to `Index`.
                     self.index = unsafe { Index::from_raw(*self.index_ptr_box, allocator) };
-                    // Clear the pointer since we've taken ownership
                     *self.index_ptr_box = std::ptr::null_mut();
                 }
                 stream.finish();
                 Ok(bytes_read)
             }
             Err(err) => {
-                // On error, retain the stream for possible recovery or inspection.
                 self.stream = Some(stream);
                 Err(err)
             }
         }
     }
 
-    /// Get the seek position if the decoder needs to seek.
-    ///
-    /// This should be called when `process` returns [`crate::Error::SeekNeeded`].
-    /// The application should then seek to this position in the input file
-    /// and provide data starting from this position.
+    /// The file position to continue from after [`crate::Error::SeekNeeded`].
     pub fn seek_pos(&self) -> u64 {
         self.stream.as_ref().map_or(0, Stream::seek_pos)
     }
 
-    /// Clears the current input window (sets `next_in = NULL` and `avail_in = 0`).
-    ///
-    /// This is primarily useful after [`crate::Error::SeekNeeded`] is returned from [`process`](Self::process)
-    /// and the caller has repositioned the underlying input (e.g. via `Seek`). Clearing the old
-    /// input window ensures that liblzma won't attempt to continue using stale pointers.
+    /// Clears the input window of the stream, e.g. after seeking, so that no pointer to the
+    /// old input is left behind.
     pub fn clear_input(&mut self) {
         if let Some(stream) = self.stream.as_mut() {
             stream.set_next_input(&[]);
@@ -169,19 +148,17 @@ impl FileInfoDecoder {
         self.stream.is_none()
     }
 
-    /// Get the total number of input bytes processed.
+    /// Total number of input bytes processed.
     pub fn total_in(&self) -> u64 {
         self.stream.as_ref().map_or(self.total_in, Stream::total_in)
     }
 
-    /// Get the size of the input file.
+    /// Size of the input file.
     pub fn file_size(&self) -> u64 {
         self.file_size
     }
 
-    /// Returns a reference to the extracted index if decoding completed successfully.
-    ///
-    /// Returns `None` if decoding has not finished yet.
+    /// The decoded index, or `None` if decoding hasn't finished.
     pub fn index(&self) -> Option<&Index> {
         if !self.is_finished() {
             return None;
@@ -192,12 +169,10 @@ impl FileInfoDecoder {
 
 impl Drop for FileInfoDecoder {
     fn drop(&mut self) {
-        // Free the index if it wasn't wrapped in Index yet
         if !(*self.index_ptr_box).is_null() {
             crate::ffi::lzma_index_end(*self.index_ptr_box, self.allocator.as_ref());
         }
 
-        // Finalize the stream
         if let Some(stream) = self.stream.take() {
             stream.finish();
         }
@@ -390,7 +365,6 @@ mod tests {
         assert!(encoder.is_finished());
         assert!(!compressed.is_empty());
 
-        // Now use FileInfoDecoder to extract file information
         let mut file_info_decoder = Stream::default()
             .file_info_decoder(u64::MAX, compressed.len() as u64)
             .unwrap();

@@ -1,6 +1,4 @@
-//! Raw decoder.
-//!
-//! This decoder processes raw liblzma filter streams without any container metadata.
+//! Decoder for raw filter streams, without any container headers.
 
 use crate::encoder::options::{FilterConfig, FilterType, Lzma1Options, RawFilters};
 use crate::{Action, Error, Result, Stream};
@@ -13,6 +11,7 @@ pub struct RawDecoder {
     stream: Option<Stream>,
     total_in: u64,
     total_out: u64,
+    /// Option buffers that liblzma points to while decoding.
     _filters: RawFilters,
 }
 
@@ -21,22 +20,20 @@ impl RawDecoder {
     ///
     /// # Parameters
     ///
-    /// * `memlimit` - Maximum memory usage for decoding (in bytes). The raw decoder of liblzma
-    ///   has no memory usage limit, so the memory usage of the filter chain is checked against
-    ///   it here, like upstream `xz` does before decoding raw data.
-    /// * `flags` - Decoder behavior flags (see [`options::Flags`]).
+    /// * `memlimit` - Memory usage limit in bytes. liblzma's raw decoder has no limit of its
+    ///   own, so the chain's memory usage is checked against it up front, as `xz` does.
+    /// * `flags` - Decoder flags.
     /// * `filters` - Filter chain the data was encoded with.
-    /// * `stream` - An initialized [`Stream`] for LZMA operations.
+    /// * `stream` - Stream to decode with.
     ///
     /// # Returns
     ///
-    /// Returns a new [`RawDecoder`] if successful.
+    /// The new decoder.
     ///
     /// # Errors
     ///
-    /// Returns [`crate::Error::OptionsError`] if the linked liblzma rejects the filter chain.
-    /// Returns [`crate::Error::MemLimitError`] if the filter chain needs more memory than
-    /// `memlimit`.
+    /// Returns [`crate::Error::OptionsError`] if liblzma rejects the filter chain and
+    /// [`crate::Error::MemLimitError`] if it needs more memory than `memlimit`.
     pub fn new(
         memlimit: u64,
         flags: options::Flags,
@@ -51,14 +48,14 @@ impl RawDecoder {
     ///
     /// # Parameters
     ///
-    /// * `memlimit` - Maximum memory usage for decoding (in bytes), see [`Self::new`].
-    /// * `flags` - Decoder behavior flags (see [`options::Flags`]).
+    /// * `memlimit` - Memory usage limit in bytes, see [`Self::new`].
+    /// * `flags` - Decoder flags.
     /// * `lzma1` - LZMA1 filter options.
-    /// * `stream` - An initialized [`Stream`] for LZMA operations.
+    /// * `stream` - Stream to decode with.
     ///
     /// # Returns
     ///
-    /// Returns a new [`RawDecoder`] if successful.
+    /// The new decoder.
     ///
     /// # Errors
     ///
@@ -99,35 +96,27 @@ impl RawDecoder {
         })
     }
 
-    /// Decompresses raw filter input.
-    ///
-    /// Feeds compressed bytes into the underlying liblzma stream and writes decompressed
-    /// output into `output`. Call repeatedly until [`Action::Finish`] completes the stream
-    /// and [`is_finished()`](Self::is_finished) returns `true`.
+    /// Decompresses raw filter input. Call it until [`Action::Finish`] completes and
+    /// [`Self::is_finished`] returns `true`.
     ///
     /// # Parameters
     ///
-    /// * `input` - Buffer containing compressed data to decode.
-    /// * `output` - Buffer to write decompressed data into.
-    /// * `action` - Decoding action (e.g. [`Action::Run`], [`Action::Finish`]).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`crate::Error::BufError`] if no progress is possible (e.g. output buffer too small)
-    /// or, with [`Action::Finish`], if the input is empty or truncated. The stream is left
-    /// unfinished in that case.
-    /// Returns [`crate::Error::DataError`] if input data is corrupted.
-    /// Returns [`crate::Error::MemError`] if memory allocation fails.
-    /// Returns [`crate::Error::MemLimitError`] if the configured memory limit is exceeded.
-    /// Returns [`crate::Error::ProgError`] if the decoder is misused (e.g. calling after finish).
+    /// * `input` - Compressed data.
+    /// * `output` - Buffer for decompressed data.
+    /// * `action` - What to do with the input, e.g. [`Action::Run`] or [`Action::Finish`].
     ///
     /// # Returns
     ///
-    /// Returns a tuple `(bytes_read, bytes_written)` on success, indicating how much input
-    /// was consumed and output produced in this call. End-of-stream is reported as `Ok`, not
-    /// as an error. Unconsumed input (`input[bytes_read..]`) is not retained and must be passed
-    /// again on the next call. The progress made by a failing call is not reported; use
+    /// `(bytes_read, bytes_written)`. Unconsumed input (`input[bytes_read..]`) is not kept
+    /// and must be passed again. The progress of a failing call is lost; use
     /// [`Self::process_with_status`] to get it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::BufError`] if no progress is possible or, with
+    /// [`Action::Finish`], if the input is empty or truncated; the stream stays open then.
+    /// Returns [`crate::Error::DataError`] for corrupt input, [`crate::Error::ProgError`] if
+    /// decoding has already finished, or another error reported by liblzma.
     pub fn process(
         &mut self,
         input: &[u8],
@@ -139,26 +128,23 @@ impl RawDecoder {
             .map_err(Error::from)
     }
 
-    /// Decompresses raw LZMA1 filter input like [`Self::process`], also returning the status
-    /// of the decoder: [`Status::StreamEnd`] once the stream has ended and [`Status::Ok`]
-    /// otherwise.
+    /// Decompresses like [`Self::process`], also returning the status: [`Status::StreamEnd`]
+    /// once the stream has ended and [`Status::Ok`] otherwise.
     ///
     /// # Parameters
     ///
-    /// * `input` - Buffer containing compressed data to decode.
-    /// * `output` - Buffer to write decompressed data into.
-    /// * `action` - Decoding action (e.g. [`Action::Run`], [`Action::Finish`]).
-    ///
-    /// # Errors
-    ///
-    /// Returns a [`Failure`] with the same errors as [`Self::process`], together with the
-    /// input consumed and the output produced by the call before the error was detected,
-    /// e.g. the data that precedes corrupt input.
+    /// * `input` - Compressed data.
+    /// * `output` - Buffer for decompressed data.
+    /// * `action` - What to do with the input, e.g. [`Action::Run`] or [`Action::Finish`].
     ///
     /// # Returns
     ///
-    /// Returns the [`Progress`] made by the call: how much input was consumed and output
-    /// produced, and the status of the decoder.
+    /// The [`Progress`] made by the call and the decoder status.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`Failure`] with the same errors as [`Self::process`] and the progress made
+    /// before the error, e.g. the data that precedes corrupt input.
     pub fn process_with_status(
         &mut self,
         input: &[u8],
@@ -169,8 +155,8 @@ impl RawDecoder {
             return Err(Failure::without_progress(Error::ProgError));
         };
 
-        // Always replace the input window: `input` is only borrowed for this call, so a pointer
-        // left over from a previous call may already be dangling.
+        // `input` is borrowed only for this call, so a pointer left from a previous call may
+        // be dangling.
         stream.set_next_input(input);
         stream.set_next_out(output);
 
@@ -181,9 +167,9 @@ impl RawDecoder {
         let mut bytes_read = input_before - stream.avail_in();
         let mut bytes_written = output_before - stream.avail_out();
 
-        // liblzma may need more calls to reach `LZMA_STREAM_END` after a call to finish without
-        // progress. If it cannot get there, the second call without progress fails with
-        // `LZMA_BUF_ERROR`, which means that the input is empty or truncated.
+        // With `Action::Finish` and no progress, liblzma may need more calls to reach
+        // `LZMA_STREAM_END`. If it can't, the second call without progress fails with
+        // `LZMA_BUF_ERROR`, meaning the input is empty or truncated.
         if action == Action::Finish && bytes_read == 0 && bytes_written == 0 {
             const MAX_RETRIES: usize = 2;
 
@@ -200,7 +186,6 @@ impl RawDecoder {
                 bytes_read += read_delta;
                 bytes_written += written_delta;
 
-                // Stop retrying once the stream has ended or progress was made.
                 if matches!(result, Err(Error::StreamEnd)) || read_delta != 0 || written_delta != 0
                 {
                     break;
@@ -270,5 +255,5 @@ impl Drop for RawDecoder {
     }
 }
 
-// SAFETY: Like the other stream wrappers, this type owns an independent `lzma_stream`.
+// SAFETY: Like `Decoder`, this type exclusively owns its `lzma_stream`.
 unsafe impl Send for RawDecoder {}

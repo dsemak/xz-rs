@@ -20,8 +20,8 @@ pub struct Lzma1Properties {
 }
 
 impl Lzma1Properties {
-    /// Decode the LZMA1 properties `props` with `lzma_properties_decode`, like upstream
-    /// `lzmainfo` does with the first bytes of an `.lzma` file.
+    /// Decode the LZMA1 properties at the start of an `.lzma` file with
+    /// `lzma_properties_decode`, as `lzmainfo` does.
     ///
     /// # Errors
     ///
