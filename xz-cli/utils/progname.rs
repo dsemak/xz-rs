@@ -1,25 +1,20 @@
-//! Name of a program in its messages, like upstream's `tuklib_progname`.
+//! The program name used as the prefix of messages.
 
 use std::ffi::{OsStr, OsString};
 
-/// Returns the name of this program, which prefixes its messages, like upstream
-/// `tuklib_progname_init()` sets it from `argv[0]`, or `default` if the arguments of the
-/// process lack the program name.
+/// Returns the program name for message prefixes: `argv[0]` as given (path included), or
+/// `default` if it is missing.
 ///
-/// Like upstream, the name is `argv[0]` as it is given, path included, except on Windows,
-/// where `argv[0]` always has the full path and the `.exe` suffix: there the name is the
-/// file name without its suffix, in lowercase. Bytes that aren't valid UTF-8 are replaced,
-/// while upstream prints them as they are.
+/// On Windows, where `argv[0]` is always a full `.exe` path, the lowercase file stem is used.
+/// Invalid UTF-8 is replaced (XZ Utils would print the raw bytes).
 pub fn progname(default: &str) -> String {
     std::env::args_os()
         .next()
         .map_or_else(|| default.to_owned(), |argv0| from_argv0(&argv0))
 }
 
-/// Returns the name of a wrapper invoked as `argv0`, like `${0##*/}` in the upstream scripts:
-/// what follows the last `/` (or `\` on Windows) of `argv[0]`, which is empty if it ends in
-/// one, or `default` if `argv[0]` is missing or empty, since upstream's `$0` is always the
-/// path of the script.
+/// Returns a wrapper's name like the scripts' `${0##*/}`: what follows the last `/` (or `\`
+/// on Windows) of `argv0`, or `default` if `argv0` is empty (a script's `$0` never is).
 pub fn script_name(argv0: &OsStr, default: &str) -> OsString {
     if argv0.is_empty() {
         return OsString::from(default);
@@ -27,15 +22,12 @@ pub fn script_name(argv0: &OsStr, default: &str) -> OsString {
     last_component(argv0)
 }
 
-/// Returns the path of a wrapper invoked as `argv0`, which like `$0` in the upstream scripts
-/// prefixes its messages and those of the shell commands that it runs: `argv[0]` as it is
-/// given, or `default` if it is missing or empty, since upstream's `$0` is always the path of
-/// the script.
+/// Returns a wrapper's path, the equivalent of a script's `$0`: `argv0` as given, or `default`
+/// if it is empty.
 ///
-/// When a script is run by a name that is searched for in `PATH`, its `$0` is the path that
-/// was found there, which `argv[0]` doesn't tell: `PATH` isn't searched again since the
-/// caller may have found this program elsewhere or given it another `argv[0]`, so a wrapper
-/// run as `xzgrep` reports itself as `xzgrep` rather than e.g. `/usr/bin/xzgrep`.
+/// A script found via `PATH` would see the resolved path in `$0`. We don't search `PATH`
+/// again, since the caller may have found us elsewhere or set a different `argv[0]`, so
+/// `xzgrep` reports itself as `xzgrep` rather than `/usr/bin/xzgrep`.
 pub fn script_path(argv0: &OsStr, default: &str) -> OsString {
     if argv0.is_empty() {
         OsString::from(default)
@@ -75,9 +67,8 @@ fn from_argv0(argv0: &OsStr) -> String {
     }
 }
 
-/// Returns the name of the program invoked as `argv0` on a DOS-like system like Windows:
-/// the file name without the leading path and the suffix after its last dot, with the ASCII
-/// letters in lowercase.
+/// Returns the program name on DOS-like systems: the file name without directory and last
+/// extension, ASCII-lowercased.
 fn dos_progname(argv0: &str) -> String {
     let file_name = argv0
         .rfind(['/', '\\'])
@@ -166,8 +157,7 @@ mod tests {
         );
     }
 
-    /// Test that on DOS-like systems, the path and the suffix are removed from the name,
-    /// which is put in lowercase, like upstream.
+    /// Test that DOS-like names drop the path and extension and are lowercased.
     #[test]
     fn dos_name_is_lowercase_file_name_without_suffix() {
         for (argv0, expected) in [

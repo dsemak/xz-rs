@@ -1,22 +1,17 @@
-//! Command line parsing compatible with `getopt_long()`, which upstream `xz` uses.
-//!
-//! Like `getopt_long()` of the C library, or of GNU, which upstream ships for systems that
-//! lack it:
+//! Command line parsing compatible with `getopt_long()`, which XZ Utils uses.
 //!
 //! - Options are returned in the order they are given, so that the last of options that
 //!   override each other wins, and options may be repeated.
-//! - Short options may be clustered (`-dc9`), and the argument of a short option is either
-//!   the rest of its cluster (`-T2`) or the next command line argument (`-T 2`). With the C
-//!   library of Apple, a `-` in a cluster starts a long option (`-c-keep`, see
-//!   [`LONG_OPTIONS_IN_CLUSTERS`]).
-//! - Long options may be abbreviated to any unambiguous prefix (`--decomp`). Their required
-//!   argument is either given after `=` (`--threads=2`) or as the next command line argument
-//!   (`--threads 2`), while an optional argument can only be given after `=`.
+//! - Short options may be clustered (`-dc9`); an argument is the rest of the cluster (`-T2`)
+//!   or the next argument (`-T 2`). With Apple's libc, a `-` in a cluster starts a long
+//!   option (`-c-keep`, see [`LONG_OPTIONS_IN_CLUSTERS`]).
+//! - Long options may be abbreviated to any unambiguous prefix (`--decomp`). A required
+//!   argument follows `=` or comes as the next argument; an optional one needs `=`.
 //! - Options and operands may be mixed, unless `POSIXLY_CORRECT` asks for options to end at
 //!   the first operand. `--` ends the options, and `-` is an operand.
 //!
-//! The errors are worded like those of the `getopt_long()` that upstream uses on the target
-//! platform: that of the BSD C library on macOS and the BSDs, and that of GNU elsewhere.
+//! Error messages follow the platform's `getopt_long()`: BSD libc wording on macOS and the
+//! BSDs, GNU wording elsewhere.
 
 use std::ffi::{OsStr, OsString};
 use std::fmt;
@@ -51,8 +46,8 @@ pub(crate) struct LongOption<T> {
     pub(crate) name: &'static str,
     /// Whether the option takes an argument
     pub(crate) has_arg: HasArg,
-    /// Identifier returned for the option. Long options with the same identifier and
-    /// [`HasArg`] are aliases, so that a prefix of both of them isn't ambiguous.
+    /// Identifier returned for the option. Long options with equal `id` and [`HasArg`] are
+    /// aliases, so a prefix matching only them isn't ambiguous.
     pub(crate) id: T,
 }
 
@@ -65,10 +60,10 @@ pub(crate) enum Arg<T> {
     Operand(OsString),
 }
 
-/// Invalid use of options, which `getopt_long()` reports.
+/// Invalid use of options.
 ///
-/// The names are held as given, without the leading `--`, and like `getopt_long()`, they are
-/// reported byte for byte (see [`Error::message`]).
+/// Names are kept as given, without the leading `--`, and reported byte for byte (see
+/// [`Error::message`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Error {
     /// A long option that matches no option, as given with its argument, if any
@@ -100,17 +95,16 @@ pub(crate) enum Error {
     InvalidShort(u8),
     /// A short option requires an argument, but it is the last command line argument.
     ShortArgumentRequired(u8),
-    /// A cluster of short options ends with `-`, which starts a long option without a name
-    /// (see [`LONG_OPTIONS_IN_CLUSTERS`]). The C library of Apple rejects it without a
-    /// message, so that this error has none.
+    /// A short option cluster ends with `-`, i.e. an unnamed long option (see
+    /// [`LONG_OPTIONS_IN_CLUSTERS`]). Apple's libc rejects this without a message, so this
+    /// error has none.
     MissingLongName,
 }
 
-/// Whether the errors are worded like the `getopt_long()` of the BSD C library, which
-/// upstream uses on these platforms, rather than like that of GNU.
+/// Whether error messages use BSD libc wording rather than GNU's.
 ///
-/// [`program_name`] and the tests of the messages in `tests/test_cli/xz/options.rs` repeat
-/// this list.
+/// [`program_name`] and the message tests in `tests/test_cli/xz/options.rs` repeat this
+/// platform list.
 pub(crate) const BSD_MESSAGES: bool = cfg!(any(
     target_os = "macos",
     target_os = "ios",
@@ -120,11 +114,9 @@ pub(crate) const BSD_MESSAGES: bool = cfg!(any(
     target_os = "openbsd"
 ));
 
-/// Returns the name of the program that `getopt_long()` of the platform prints before its
-/// messages, as bytes: in the BSD C library (see [`BSD_MESSAGES`]), `getprogname()`, a file
-/// name without path that the C library takes from how the program is executed, and with
-/// GNU `argv[0]`, which is `program`, the name in the other messages of the program (see
-/// [`crate::progname`]).
+/// Returns the program name that the platform's `getopt_long()` prefixes messages with: BSD
+/// libc's `getprogname()` (a bare file name), or `program` (`argv[0]`, see
+/// [`crate::progname`]) with GNU.
 pub(crate) fn program_name(program: &str) -> Vec<u8> {
     #[cfg(any(
         target_os = "macos",
@@ -148,31 +140,27 @@ pub(crate) fn program_name(program: &str) -> Vec<u8> {
     program.as_bytes().to_vec()
 }
 
-/// Whether a `-` in a cluster of short options starts a long option named by the rest of the
-/// cluster, like in `getopt_long()` of the C library of Apple, where `-c-keep` is `-c --keep`
-/// and `-c-` is an error without a message ([`Error::MissingLongName`]), rather than being
-/// an invalid short option like in that of GNU.
+/// Whether a `-` inside a short option cluster starts a long option, as in Apple's libc:
+/// `-c-keep` means `-c --keep`, and `-c-` is a silent error ([`Error::MissingLongName`]).
+/// With GNU, `-` there is just an invalid short option.
 ///
-/// The other BSDs share this code of `getopt_long()`, but they are left out until the
-/// behaviour of upstream there is verified, so that `-` stays an invalid short option.
+/// Other BSDs share Apple's code, but stay excluded until their behavior is verified.
 const LONG_OPTIONS_IN_CLUSTERS: bool = cfg!(any(target_os = "macos", target_os = "ios"));
 
-/// Whether the C library escapes the control characters in the messages of `getopt_long()`,
-/// like that of Apple does when it prints them (see [`escape_controls`]).
+/// Whether libc escapes control characters in `getopt_long()` messages, as Apple's does (see
+/// [`escape_controls`]).
 const ESCAPED_CONTROLS: bool = cfg!(any(target_os = "macos", target_os = "ios"));
 
 impl Error {
-    /// Returns the message, which `getopt_long()` of the platform prints after the name of
-    /// the program, as bytes, since the names are printed as given even if they aren't valid
-    /// UTF-8. Like the BSD C library, it depends on whether `POSIXLY_CORRECT` is set (see
+    /// Returns the message (without the program prefix) as bytes, since option names are
+    /// echoed raw. With BSD wording it depends on `POSIXLY_CORRECT` (see
     /// [`Error::message_with`]).
     pub(crate) fn message(&self) -> Vec<u8> {
         self.message_with(std::env::var_os("POSIXLY_CORRECT").is_some())
     }
 
-    /// Returns the message like [`Error::message`] with `POSIXLY_CORRECT` set if
-    /// `posixly_correct` is `true` (see [`Error::message_bsd`]), whatever the environment of
-    /// the process.
+    /// Like [`Error::message`], with `POSIXLY_CORRECT` given explicitly instead of read from
+    /// the environment.
     pub(crate) fn message_with(&self, posixly_correct: bool) -> Vec<u8> {
         let message = if BSD_MESSAGES {
             self.message_bsd(posixly_correct)
@@ -186,27 +174,22 @@ impl Error {
         }
     }
 
-    /// Prints the error to stderr like `getopt_long()` of the platform does, for the program
-    /// named `program` in its other messages (see [`program_name`]).
-    ///
-    /// Like `getopt_long()`, the names in the message are printed as given, even if they
-    /// aren't valid UTF-8, after the name it uses for the program, and nothing is printed
-    /// for [`Error::MissingLongName`]. A failure to report the error can't be reported.
+    /// Prints the error to stderr as the platform's `getopt_long()` would (see
+    /// [`program_name`]). Nothing is printed for [`Error::MissingLongName`].
     pub(crate) fn report(&self, program: &str) {
         let message = self.message();
         if message.is_empty() {
             return;
         }
         let message = [&program_name(program), b": ".as_slice(), &message, b"\n"].concat();
+        // A failure to write to stderr has nowhere to be reported.
         let _ = io::stderr().write_all(&message);
     }
 
-    /// Returns the message of the BSD C library, which quotes names in `` `...' `` and names
-    /// a long option as it is given.
+    /// Returns the BSD libc message: names quoted as `` `...' ``, long options as given.
     ///
-    /// If `posixly_correct` is `true`, like the C library when `POSIXLY_CORRECT` is set, even
-    /// to an empty value, an unknown short option is called illegal, the word of POSIX,
-    /// rather than invalid, that of GNU.
+    /// With `posixly_correct` (`POSIXLY_CORRECT` set, even empty), an unknown short option is
+    /// "illegal" (POSIX wording) rather than "invalid".
     fn message_bsd(&self, posixly_correct: bool) -> Vec<u8> {
         let (start, name, end): (&str, &[u8], &str) = match self {
             Error::Unrecognized(given) => ("unrecognized option `--", given, "'"),
@@ -237,8 +220,8 @@ impl Error {
         [start.as_bytes(), name, end.as_bytes()].concat()
     }
 
-    /// Returns the message of GNU, which quotes names in `'...'`, names a long option by its
-    /// full name once it is found, and lists the possibilities of an ambiguous one.
+    /// Returns the GNU message: names quoted as `'...'`, matched long options by full name,
+    /// and the candidates of an ambiguous one listed.
     fn message_gnu(&self) -> Vec<u8> {
         let (start, name, end): (&str, &[u8], &str) = match self {
             Error::Unrecognized(given) => ("unrecognized option '--", given, "'"),
@@ -269,9 +252,8 @@ impl Error {
     }
 }
 
-/// Returns `message` with the control characters other than tab and newline escaped, like
-/// the C library of Apple prints the messages of `getopt_long()`: as `\a`, `\b`, `\v`, `\f`
-/// and `\r`, or else as three octal digits like `\033`.
+/// Escapes control characters except tab and newline as Apple's libc does: `\a`, `\b`,
+/// `\v`, `\f`, `\r`, or three octal digits like `\033`.
 fn escape_controls(message: &[u8]) -> Vec<u8> {
     let mut escaped = Vec::with_capacity(message.len());
     for &byte in message {
@@ -296,8 +278,7 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
-/// Parser of command line arguments, which returns the options and operands in the order
-/// they are given.
+/// Command line parser yielding options and operands in the order given.
 #[derive(Debug)]
 pub(crate) struct Parser<'a, T> {
     /// Known short options
@@ -306,21 +287,19 @@ pub(crate) struct Parser<'a, T> {
     long: &'a [LongOption<T>],
     /// Arguments not parsed yet
     args: std::vec::IntoIter<OsString>,
-    /// Argument with a cluster of short options that is being parsed, and the index of the
-    /// next option in it
+    /// Short option cluster being parsed, with the index of its next option
     cluster: Option<(OsString, usize)>,
-    /// Whether the options have ended, so that the remaining arguments are operands
+    /// Whether options have ended and the rest are operands
     options_ended: bool,
     /// Whether the options end at the first operand
     stop_at_operand: bool,
 }
 
 impl<'a, T: Copy + PartialEq> Parser<'a, T> {
-    /// Creates a parser of the arguments `args`, which don't include the program name, with
-    /// the options `short` and `long`.
+    /// Creates a parser for `args` (without the program name).
     ///
-    /// If `stop_at_operand` is `true`, like `getopt_long()` when `POSIXLY_CORRECT` is set,
-    /// the options end at the first operand.
+    /// With `stop_at_operand` (as under `POSIXLY_CORRECT`), options end at the first
+    /// operand.
     pub(crate) fn new(
         short: &'a [ShortOption<T>],
         long: &'a [LongOption<T>],
@@ -376,8 +355,8 @@ impl<'a, T: Copy + PartialEq> Parser<'a, T> {
         Ok(Arg::Option(option.id, value))
     }
 
-    /// Parses the long option whose name starts at the byte `start` of `arg`, after `--` or
-    /// after a `-` in a cluster of short options.
+    /// Parses the long option whose name starts at byte `start` of `arg` (after `--`, or a
+    /// `-` in a short option cluster).
     fn long_option(&mut self, arg: &OsStr, start: usize) -> Result<Arg<T>, Error> {
         let given = &arg.as_encoded_bytes()[start..];
         let (name, value_index) = match given.iter().position(|&byte| byte == b'=') {
@@ -417,11 +396,9 @@ impl<'a, T: Copy + PartialEq> Parser<'a, T> {
         Ok(Arg::Option(option.id, value))
     }
 
-    /// Returns the long option that `name` is an unambiguous prefix of, where `given` is the
-    /// whole option without the leading `--`.
-    ///
-    /// Like in `getopt_long()`, a prefix of several options is ambiguous unless they are
-    /// aliases of the first of them.
+    /// Returns the long option that `name` unambiguously abbreviates; `given` is the whole
+    /// option without `--`. A prefix of several options is ambiguous unless they are all
+    /// aliases of the first match.
     fn abbreviated_long_option(
         &self,
         name: &[u8],
@@ -480,7 +457,7 @@ impl<T: Copy + PartialEq> Iterator for Parser<'_, T> {
     }
 }
 
-/// Returns the part of `arg` from the byte `index` on, which must follow an ASCII character.
+/// Returns `arg` from byte `index` on; `index` must directly follow an ASCII character.
 fn tail(arg: &OsStr, index: usize) -> OsString {
     let bytes = arg.as_encoded_bytes();
     // Checked in release builds too: the safety of the split below depends on it.
@@ -686,9 +663,9 @@ mod tests {
         );
     }
 
-    /// With the C library of Apple, a `-` in a cluster of short options starts a long option
-    /// named by the rest of the cluster, which takes an argument like after `--`, and a `-`
-    /// that ends the cluster is an error. Elsewhere, it is an invalid short option.
+    /// With Apple's libc, a `-` in a short option cluster starts a long option (taking an
+    /// argument as after `--`), and a trailing `-` is an error. Elsewhere it is an invalid
+    /// short option.
     #[test]
     fn long_options_in_clusters() {
         if !LONG_OPTIONS_IN_CLUSTERS {
@@ -778,7 +755,7 @@ mod tests {
         );
     }
 
-    /// The errors are worded like `getopt_long()` of the platform words them.
+    /// Test that errors use the platform's `getopt_long()` wording.
     #[test]
     fn error_messages() {
         let ambiguous = Error::Ambiguous {
@@ -832,8 +809,8 @@ mod tests {
         }
     }
 
-    /// Like with `POSIXLY_CORRECT` set, the BSD C library calls an unknown short option
-    /// illegal rather than invalid, and words the other messages the same.
+    /// With `POSIXLY_CORRECT`, BSD wording calls an unknown short option illegal rather than
+    /// invalid; other messages are unchanged.
     #[test]
     fn error_messages_posixly_correct() {
         let cases = [
@@ -863,8 +840,8 @@ mod tests {
         }
     }
 
-    /// The names in the messages are kept as given, and the C library of Apple escapes the
-    /// control characters in them other than tab and newline.
+    /// Names in messages are kept as given; Apple's libc escapes control characters except
+    /// tab and newline.
     #[test]
     fn error_messages_keep_bytes() {
         /// Checks that `error` has the message `apple` with the C library of Apple, `bsd`

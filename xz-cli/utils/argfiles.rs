@@ -1,8 +1,4 @@
-//! Utilities for reading file names from `--files` / `--files0`.
-//!
-//! The `xz` supports supplying input file names via a separate stream
-//! (either newline-delimited or NUL-delimited). This module provides the shared
-//! logic to read and parse such lists.
+//! Reading input file names from `--files` / `--files0` lists.
 
 #[cfg(unix)]
 use std::ffi::OsString;
@@ -21,10 +17,9 @@ use crate::signals;
 /// Delimiter used to separate file names in an argument file list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Delimiter {
-    /// One filename per line (`\n`). Like upstream `xz`, which reads the list in text mode,
-    /// a `\r` before the `\n` is part of the name except on Windows. Other effects of text
-    /// mode on Windows, such as a CRLF in a NUL-terminated name becoming LF or Ctrl-Z ending
-    /// the list, are not emulated.
+    /// One filename per line (`\n`). A `\r` before the `\n` is part of the name except on
+    /// Windows, where C text mode would strip it. Other text mode effects (CRLF in
+    /// NUL-terminated names, Ctrl-Z as end of file) are not emulated.
     Line,
     /// NUL-terminated filenames (`\0`).
     Nul,
@@ -40,10 +35,8 @@ impl Delimiter {
     }
 }
 
-/// Where a list of input file names given with `--files` or `--files0` is read from.
-///
-/// Like upstream `xz`, the list is read from standard input only if no `=FILE` is given, so
-/// that `--files=-` names a file.
+/// Where a `--files`/`--files0` list is read from. Standard input is used only without
+/// `=FILE`, so `--files=-` names a file called `-`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ListSource {
     /// The list is read from standard input (no `=FILE`).
@@ -52,10 +45,8 @@ pub enum ListSource {
     File(PathBuf),
 }
 
-/// Opened source of a list of input file names.
-///
-/// Like upstream `xz`, the list file is opened while parsing the command line, so that an
-/// unopenable file is reported first, but it is read only later.
+/// Opened list source. The file is opened during argument parsing, so an unopenable list is
+/// reported up front, but read only later.
 #[derive(Debug)]
 enum FileList {
     /// The list is read from standard input.
@@ -73,22 +64,17 @@ impl Read for FileList {
     }
 }
 
-/// List of input file names given with `--files` or `--files0`, which is read one name at a
-/// time as it is iterated over.
+/// A `--files`/`--files0` list, read lazily one name per iteration.
 ///
-/// Like upstream `xz`, which reads one name at a time and processes each file before reading
-/// the next name, only the name being read is held in memory, so that a list that is still
-/// being written, or that never ends, is processed as its names arrive.
+/// Each file is processed before the next name is read, so a list that is still being
+/// written (or never ends) works as names arrive.
 ///
-/// The iteration yields the names in the list in order. Like upstream, empty names are
-/// skipped, and it ends with an error at a last name that isn't terminated, which is not
-/// yielded, at a NUL byte in a list of lines, or at an error in reading the list. On
-/// non-Unix platforms, it also ends with an error at a name that is not valid UTF-8; this
-/// error has no upstream counterpart, as upstream `xz` on Windows uses the bytes as they are.
+/// Empty names are skipped. Iteration ends with an error at an unterminated last name (not
+/// yielded), at a NUL in a line list, or on a read error. On non-Unix platforms a non-UTF-8
+/// name is also an error (XZ Utils on Windows would use the raw bytes).
 ///
-/// Like upstream, the iteration also ends, without an error, once a signal that aborts the
-/// operation has been caught (see [`crate::install_signal_handlers`]): such a signal
-/// interrupts a read that blocks, e.g. while waiting for the next name from a pipe.
+/// Iteration ends silently once an abort signal is caught (see
+/// [`crate::install_signal_handlers`]); the signal also interrupts a blocking read.
 #[derive(Debug)]
 pub struct NameList {
     /// Opened source of the list
@@ -97,14 +83,14 @@ pub struct NameList {
     delimiter: Delimiter,
     /// Path of the list, or `None` if it is read from standard input
     path: Option<PathBuf>,
-    /// The bytes of the name being read, kept to reuse their allocation
+    /// Buffer for the name being read, reused across names
     name: Vec<u8>,
-    /// Whether the list has ended, so that it isn't read any further
+    /// Whether the list has ended
     ended: bool,
 }
 
 impl NameList {
-    /// Opens the list of input file names separated by `delimiter` in `source`.
+    /// Opens a list of names separated by `delimiter`.
     ///
     /// # Errors
     ///
@@ -150,11 +136,11 @@ impl Iterator for NameList {
 
 impl FusedIterator for NameList {}
 
-/// Reads the next non-empty name separated by `delimiter` from `reader` into `name`, like
-/// upstream `read_name()`, and returns it (see [`NameList`]).
+/// Reads the next non-empty name into `name` and returns it (see [`NameList`]).
 ///
-/// Returns `Ok(None)` at the end of the list or once a signal that aborts the operation has
-/// been caught.
+/// # Returns
+///
+/// `Ok(None)` at the end of the list or once an abort signal has been caught.
 fn read_name(
     reader: &mut impl BufRead,
     delimiter: Delimiter,
@@ -163,15 +149,14 @@ fn read_name(
     let terminator = delimiter.byte();
     name.clear();
     loop {
-        // Like upstream, a signal caught between this check and the read below is only
-        // noticed once the read returns.
+        // A signal caught between this check and the read is noticed only once the read
+        // returns, as in XZ Utils.
         if signals::user_abort() {
             return Ok(None);
         }
         let available = match reader.fill_buf() {
             Ok(available) => available,
-            // A signal that doesn't abort the operation, such as one that asks for the
-            // progress, interrupts the read too.
+            // Non-abort signals (e.g. progress requests) interrupt reads too.
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
             Err(source) => {
                 return Err(Error::ReadFileList {
@@ -200,7 +185,7 @@ fn read_name(
             return Err(Error::FileListNulCharacter);
         }
 
-        // Like upstream, which reads the list in text mode, a CRLF ends a line on Windows.
+        // Emulate C text mode on Windows: CRLF ends a line.
         #[cfg(windows)]
         if delimiter == Delimiter::Line && name.last() == Some(&b'\r') {
             name.pop();
@@ -215,10 +200,8 @@ fn read_name(
     }
 }
 
-/// Convert a byte slice to a `PathBuf`.
-///
-/// On Unix, arbitrary OS bytes are preserved. On other platforms, the slice
-/// must be valid UTF-8.
+/// Converts name bytes to a `PathBuf`. Unix keeps arbitrary bytes; elsewhere they must be
+/// UTF-8.
 ///
 /// # Errors
 ///
@@ -244,8 +227,7 @@ mod tests {
     #[cfg(unix)]
     use std::os::unix::ffi::OsStrExt;
 
-    /// Reads all the names separated by `delimiter` from `reader` like [`NameList`] does,
-    /// returning them and the error that ended the list, if any.
+    /// Reads all names like [`NameList`], returning them and the terminating error, if any.
     fn read_names(reader: impl Read, delimiter: Delimiter) -> (Vec<PathBuf>, Option<Error>) {
         // A tiny buffer splits the names across reads.
         let mut reader = BufReader::with_capacity(2, reader);
@@ -275,8 +257,8 @@ mod tests {
         assert!(error.is_none());
     }
 
-    /// Test that, like upstream, which reads the list in text mode, a CR before the LF is part
-    /// of the name except on Windows, and that a CR elsewhere always is.
+    /// Test that a CR before LF is part of the name except on Windows, and elsewhere always
+    /// is.
     #[test]
     fn keeps_carriage_return_before_newline_except_on_windows() {
         let (names, error) = read_names(&b"alpha\r\nbe\rta\n\r\n"[..], Delimiter::Line);
@@ -310,9 +292,8 @@ mod tests {
         }
     }
 
-    /// Test that, like upstream, which reads one name at a time, an error in reading the list
-    /// ends it after the names read before the error, and that a name read in part is not
-    /// returned.
+    /// Test that a read error ends the list after the complete names, dropping a partial
+    /// one.
     #[test]
     fn read_error_ends_list_after_names_before_it() {
         for buf in [&b"alpha\nbeta\n"[..], b"alpha\nbeta\ngam"] {
@@ -331,9 +312,8 @@ mod tests {
         assert!(matches!(error, Some(Error::FileListNulCharacter)));
     }
 
-    /// Reader that returns its chunks one per read, failing with
-    /// [`io::ErrorKind::Interrupted`] before each of them, and then reaches the end of its
-    /// input.
+    /// Reader that returns one chunk per read, each preceded by an
+    /// [`io::ErrorKind::Interrupted`] failure.
     struct InterruptedReader<'a> {
         chunks: &'a [&'a [u8]],
         interrupted: bool,
@@ -355,8 +335,7 @@ mod tests {
         }
     }
 
-    /// Test that, like upstream, a read interrupted by a signal that doesn't abort the
-    /// operation is retried.
+    /// Test that reads interrupted by non-abort signals are retried.
     #[test]
     fn interrupted_reads_are_retried() {
         let reader = InterruptedReader {
@@ -379,8 +358,7 @@ mod tests {
         assert!(error.is_none());
     }
 
-    /// Test that, like upstream, a last name that isn't terminated ends the list with an
-    /// error and is not returned.
+    /// Test that an unterminated last name is an error and isn't returned.
     #[test]
     fn unterminated_last_name_ends_list_with_error() {
         for (buf, delimiter) in [
@@ -394,8 +372,7 @@ mod tests {
         }
     }
 
-    /// Test that, like upstream, a NUL byte in a list of lines ends the list with an error,
-    /// and that the name before it is not returned.
+    /// Test that a NUL in a line list is an error and the name before it isn't returned.
     #[test]
     fn nul_byte_ends_list_of_lines_with_error() {
         let (names, error) = read_names(&b"alpha\nbeta\0\ngamma\n"[..], Delimiter::Line);
@@ -403,9 +380,8 @@ mod tests {
         assert!(matches!(error, Some(Error::FileListNulCharacter)));
     }
 
-    /// Test that, like upstream, which reads one name at a time, the list file is read only
-    /// as far as the names are asked for, and that the list isn't read any further once it
-    /// has ended.
+    /// Test that the list is read only as far as names are requested, and not after it
+    /// ended.
     #[test]
     fn reads_list_one_name_at_a_time() {
         let dir = tempfile::tempdir().unwrap();

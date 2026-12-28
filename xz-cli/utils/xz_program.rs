@@ -4,11 +4,8 @@ use std::env;
 use std::path::PathBuf;
 use std::process::Command;
 
-/// Returns the `xz` program that the wrapper scripts run where upstream runs `xz`.
-///
-/// This is the `xz` of this project installed next to the running program, so that the
-/// wrappers don't depend on which `xz` comes first in `PATH`. If there is none, it is `xz`,
-/// which is searched for in `PATH` like upstream does.
+/// Returns the `xz` the wrappers run: the one installed next to the running program, so the
+/// wrappers don't depend on `PATH` order, or plain `xz` (looked up in `PATH`) if absent.
 pub fn xz_program() -> PathBuf {
     let name = format!("xz{}", env::consts::EXE_SUFFIX);
     env::current_exe()
@@ -18,10 +15,8 @@ pub fn xz_program() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("xz"))
 }
 
-/// Returns a command that runs [`xz_program`] like the wrapper scripts run `xz`.
-///
-/// Like the `xz` that upstream finds in `PATH`, it is invoked as `xz`, so that it prefixes its
-/// messages with that name.
+/// Returns a command running [`xz_program`] with `argv[0]` set to `xz`, so its messages are
+/// prefixed with `xz` whatever its path.
 pub fn xz_command() -> Command {
     #[cfg_attr(not(unix), allow(unused_mut))]
     let mut command = Command::new(xz_program());

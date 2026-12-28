@@ -8,8 +8,8 @@ use std::process::Command;
 use crate::error::IoErrorNoCode;
 use crate::io::print_message;
 
-/// A command that the wrapper scripts run, which the user may replace with an environment
-/// variable, like `${GREP:-grep}` in upstream `xzgrep` or `${DIFF:-diff}` in `xzdiff`.
+/// A command run by a wrapper that the user may override with an environment variable, like
+/// `${GREP:-grep}` in `xzgrep` or `${DIFF:-diff}` in `xzdiff`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ScriptCommand {
     /// The default command: a program and the arguments that precede the others.
@@ -19,9 +19,8 @@ pub enum ScriptCommand {
 }
 
 impl ScriptCommand {
-    /// Returns the command that the environment variable whose value is `value` selects, or
-    /// `default` (a program and its first arguments) if it is unset or empty, like
-    /// `${VAR:-default}`.
+    /// Returns the command selected by an environment variable's `value`, or `default` (a
+    /// program and its leading arguments) if unset or empty, like `${VAR:-default}`.
     pub fn from_env(value: Option<OsString>, default: &'static [&'static str]) -> Self {
         match value {
             Some(value) if !value.is_empty() => Self::Shell(value),
@@ -29,7 +28,7 @@ impl ScriptCommand {
         }
     }
 
-    /// Returns the command as upstream shows it in its usage text.
+    /// Returns the command as shown in usage text.
     pub fn text(&self) -> OsString {
         match self {
             Self::Default(words) => OsString::from(words.join(" ")),
@@ -37,15 +36,13 @@ impl ScriptCommand {
         }
     }
 
-    /// Returns a [`Command`] that runs this command with the arguments that are added to it.
+    /// Returns a [`Command`] running this command; arguments added to it are passed through.
     ///
-    /// The default command is run directly. Like upstream, which runs the value of the
-    /// environment variable with `eval`, the shell parses it on Unix, so that it may hold
-    /// quoted arguments, variable assignments or several commands; the arguments follow it as
-    /// `"$@"`. The shell's `$0` is `script_path`, the path of the wrapper, so that its
-    /// messages are prefixed with it like those of the shell running the upstream script,
-    /// e.g. `/usr/bin/xzgrep: nogrep: command not found`. On other platforms, the value is
-    /// split into words at whitespace, the first of which is the program.
+    /// The default command runs directly. On Unix a user-supplied value goes through `sh -c`,
+    /// as the scripts `eval` it, so it may contain quoting, assignments or several commands;
+    /// arguments follow as `"$@"`. The shell's `$0` is `script_path`, so its messages read
+    /// e.g. `/usr/bin/xzgrep: nogrep: command not found`. Elsewhere the value is split at
+    /// whitespace and the first word is the program.
     pub fn command(&self, script_path: &OsStr) -> Command {
         match self {
             Self::Default(words) => {
@@ -58,20 +55,18 @@ impl ScriptCommand {
     }
 }
 
-/// Returns a command that runs the shell command `value` followed by the arguments that are
-/// added to the returned command, with `script_path` as `$0` of the shell.
+/// Returns `sh -c 'VALUE "$@"'` with `script_path` as the shell's `$0`.
 #[cfg(unix)]
 fn shell_command(value: &OsStr, script_path: &OsStr) -> Command {
     let mut script = value.to_os_string();
     script.push(" \"$@\"");
     let mut command = Command::new("sh");
-    // The word after the script is `$0` of the shell, which names it in its messages.
     command.arg("-c").arg(script).arg(script_path);
     command
 }
 
-/// Returns a command that runs the program named by the first word of `value`, with the
-/// other words and then the arguments that are added to the returned command as arguments.
+/// Returns a command running the first word of `value` with the remaining words as
+/// arguments.
 #[cfg(windows)]
 fn shell_command(value: &OsStr, _script_path: &OsStr) -> Command {
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
@@ -86,37 +81,36 @@ fn shell_command(value: &OsStr, _script_path: &OsStr) -> Command {
     command
 }
 
-/// Reports that `program`, a command of the upstream script at `script_path` (`$0`), could
-/// not be started because of `err`, like the shell running the script does, without the line
-/// number that bash puts after `$0`: `$0: lzop: command not found` if a program without a
-/// `/` in its name was not found in `PATH`, and `$0: PROGRAM: ERROR` otherwise.
+/// Reports that a script command could not be started, as the shell would (minus bash's line
+/// number): `$0: lzop: command not found` for a bare name not found in `PATH`, otherwise
+/// `$0: PROGRAM: ERROR`.
 ///
-/// Returns the exit status that the shell uses for such a command: `127` if the program was
-/// not found and `126` otherwise.
+/// # Returns
+///
+/// The shell's exit status: 127 if not found, 126 otherwise.
 pub fn script_spawn_failed(script_path: &OsStr, program: &OsStr, err: io::Error) -> i32 {
     let not_found_text =
         (!program.as_encoded_bytes().contains(&b'/')).then_some("command not found");
     report_run_failure(script_path, "", program, err, not_found_text)
 }
 
-/// Reports that `program`, which the upstream script at `script_path` (`$0`) runs with the
-/// shell's `exec` builtin, could not be run because of `err`, like `exec` does, without the
-/// line number that the shell puts after `$0`: `$0: exec: PROGRAM: not found` if the program
-/// was not found in `PATH`, as in both bash and dash, and `$0: exec: PROGRAM: ERROR`
-/// otherwise, as in dash, where bash instead names the path of the program that it found in
-/// `PATH`, which isn't known here.
+/// Reports that a program run with the shell's `exec` failed, in dash's wording:
+/// `$0: exec: PROGRAM: not found` or `$0: exec: PROGRAM: ERROR`. (bash would name the
+/// resolved path in the second case, which isn't known here.)
 ///
-/// Returns the exit status that the shell uses then: `127` if the program was not found and
-/// `126` otherwise.
+/// # Returns
+///
+/// The shell's exit status: 127 if not found, 126 otherwise.
 pub fn script_exec_failed(script_path: &OsStr, program: &OsStr, err: io::Error) -> i32 {
     report_run_failure(script_path, "exec: ", program, err, Some("not found"))
 }
 
-/// Prints `$0: CONTEXTPROGRAM: TEXT` for a `program` that could not be run because of `err`,
-/// where `TEXT` is `not_found_text` if the program was not found and that is given, and the
-/// text of `err` otherwise.
+/// Prints `$0: CONTEXTPROGRAM: TEXT`, where `TEXT` is `not_found_text` for a missing program
+/// (if given) and `err` otherwise.
 ///
-/// Returns `127` if the program was not found and `126` otherwise.
+/// # Returns
+///
+/// 127 if the program was not found, 126 otherwise.
 fn report_run_failure(
     script_path: &OsStr,
     context: &str,
@@ -164,8 +158,7 @@ mod tests {
         assert_eq!(command.text(), " ");
     }
 
-    /// Like `eval` in upstream, the shell parses the value of the variable, and the arguments
-    /// follow it as separate words.
+    /// The shell parses the variable's value, and the arguments follow as separate words.
     #[cfg(unix)]
     #[test]
     fn shell_command_is_parsed_by_the_shell() {
@@ -180,8 +173,7 @@ mod tests {
         assert_eq!(output.stdout, b"a b|c d|e f|$VAR|");
     }
 
-    /// Like `$0` of the upstream script, the path of the wrapper is `$0` of the shell, which
-    /// prefixes its messages.
+    /// The wrapper's path is the shell's `$0`, which prefixes its messages.
     #[cfg(unix)]
     #[test]
     fn shell_command_has_script_path_as_dollar_zero() {
