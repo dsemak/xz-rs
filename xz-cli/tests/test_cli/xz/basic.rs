@@ -55,9 +55,8 @@ add_test!(compress_force_overwrite, async {
     let output = fixture.run_cargo("xz", &[&file_path]).await;
     assert!(output.status.success());
 
-    // Recreate original file
-    let mut fixture = Fixture::with_file(FILE_NAME, data);
-    let file_path = fixture.path(FILE_NAME);
+    // Recreate the input in the same directory so that its `.xz` file already exists.
+    std::fs::write(&file_path, data).unwrap();
 
     // Force overwrite
     let output = fixture.run_cargo("xz", &["-f", &file_path]).await;
