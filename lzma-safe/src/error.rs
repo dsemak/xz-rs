@@ -71,7 +71,7 @@ impl std::error::Error for Error {}
 /// liblzma may consume input and produce output in the same call that fails, e.g. decode the
 /// data that precedes corrupt input or a complete Stream followed by invalid data, or write
 /// the Stream Header before the options of the first Block turn out to be unsupported.
-/// Upstream `xz` writes that output before reporting the error.
+/// `xz` writes that output before reporting the error.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Failure {
     /// Error reported by liblzma.

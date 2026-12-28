@@ -54,8 +54,7 @@ impl Stream {
             .as_ref()
             .map_or(std::ptr::null(), allocator::LzmaAllocator::as_ptr);
 
-        // Initialize the lzma_stream struct with all fields set to zero or null,
-        // except for the allocator pointer and reserved enums.
+        // Equivalent of `LZMA_STREAM_INIT` plus the allocator.
         let inner = liblzma_sys::lzma_stream {
             next_in: ptr::null(),
             avail_in: 0,
@@ -89,20 +88,17 @@ impl Stream {
     ///
     /// # Parameters
     ///
-    /// * `level` - Compression level or preset (see [`encoder::options::Compression`])
-    /// * `check` - Integrity check type (see [`encoder::options::IntegrityCheck`])
-    ///
-    /// # Errors
-    ///
-    /// Returns [`crate::Error::OptionsError`] if the encoder options are invalid.
-    /// Returns [`crate::Error::MemError`] if memory allocation fails.
-    /// Returns [`crate::Error::MemLimitError`] if the memory limit is exceeded.
-    /// Returns [`crate::Error::UnsupportedCheck`] if the integrity check type is not supported.
-    /// Returns [`crate::Error::ProgError`] if the encoder is misused.
+    /// * `level` - Compression preset.
+    /// * `check` - Integrity check type.
     ///
     /// # Returns
     ///
-    /// Returns an [`Encoder`] on success.
+    /// A new [`Encoder`].
+    ///
+    /// # Errors
+    ///
+    /// Returns the error reported by liblzma, such as [`crate::Error::OptionsError`] or
+    /// [`crate::Error::MemError`].
     pub fn easy_encoder(
         self,
         level: encoder::options::Compression,
@@ -115,28 +111,24 @@ impl Stream {
     ///
     /// # Parameters
     ///
-    /// * `level` - Compression level or preset (see [`encoder::options::Compression`])
-    /// * `check` - Integrity check type (see [`encoder::options::IntegrityCheck`])
-    /// * `threads` - Number of worker threads (minimum 1).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`crate::Error::OptionsError`] if the encoder options are invalid.
-    /// Returns [`crate::Error::MemError`] if memory allocation fails.
-    /// Returns [`crate::Error::MemLimitError`] if the memory limit is exceeded.
-    /// Returns [`crate::Error::UnsupportedCheck`] if the integrity check type is not supported.
-    /// Returns [`crate::Error::ProgError`] if the encoder is misused.
+    /// * `level` - Compression preset.
+    /// * `check` - Integrity check type.
+    /// * `threads` - Number of worker threads; 0 is treated as 1.
     ///
     /// # Returns
     ///
-    /// Returns an [`Encoder`] on success.
+    /// A new [`Encoder`].
+    ///
+    /// # Errors
+    ///
+    /// Returns the error reported by liblzma, such as [`crate::Error::OptionsError`] or
+    /// [`crate::Error::MemError`].
     pub fn multithreaded_encoder(
         self,
         level: encoder::options::Compression,
         check: encoder::options::IntegrityCheck,
         threads: u32,
     ) -> Result<Encoder> {
-        // liblzma requires at least one thread; default to 1 if zero is given.
         let threads = if threads == 0 { 1 } else { threads };
         let options = encoder::Options {
             level,
@@ -167,18 +159,14 @@ impl Stream {
     /// * `memlimit` - Maximum memory usage for decompression.
     /// * `flags` - Decoder flags.
     ///
-    /// # Errors
-    ///
-    /// Returns [`crate::Error::OptionsError`] if the decoder options are invalid.
-    /// Returns [`crate::Error::MemError`] if memory allocation fails.
-    /// Returns [`crate::Error::MemLimitError`] if the memory limit is exceeded.
-    /// Returns [`crate::Error::FormatError`] if the input format is not recognized.
-    /// Returns [`crate::Error::UnsupportedCheck`] if the integrity check type is not supported.
-    /// Returns [`crate::Error::ProgError`] if the decoder is misused.
-    ///
     /// # Returns
     ///
-    /// Returns a [`Decoder`] on success.
+    /// A new [`Decoder`].
+    ///
+    /// # Errors
+    ///
+    /// Returns the error reported by liblzma, such as [`crate::Error::OptionsError`] or
+    /// [`crate::Error::MemError`].
     pub fn decoder(self, memlimit: u64, flags: decoder::options::Flags) -> Result<Decoder> {
         Decoder::new(memlimit, flags, self)
     }
@@ -195,18 +183,14 @@ impl Stream {
     /// * `flags` - Decoder flags.
     /// * `threads` - Number of worker threads.
     ///
-    /// # Errors
-    ///
-    /// Returns [`crate::Error::OptionsError`] if the decoder options are invalid.
-    /// Returns [`crate::Error::MemError`] if memory allocation fails.
-    /// Returns [`crate::Error::MemLimitError`] if the memory limit is exceeded.
-    /// Returns [`crate::Error::FormatError`] if the input format is not recognized.
-    /// Returns [`crate::Error::UnsupportedCheck`] if the integrity check type is not supported.
-    /// Returns [`crate::Error::ProgError`] if the decoder is misused.
-    ///
     /// # Returns
     ///
-    /// Returns a [`Decoder`] on success.
+    /// A new [`Decoder`].
+    ///
+    /// # Errors
+    ///
+    /// Returns the error reported by liblzma, such as [`crate::Error::OptionsError`] or
+    /// [`crate::Error::MemError`].
     pub fn mt_decoder(
         self,
         memlimit: u64,
@@ -230,18 +214,14 @@ impl Stream {
     /// * `memlimit` - Maximum memory usage for decompression.
     /// * `flags` - Decoder flags.
     ///
-    /// # Errors
-    ///
-    /// Returns [`crate::Error::OptionsError`] if the decoder options are invalid.
-    /// Returns [`crate::Error::MemError`] if memory allocation fails.
-    /// Returns [`crate::Error::MemLimitError`] if the memory limit is exceeded.
-    /// Returns [`crate::Error::FormatError`] if the input format is not recognized.
-    /// Returns [`crate::Error::UnsupportedCheck`] if the integrity check type is not supported.
-    /// Returns [`crate::Error::ProgError`] if the decoder is misused.
-    ///
     /// # Returns
     ///
-    /// Returns a [`Decoder`] on success.
+    /// A new [`Decoder`].
+    ///
+    /// # Errors
+    ///
+    /// Returns the error reported by liblzma, such as [`crate::Error::OptionsError`] or
+    /// [`crate::Error::MemError`].
     pub fn auto_decoder(self, memlimit: u64, flags: decoder::options::Flags) -> Result<Decoder> {
         Decoder::new_auto(memlimit, flags, self)
     }
@@ -252,18 +232,14 @@ impl Stream {
     ///
     /// * `memlimit` - Maximum memory usage for decompression.
     ///
-    /// # Errors
-    ///
-    /// Returns [`crate::Error::OptionsError`] if the decoder options are invalid.
-    /// Returns [`crate::Error::MemError`] if memory allocation fails.
-    /// Returns [`crate::Error::MemLimitError`] if the memory limit is exceeded.
-    /// Returns [`crate::Error::FormatError`] if the input format is not recognized.
-    /// Returns [`crate::Error::UnsupportedCheck`] if the integrity check type is not supported.
-    /// Returns [`crate::Error::ProgError`] if the decoder is misused.
-    ///
     /// # Returns
     ///
-    /// Returns a [`Decoder`] on success.
+    /// A new [`Decoder`].
+    ///
+    /// # Errors
+    ///
+    /// Returns the error reported by liblzma, such as [`crate::Error::OptionsError`] or
+    /// [`crate::Error::MemError`].
     pub fn alone_decoder(self, memlimit: u64) -> Result<Decoder> {
         Decoder::new_alone(memlimit, self)
     }
@@ -275,71 +251,63 @@ impl Stream {
     /// * `memlimit` - Maximum memory usage for decompression.
     /// * `flags` - Decoder flags.
     ///
-    /// # Errors
-    ///
-    /// Returns [`crate::Error::OptionsError`] if the decoder options are invalid.
-    /// Returns [`crate::Error::MemError`] if memory allocation fails.
-    /// Returns [`crate::Error::MemLimitError`] if the memory limit is exceeded.
-    /// Returns [`crate::Error::FormatError`] if the input format is not recognized.
-    /// Returns [`crate::Error::ProgError`] if the decoder is misused.
-    ///
     /// # Returns
     ///
-    /// Returns a [`Decoder`] on success.
+    /// A new [`Decoder`].
+    ///
+    /// # Errors
+    ///
+    /// Returns the error reported by liblzma, such as [`crate::Error::OptionsError`] or
+    /// [`crate::Error::MemError`].
     pub fn lzip_decoder(self, memlimit: u64, flags: decoder::options::Flags) -> Result<Decoder> {
         Decoder::new_lzip(memlimit, flags, self)
     }
 
-    /// Create an index decoder for extracting metadata from XZ Index blocks.
-    ///
-    /// This decoder extracts information about streams, blocks, and other metadata
-    /// from XZ Index blocks without decompressing the actual data.
+    /// Create a decoder for an XZ Index field, which describes the Streams and Blocks
+    /// without decompressing them.
     ///
     /// # Parameters
     ///
     /// * `memlimit` - Maximum memory usage for the decoder.
     ///
-    /// # Errors
-    ///
-    /// Returns [`crate::Error::MemError`] if memory allocation fails.
-    /// Returns [`crate::Error::ProgError`] if the decoder is misused.
-    ///
     /// # Returns
     ///
-    /// Returns a [`IndexDecoder`] on success.
+    /// A new [`IndexDecoder`].
+    ///
+    /// # Errors
+    ///
+    /// Returns the error reported by liblzma, such as [`crate::Error::OptionsError`] or
+    /// [`crate::Error::MemError`].
     pub fn index_decoder(self, memlimit: u64) -> Result<IndexDecoder> {
         IndexDecoder::new(memlimit, self)
     }
 
-    /// Create a file info decoder for extracting metadata from complete XZ files.
-    ///
-    /// This decoder reads Stream Headers, Stream Footers, Index blocks, and
-    /// Stream Padding to build a combined index of all streams in the file.
-    /// It may request the application to seek to different positions in the file.
+    /// Create a decoder that builds the combined index of a whole `.xz` file from its
+    /// Stream Headers, Footers, Indexes and Stream Padding. It may ask the caller to seek.
     ///
     /// # Parameters
     ///
     /// * `memlimit` - Maximum memory usage for the decoder.
     /// * `file_size` - Total size of the input XZ file in bytes.
     ///
-    /// # Errors
-    ///
-    /// Returns [`crate::Error::MemError`] if memory allocation fails.
-    /// Returns [`crate::Error::ProgError`] if the decoder is misused.
-    ///
     /// # Returns
     ///
-    /// Returns a [`FileInfoDecoder`] on success.
+    /// A new [`FileInfoDecoder`].
+    ///
+    /// # Errors
+    ///
+    /// Returns the error reported by liblzma, such as [`crate::Error::OptionsError`] or
+    /// [`crate::Error::MemError`].
     pub fn file_info_decoder(self, memlimit: u64, file_size: u64) -> Result<FileInfoDecoder> {
         FileInfoDecoder::new(memlimit, file_size, self)
     }
 
-    /// Internal helper exposing the raw `lzma_stream`.
+    /// The raw `lzma_stream`.
     pub(crate) fn lzma_stream(&mut self) -> &mut liblzma_sys::lzma_stream {
         &mut self.inner
     }
 
-    /// Internal helper exposing the raw `lzma_stream` for read-only queries.
+    /// The raw `lzma_stream`, for read-only queries.
     pub(crate) fn as_lzma_stream(&self) -> &liblzma_sys::lzma_stream {
         &self.inner
     }
@@ -393,9 +361,7 @@ impl Stream {
         self.inner.avail_out
     }
 
-    /// Get the seek position requested by liblzma.
-    ///
-    /// This is used by file info decoder when it returns `LZMA_SEEK_NEEDED`.
+    /// The position the file info decoder asks to seek to with `LZMA_SEEK_NEEDED`.
     pub(crate) fn seek_pos(&self) -> u64 {
         self.inner.seek_pos
     }

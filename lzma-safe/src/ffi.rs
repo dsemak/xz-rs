@@ -48,8 +48,8 @@ fn lzma_get_check(stream: &Stream) -> u32 {
 
 /// Finalise a stream by calling `lzma_end`.
 pub(crate) fn lzma_end(mut stream: Stream) {
-    // SAFETY: The stream is valid and initialized by liblzma.
-    // This function can only be called once per stream due to move semantics.
+    // SAFETY: The stream is valid and initialized by liblzma. Taking it by value ensures
+    // `lzma_end` runs only once.
     unsafe { liblzma_sys::lzma_end(stream.lzma_stream()) };
 }
 
@@ -260,6 +260,8 @@ pub(crate) fn lzma_raw_encoder(
     filters: &encoder::options::RawFilters,
     stream: &mut Stream,
 ) -> Result<()> {
+    // SAFETY: The stream is valid and not already initialized. `filters` is a terminated
+    // filter chain whose option buffers stay valid for the duration of this call.
     let ret = unsafe { liblzma_sys::lzma_raw_encoder(stream.lzma_stream(), filters.as_ptr()) };
     result_from_lzma_ret(ret, ())
 }
@@ -269,6 +271,8 @@ pub(crate) fn lzma_raw_decoder(
     filters: &encoder::options::RawFilters,
     stream: &mut Stream,
 ) -> Result<()> {
+    // SAFETY: The stream is valid and not already initialized. `filters` is a terminated
+    // filter chain whose option buffers stay valid for the duration of this call.
     let ret = unsafe { liblzma_sys::lzma_raw_decoder(stream.lzma_stream(), filters.as_ptr()) };
     result_from_lzma_ret(ret, ())
 }
@@ -319,6 +323,8 @@ pub(crate) fn lzma_index_end(
     allocator: Option<&crate::stream::LzmaAllocator>,
 ) {
     let allocator_ptr = allocator.map_or(std::ptr::null(), crate::stream::LzmaAllocator::as_ptr);
+    // SAFETY: Callers pass NULL or an index allocated by liblzma with `allocator` that they
+    // own and don't use afterwards.
     unsafe { liblzma_sys::lzma_index_end(index, allocator_ptr) };
 }
 
@@ -326,7 +332,7 @@ pub(crate) fn lzma_index_end(
 ///
 /// # Returns
 ///
-/// `true` if the iterator points to a valid entry after advancing, or `false` if the end is reached.
+/// `true` if the iterator points to an entry, `false` at the end.
 pub(crate) fn lzma_index_iter_next(iter: &mut IndexIterator, mode: IndexIterMode) -> bool {
     // SAFETY: `iter` points to a valid iterator and `mode` is a trusted enum.
     unsafe {
@@ -412,6 +418,7 @@ pub(crate) fn compare_stream_header_footer(
 ) -> Result<()> {
     // SAFETY: `lzma_stream_flags` is a plain C struct; all-zero initialization is valid.
     let mut hdr: liblzma_sys::lzma_stream_flags = unsafe { std::mem::zeroed() };
+    // SAFETY: Same as above.
     let mut ftr: liblzma_sys::lzma_stream_flags = unsafe { std::mem::zeroed() };
     // SAFETY:
     // - `hdr` is a valid out-pointer for liblzma to write to.
@@ -466,7 +473,8 @@ pub(crate) fn decode_xz_index_field(
     };
     result_from_lzma_ret(ret, ())?;
 
-    // SAFETY: `index_ptr` is returned by liblzma on success and ownership is transferred to `Index`.
+    // SAFETY: On success liblzma returns an index allocated with `allocator`; ownership moves
+    // to `Index`.
     let index = unsafe { Index::from_raw(index_ptr, allocator.cloned()).ok_or(Error::MemError)? };
     Ok((index, in_pos))
 }
@@ -691,9 +699,9 @@ impl Drop for DecodedFilters {
     }
 }
 
-/// Decode a Block Header like upstream `xz --list` does: with `lzma_block_header_decode`,
-/// validating its sizes with `lzma_block_compressed_size`, and describing its filter chain
-/// with `lzma_raw_decoder_memusage` and `lzma_str_from_filters`.
+/// Decode a Block Header the way `xz --list` does: `lzma_block_header_decode`, then
+/// `lzma_block_compressed_size` to validate the sizes, and `lzma_raw_decoder_memusage` and
+/// `lzma_str_from_filters` to describe the filter chain.
 pub(crate) fn lzma_block_header_decode(
     input: &[u8],
     check_id: u32,
@@ -832,9 +840,8 @@ pub(crate) fn lzma_str_to_filters(
         return Err((message.to_string_lossy().into_owned(), position));
     }
 
-    // Every filter that liblzma 5.8 parses is known to `FilterConfig`, so the error below is
-    // reported only with a newer liblzma that knows more filters, in liblzma's wording for an
-    // unknown filter.
+    // `FilterConfig` knows every filter liblzma 5.8 parses, so this can only fail with a newer
+    // liblzma; the message uses liblzma's wording for an unknown filter.
     filters
         .0
         .iter()

@@ -9,13 +9,10 @@ use crate::ffi;
 use crate::stream::LzmaAllocator;
 use crate::{Error, Result};
 
-/// Owned handle to a liblzma `lzma_index`.
-///
-/// The index is freed automatically via [`liblzma_sys::lzma_index_end`] when
-/// this struct is dropped.
+/// Owned handle to a liblzma `lzma_index`, freed with `lzma_index_end` on drop.
 pub struct Index {
     inner: NonNull<liblzma_sys::lzma_index>,
-    /// Optional custom allocator, kept alive for the stream's lifetime.
+    /// Allocator the index was created with; liblzma frees the index through it.
     allocator: Option<LzmaAllocator>,
 }
 
@@ -24,11 +21,8 @@ impl Index {
     ///
     /// # Safety
     ///
-    /// * `ptr` must be a valid pointer obtained from liblzma.
-    /// * The caller relinquishes ownership of the pointer to the returned
-    ///   `Index` instance.
-    /// * If `allocator` is provided, it must be the same allocator that was
-    ///   used to create the index.
+    /// `ptr` must be NULL or an index allocated by liblzma with `allocator`. Ownership passes
+    /// to the returned `Index`.
     pub(crate) unsafe fn from_raw(
         ptr: *mut liblzma_sys::lzma_index,
         allocator: Option<LzmaAllocator>,
@@ -89,12 +83,11 @@ impl Index {
     ///
     /// # Errors
     ///
-    /// Returns an error if the Index field is corrupted, truncated, or if
-    /// decoding exceeds `memlimit`.
+    /// Returns an error if the Index field is corrupt or truncated, or doesn't fit in
+    /// `memlimit`.
     pub fn decode_xz_index_field(index_field: &[u8], memlimit: &mut u64) -> Result<Self> {
         let (index, consumed) = ffi::decode_xz_index_field(memlimit, index_field, None)?;
         if consumed != index_field.len() {
-            // The caller should provide exactly the Index field bytes.
             return Err(Error::DataError);
         }
         Ok(index)
@@ -109,10 +102,10 @@ impl Index {
         ffi::encode_xz_index_field(self)
     }
 
-    /// Set Stream Flags for the last (and typically the only) Stream in this index.
+    /// Set the Stream Flags of the last Stream in this index from its Stream Footer.
     ///
-    /// This is needed for functions like `checks()` to report meaningful values and for
-    /// downstream code that needs to know the integrity check type.
+    /// Until they are set, [`Index::checks`] and [`StreamInfo::flags`] don't report the
+    /// integrity check of that Stream.
     ///
     /// # Errors
     ///
@@ -141,9 +134,8 @@ impl Index {
     ///
     /// # Errors
     ///
-    /// Returns an error if liblzma fails to concatenate the indexes (for example due
-    /// to invalid index state or memory allocation failure). On error, `other`
-    /// remains unchanged and will be dropped normally.
+    /// Returns [`Error::ProgError`] if the indexes use different allocators, or the error
+    /// reported by liblzma. `other` is dropped either way.
     pub fn append(&mut self, other: Index) -> Result<()> {
         if !allocators_are_compatible(self.allocator.as_ref(), other.allocator.as_ref()) {
             return Err(Error::ProgError);
@@ -154,8 +146,8 @@ impl Index {
         let mut other = ManuallyDrop::new(other);
         match ffi::lzma_index_cat(self, &mut other, allocator.as_ref()) {
             Ok(()) => {
-                // liblzma has taken over (and freed) the source `lzma_index`, so
-                // only the allocator handle that `other` still holds is released.
+                // liblzma has taken over the source `lzma_index`; only the allocator
+                // handle is left to release.
                 drop(other.allocator.take());
                 Ok(())
             }
@@ -167,10 +159,7 @@ impl Index {
         }
     }
 
-    /// Create an iterator over items stored in the index.
-    ///
-    /// By default, iterates in [`IndexIterMode::Any`] mode.
-    /// Use [`Index::iter_streams()`] or [`Index::iter_blocks()`] for specific modes.
+    /// Iterate over the Streams and Blocks of the index ([`IndexIterMode::Any`]).
     pub fn iter(&self) -> IndexIterator<'_> {
         IndexIterator::new(self)
     }
@@ -191,10 +180,8 @@ impl Index {
     }
 }
 
-/// Check if two allocators are compatible.
-///
-/// `None` selects liblzma's default allocator, so it is compatible with an
-/// explicit [`LzmaAllocator::default()`].
+/// Whether two indexes can be concatenated. `None` means liblzma's default allocator, the
+/// same as [`LzmaAllocator::default()`].
 fn allocators_are_compatible(left: Option<&LzmaAllocator>, right: Option<&LzmaAllocator>) -> bool {
     let default = LzmaAllocator::default();
     left.unwrap_or(&default)
@@ -256,8 +243,8 @@ impl<'a> IndexIterator<'a> {
 
     /// Create an iterator with a specific iteration mode.
     pub fn with_mode(index: &'a Index, mode: IndexIterMode) -> Self {
+        // SAFETY: `lzma_index_iter` is a plain C struct; all-zero initialization is valid.
         let mut inner = unsafe { std::mem::zeroed::<liblzma_sys::lzma_index_iter>() };
-        // SAFETY: The index pointer is valid and owned by the caller.
         ffi::lzma_index_iter_init(&mut inner, index);
 
         Self {
@@ -278,7 +265,8 @@ impl<'a> IndexIterator<'a> {
 
     /// Information about the current stream entry.
     pub fn stream(&self) -> StreamInfo {
-        // SAFETY: The flags pointer comes from liblzma and is valid for the lifetime of the iterator
+        // SAFETY: The flags pointer is NULL or points into the index, which outlives the
+        // iterator.
         let flags = unsafe { StreamFlags::from_raw(self.inner.stream.flags) };
 
         StreamInfo {
@@ -396,8 +384,7 @@ impl From<IndexIterMode> for liblzma_sys::lzma_index_iter_mode {
 pub struct StreamFlags {
     /// Stream format version (currently always 0).
     pub version: u32,
-    /// Size of the Index field (in the Stream Footer).
-    /// Set to `None` when read from Stream Header.
+    /// Size of the Index field, stored only in the Stream Footer.
     pub backward_size: Option<u64>,
     /// Check ID of the integrity check used for this stream. It may be one that this
     /// crate or the linked liblzma doesn't support (see [`StreamFlags::check`]).
@@ -411,7 +398,7 @@ impl StreamFlags {
     ///
     /// The pointer must be valid and point to a properly initialized `lzma_stream_flags`.
     pub(crate) unsafe fn from_raw(ptr: *const liblzma_sys::lzma_stream_flags) -> Option<Self> {
-        // backward_size is set to LZMA_VLI_UNKNOWN when not available (e.g., from Stream Header)
+        // A Stream Header has no Backward Size, which liblzma marks with `LZMA_VLI_UNKNOWN`.
         const LZMA_VLI_UNKNOWN: u64 = u64::MAX;
 
         if ptr.is_null() {
@@ -433,12 +420,9 @@ impl StreamFlags {
         })
     }
 
-    /// Convert this value into a raw `liblzma_sys::lzma_stream_flags`.
-    ///
-    /// When `backward_size` is `None`, the returned struct will have `backward_size`
-    /// set to `LZMA_VLI_UNKNOWN` (represented as `u64::MAX`).
+    /// Convert into a raw `lzma_stream_flags`; a missing `backward_size` becomes
+    /// `LZMA_VLI_UNKNOWN`.
     pub(crate) fn to_raw(self) -> liblzma_sys::lzma_stream_flags {
-        // backward_size is set to LZMA_VLI_UNKNOWN when not available (e.g., from Stream Header).
         const LZMA_VLI_UNKNOWN: u64 = u64::MAX;
 
         // SAFETY: `lzma_stream_flags` is a plain C struct; all-zero initialization is valid.
@@ -592,9 +576,8 @@ mod tests {
         }
     }
 
-    /// Helper function to create a `FileInfoDecoder` from already compressed `.xz` data.
+    /// Create a `FileInfoDecoder` from already compressed `.xz` data.
     fn create_test_decoder_from_compressed(compressed: &[u8]) -> Option<crate::FileInfoDecoder> {
-        // Create a decoder to extract the index and file info.
         let mut decoder = Stream::default()
             .file_info_decoder(u64::MAX, compressed.len() as u64)
             .ok()?;
@@ -606,46 +589,39 @@ mod tests {
             match decoder.process(&compressed[pos..], pending_action) {
                 Ok(bytes_read) => {
                     pos += bytes_read;
-                    // If input is exhausted, switch to Finish action to complete.
                     if pos >= compressed.len() && pending_action != Action::Finish {
                         pending_action = Action::Finish;
                     }
                 }
                 Err(crate::Error::SeekNeeded) => {
-                    // Handle random-access request by updating position.
                     #[allow(clippy::cast_possible_truncation)]
                     {
                         pos = decoder.seek_pos() as usize;
                     }
-                    pending_action = Action::Run; // Always resume with Run after seek.
+                    pending_action = Action::Run;
                 }
                 Err(crate::Error::StreamEnd) => break,
                 Err(_) => return None,
             }
 
-            // If we've finished processing the buffer and issued Finish, we're done.
             if pos >= compressed.len() && pending_action == Action::Finish {
                 break;
             }
         }
 
-        // Decoder should be finished, and index extractable.
         Some(decoder)
     }
 
-    /// Helper function to create a standalone `.xz` stream from input bytes.
+    /// Create a standalone `.xz` stream from input bytes.
     fn compress_to_xz_stream(data: &[u8]) -> Option<Vec<u8>> {
-        // Compress input data.
         let mut encoder = Stream::default()
             .easy_encoder(Compression::Level6, IntegrityCheck::Crc64)
             .ok()?;
 
-        // Allocate sufficient buffer for compression output.
         let mut compressed = vec![0u8; data.len().saturating_mul(2) + 2048];
         let (_, written) = encoder.process(data, &mut compressed, Action::Run).ok()?;
         let mut total_written = written;
 
-        // Ensure all data is compressed by finishing the stream.
         let (_, finish_written) = encoder
             .process(&[], &mut compressed[total_written..], Action::Finish)
             .ok()?;
@@ -654,24 +630,13 @@ mod tests {
         Some(compressed)
     }
 
-    /// Helper function to create a `FileInfoDecoder` with extracted index.
-    ///
-    /// This compresses the provided `data`, then decodes the resulting file info and index.
-    ///
-    /// # Parameters
-    ///
-    /// * `data` - The input data to compress and decode.
-    ///
-    /// # Returns
-    ///
-    /// Returns `Some(FileInfoDecoder)` with a finished and valid decoder if successful,
-    /// or `None` on error.
+    /// Compresses `data` and returns a finished `FileInfoDecoder` for it, or `None` on error.
     fn create_test_decoder(data: &[u8]) -> Option<crate::FileInfoDecoder> {
         let compressed = compress_to_xz_stream(data)?;
         create_test_decoder_from_compressed(&compressed)
     }
 
-    /// Helper function to build an [`Index`] with one Stream per element of
+    /// Build an [`Index`] with one Stream per element of
     /// `blocks_per_stream`, each holding that many Blocks.
     fn build_index(blocks_per_stream: &[u64]) -> Index {
         let mut result: Option<Index> = None;
@@ -696,7 +661,7 @@ mod tests {
         result.unwrap()
     }
 
-    /// Helper function to advance `iter` and describe the entry compactly.
+    /// Advance `iter` and describe the entry compactly.
     ///
     /// Streams are written as `S<number>(<block count>)` and Blocks as
     /// `B<stream>.<number in stream>#<number in file>`, where `<stream>` is the
@@ -713,12 +678,12 @@ mod tests {
         })
     }
 
-    /// Helper function to describe all remaining entries of `iter`.
+    /// Describe all remaining entries of `iter`.
     fn drain_described(mut iter: IndexIterator<'_>) -> Vec<String> {
         std::iter::from_fn(|| next_described(&mut iter)).collect()
     }
 
-    /// Helper function to describe the full Any mode sequence of `index`.
+    /// Describe the full Any mode sequence of `index`.
     fn any_sequence(index: &Index) -> Vec<String> {
         drain_described(index.iter())
     }

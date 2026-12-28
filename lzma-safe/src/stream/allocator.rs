@@ -37,15 +37,14 @@ pub struct StdAllocator;
 // SAFETY: `malloc`/`free` satisfy the `Allocator` contract by definition.
 unsafe impl Allocator for StdAllocator {
     fn alloc(&self, nmemb: usize, size: usize) -> *mut c_void {
-        // Return null if multiplication overflows or allocation fails.
         match nmemb.checked_mul(size) {
+            // SAFETY: `malloc` has no preconditions; a NULL result is passed on as failure.
             Some(total) if total > 0 => unsafe { libc::malloc(total) },
             _ => std::ptr::null_mut(),
         }
     }
 
     unsafe fn free(&self, ptr: *mut c_void) {
-        // Free only non-null pointers, as required by C standard.
         if !ptr.is_null() {
             libc::free(ptr);
         }
@@ -77,12 +76,9 @@ impl Default for LzmaAllocator {
 }
 
 impl LzmaAllocator {
-    /// Construct a new `LzmaAllocator` from a custom Rust allocator.
-    ///
-    /// The allocator will be boxed and kept alive for the lifetime of this wrapper.
-    /// The returned structure can be passed to liblzma.
+    /// Wrap a custom Rust allocator, keeping it alive for the lifetime of the wrapper.
     pub fn from_allocator(allocator: Arc<dyn Allocator>) -> Self {
-        // Box the Arc to keep it alive at a stable address for liblzma's opaque pointer.
+        // liblzma's `opaque` pointer needs a stable address, hence the extra box.
         let boxed_allocator = Box::new(Arc::clone(&allocator));
         let opaque_ptr =
             std::ptr::from_ref::<Arc<dyn Allocator>>(Box::as_ref(&boxed_allocator)) as *mut c_void;
@@ -121,14 +117,8 @@ impl LzmaAllocator {
 impl Clone for LzmaAllocator {
     fn clone(&self) -> Self {
         match &self.allocator {
-            None => {
-                // Default allocator - just create a new one
-                Self::default()
-            }
-            Some(allocator) => {
-                // Clone the Arc to share the allocator
-                Self::from_allocator(Arc::clone(allocator))
-            }
+            None => Self::default(),
+            Some(allocator) => Self::from_allocator(Arc::clone(allocator)),
         }
     }
 }
@@ -139,8 +129,8 @@ extern "C" fn c_alloc_wrapper(opaque: *mut c_void, nmemb: usize, size: usize) ->
         return std::ptr::null_mut();
     }
 
-    // Safety: opaque is a valid pointer to a Box<Arc<dyn Allocator>>
-    // The Box is kept alive by LzmaAllocator, so this is safe to dereference.
+    // SAFETY: A non-NULL `opaque` points to the `Arc<dyn Allocator>` boxed by
+    // `LzmaAllocator::from_allocator`, which outlives every liblzma call it is passed to.
     let allocator_arc = unsafe { &*(opaque as *const Arc<dyn Allocator>) };
     allocator_arc.alloc(nmemb, size)
 }
@@ -151,8 +141,8 @@ extern "C" fn c_free_wrapper(opaque: *mut c_void, ptr: *mut c_void) {
         return;
     }
 
-    // Safety: opaque is a valid pointer to a Box<Arc<dyn Allocator>>
-    // The Box is kept alive by LzmaAllocator, so this is safe to dereference.
+    // SAFETY: As in `c_alloc_wrapper`. liblzma passes only NULL or blocks it got from
+    // `c_alloc_wrapper` with the same `opaque`.
     let allocator_arc = unsafe { &*(opaque as *const Arc<dyn Allocator>) };
     unsafe { allocator_arc.free(ptr) };
 }
