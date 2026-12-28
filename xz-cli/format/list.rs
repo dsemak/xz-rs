@@ -1,7 +1,8 @@
-//! Output of `xz --list`, ported from upstream `list.c`.
+//! Output of `xz --list`.
 //!
-//! Like upstream, numbers are formatted in the conventions of the locale (see
-//! [`crate::utils::numeric`]), except with `--robot`, where they are as in the C locale.
+//! Numbers follow the locale's conventions (see [`crate::utils::numeric`]), except with
+//! `--robot`, where the C locale is used. The layout matches XZ Utils exactly, since scripts
+//! parse it.
 
 use std::fmt;
 use std::io::{self, IsTerminal, Write};
@@ -17,7 +18,7 @@ use crate::utils::bytes::{format_size, round_up_to_mib};
 use crate::utils::nonprint::mask_nonprint;
 use crate::utils::numeric::{format_fixed, format_int};
 
-/// Check names indexed by Check ID, as upstream `xz` shows them.
+/// Check names indexed by Check ID.
 const CHECK_NAMES: [&str; 16] = [
     "None",
     "CRC32",
@@ -63,10 +64,9 @@ fn check_name(check_id: u32) -> &'static str {
         .unwrap_or_default()
 }
 
-/// Returns the names of the integrity checks in the bitmask `checks`, separated by `sep`.
+/// Returns the names of the checks in the bitmask `checks`, joined with `sep`.
 ///
-/// Like upstream, "None" is returned for an empty mask, which happens with the totals of
-/// `--robot` if no file could be listed.
+/// An empty mask (`--robot` totals when no file could be listed) yields "None".
 fn check_names(checks: u32, sep: &str) -> String {
     let checks = if checks == 0 { 1 } else { checks };
     (0u32..)
@@ -77,8 +77,7 @@ fn check_names(checks: u32, sep: &str) -> String {
         .join(sep)
 }
 
-/// Returns the compression ratio with three decimals, or "---" if it is undefined or
-/// greater than 9.999, like upstream `get_ratio()`.
+/// Returns the ratio with three decimals, or "---" if undefined or above 9.999.
 #[allow(clippy::cast_precision_loss)]
 fn format_ratio(compressed: u64, uncompressed: u64) -> String {
     if uncompressed == 0 {
@@ -93,8 +92,7 @@ fn format_ratio(compressed: u64, uncompressed: u64) -> String {
     }
 }
 
-/// Formats an XZ Utils version number in the format of `LZMA_VERSION` like upstream
-/// `xz_ver_to_str()`.
+/// Formats an `LZMA_VERSION`-style number as `major.minor.patch[stability]`.
 fn format_version(version: u32) -> String {
     let major = version / 10_000_000;
     let minor = version / 10_000 % 1000;
@@ -107,9 +105,8 @@ fn format_version(version: u32) -> String {
     format!("{major}.{minor}.{patch}{stability}")
 }
 
-/// Formats the value of a Check field like upstream: CRC32 and CRC64 (and all other 4- and
-/// 8-byte checks) as little-endian integers, other checks byte by byte, and "---" if there
-/// is no check.
+/// Formats a Check field: 4- and 8-byte values as little-endian integers, others byte by
+/// byte, and "---" if empty.
 fn format_check_value(check: &[u8]) -> String {
     if let Ok(bytes) = <[u8; 4]>::try_from(check) {
         format!("{:08x}", u32::from_le_bytes(bytes))
@@ -122,7 +119,7 @@ fn format_check_value(check: &[u8]) -> String {
     }
 }
 
-/// Information about one `.xz` file being listed, like upstream `xz_file_info`.
+/// Information about one `.xz` file being listed.
 struct ListedFile<'a> {
     /// Masked name of the file.
     name: &'a str,
@@ -132,11 +129,9 @@ struct ListedFile<'a> {
     streams: Vec<StreamInfo>,
     /// Total amount of Stream Padding.
     stream_padding: u64,
-    /// Highest memory usage of decoding a Block so far, which is known only once the Block
-    /// Headers have been read.
+    /// Highest Block decoding memory usage so far; known only after reading Block Headers.
     memusage_max: u64,
-    /// Whether all Block Headers so far store both the Compressed Size and the Uncompressed
-    /// Size.
+    /// Whether every Block Header so far stores both sizes.
     all_have_sizes: bool,
     /// Oldest XZ Utils version that decompresses the Blocks so far.
     min_version: u32,
@@ -214,10 +209,9 @@ impl Default for Totals {
 impl Totals {
     /// Adds the information about `file` to the totals.
     ///
-    /// Returns `None`, leaving the totals unchanged, if a count or a size would not fit in
-    /// 64 bits, which upstream refuses since XZ Utils 5.8.4 (`update_totals()` checks each of
-    /// these totals): the Index of each file can claim an uncompressed size of up to
-    /// `LZMA_VLI_MAX` without the data being read.
+    /// Returns `None`, leaving the totals unchanged, if any total would overflow 64 bits.
+    /// That is reachable: each Index may claim sizes up to `LZMA_VLI_MAX` without any data
+    /// being read.
     fn add(&mut self, file: &ListedFile<'_>) -> Option<()> {
         *self = Self {
             files: self.files.checked_add(1)?,
@@ -248,14 +242,12 @@ enum Detail {
     Detailed,
 }
 
-/// Writes the output of `xz --list` for a sequence of files to `out`, like upstream
-/// `list.c` and the filename lines of `message.c` do.
+/// Writes the `xz --list` output for a sequence of files.
 pub(crate) struct Lister<W: Write> {
     out: W,
     robot: bool,
     detail: Detail,
-    /// Number of files to list, or `None` if it isn't known as they are named in a list
-    /// given with `--files` or `--files0`.
+    /// Number of files, or `None` when they come from `--files`/`--files0`.
     files_total: Option<usize>,
     /// Number of files started so far.
     files_pos: usize,
@@ -267,8 +259,8 @@ pub(crate) struct Lister<W: Write> {
 }
 
 impl<W: Write> Lister<W> {
-    /// Creates a lister of `files_total` files, or of an unknown number of files if `None`,
-    /// with the verbosity and output format of `config`.
+    /// Creates a lister for `files_total` files (`None` if unknown) using `config`'s
+    /// verbosity and format.
     pub(crate) fn new(out: W, config: &CliConfig, files_total: Option<usize>) -> Self {
         let detail = if config.very_verbose {
             Detail::Detailed
@@ -296,9 +288,8 @@ impl<W: Write> Lister<W> {
 
     /// Starts listing the next file, `name`, or standard input if `None`.
     ///
-    /// Like upstream, with `--verbose` and without `--robot` the name of the file and its
-    /// position are written before the file is opened, unless standard input is the only
-    /// input.
+    /// With `--verbose` (and no `--robot`) the name and position are written before the file
+    /// is opened, unless standard input is the only input.
     ///
     /// # Errors
     ///
@@ -312,7 +303,6 @@ impl<W: Write> Lister<W> {
             return Ok(());
         }
 
-        // Like upstream, consecutive files are separated by an empty line.
         if std::mem::replace(&mut self.filename_written, true) {
             self.line(format_args!(""))?;
         }
@@ -324,18 +314,15 @@ impl<W: Write> Lister<W> {
         }
     }
 
-    /// Writes the information about the file `name` whose Indexes have been decoded into
-    /// `info`, and adds it to the totals if successful.
+    /// Writes the information for file `name` and adds it to the totals.
     ///
-    /// With `--verbose --verbose`, the details of each block are read with `block_details`.
+    /// With `--verbose --verbose`, per-block details are read with `block_details`.
     ///
     /// # Errors
     ///
-    /// Returns an error if reading the details of a block fails, in which case the output
-    /// about the file may be incomplete, or if writing to the output fails. Returns
-    /// [`Error::ListTotalsTooLarge`] after writing the information if the totals would not
-    /// fit in 64 bits, in which case, like upstream, nothing more should be listed and the
-    /// listing should end with [`Self::abort`].
+    /// Returns an error if reading block details fails (the file's output may be
+    /// incomplete) or writing fails. Returns [`Error::ListTotalsTooLarge`] after writing if
+    /// the totals would overflow; the caller should then stop and call [`Self::abort`].
     pub(crate) fn list_file(
         &mut self,
         name: &Path,
@@ -356,7 +343,7 @@ impl<W: Write> Lister<W> {
             .ok_or_else(|| DiagnosticCause::from(Error::ListTotalsTooLarge))
     }
 
-    /// Writes the line of a file without `--verbose`, like upstream `print_info_basic()`.
+    /// Writes the one-line summary of a file (no `--verbose`).
     fn write_basic(&mut self, file: &ListedFile<'_>) -> Result<()> {
         if !std::mem::replace(&mut self.headings_written, true) {
             self.line(format_args!(
@@ -377,8 +364,7 @@ impl<W: Write> Lister<W> {
         ))
     }
 
-    /// Writes the lines shared by the information about a file and the totals with
-    /// `--verbose`, like upstream `print_adv_helper()`.
+    /// Writes the `--verbose` lines shared by a file and the totals.
     fn write_verbose_summary(
         &mut self,
         streams: u64,
@@ -412,8 +398,7 @@ impl<W: Write> Lister<W> {
         ))
     }
 
-    /// Writes the lines that `--verbose --verbose` adds after the information about a file
-    /// or the totals.
+    /// Writes the extra `--verbose --verbose` lines after a file or the totals.
     fn write_detailed_summary(
         &mut self,
         memusage_max: u64,
@@ -434,8 +419,7 @@ impl<W: Write> Lister<W> {
         ))
     }
 
-    /// Writes the information about a file with `--verbose`, like upstream
-    /// `print_info_adv()`.
+    /// Writes a file's `--verbose` information.
     fn write_verbose(
         &mut self,
         file: &mut ListedFile<'_>,
@@ -553,8 +537,7 @@ impl<W: Write> Lister<W> {
         Ok(())
     }
 
-    /// Writes the information about a file with `--robot`, like upstream
-    /// `print_info_robot()`.
+    /// Writes a file's `--robot` information.
     fn write_robot(
         &mut self,
         file: &mut ListedFile<'_>,
@@ -638,8 +621,7 @@ impl<W: Write> Lister<W> {
         Ok(())
     }
 
-    /// Finishes the listing: writes the totals (see [`Self::write_totals`]) and flushes the
-    /// output.
+    /// Writes the totals (see [`Self::write_totals`]) and flushes the output.
     ///
     /// # Errors
     ///
@@ -649,8 +631,7 @@ impl<W: Write> Lister<W> {
         self.out.flush().map_err(write_error)
     }
 
-    /// Ends the listing without the totals, like upstream does after a fatal error, and
-    /// flushes the output.
+    /// Ends the listing after a fatal error: flushes the output without writing totals.
     ///
     /// # Errors
     ///
@@ -659,8 +640,8 @@ impl<W: Write> Lister<W> {
         self.out.flush().map_err(write_error)
     }
 
-    /// Writes the totals of the files listed successfully, like upstream `list_totals()`:
-    /// always with `--robot`, and otherwise only if more than one file has been listed.
+    /// Writes the totals of successfully listed files: always with `--robot`, otherwise only
+    /// for more than one file.
     fn write_totals(&mut self) -> Result<()> {
         let totals = self.totals;
         if self.robot {
@@ -691,9 +672,8 @@ impl<W: Write> Lister<W> {
         }
 
         if self.detail == Detail::Basic {
-            // Unlike the other lines, upstream pads the numbers of the totals to a width in
-            // bytes, which is less than that in characters if a separator of the locale isn't
-            // ASCII.
+            // XZ Utils pads these totals by bytes rather than characters, which differs when
+            // the locale's separator isn't ASCII. Keep that for identical output.
             self.line(format_args!("{TOTALS_SEPARATOR}"))?;
             return self.line(format_args!(
                 "{} {}  {}  {}  {}  {:<7} {} files",
@@ -735,12 +715,10 @@ impl<W: Write> Lister<W> {
     }
 }
 
-/// Returns standard output for the output of `--list`, buffered like upstream's stdio: by
-/// line if it is a terminal, which keeps it in order with the diagnostics, and fully
-/// otherwise, so that like upstream a small output is written all at once at the end.
+/// Returns stdout for `--list`, buffered like C stdio: by line on a terminal (keeping it in
+/// order with diagnostics), fully otherwise (small output is written at once at the end).
 ///
-/// Like upstream, writing fails if standard output was closed when the program was started
-/// (see [`crate::io::stdout`]).
+/// Writes fail if stdout was closed at startup (see [`crate::io::stdout`]).
 pub(crate) fn list_output() -> Box<dyn Write> {
     if io::stdout().is_terminal() {
         Box::new(io::LineWriter::new(stdout()))
@@ -749,14 +727,13 @@ pub(crate) fn list_output() -> Box<dyn Write> {
     }
 }
 
-/// Returns `text` padded with spaces on the left to `width` bytes like `printf("%*s")` pads
-/// it.
+/// Left-pads `text` to `width` bytes, like `printf("%*s")`.
 fn pad_bytes(text: &str, width: usize) -> String {
     format!("{}{text}", " ".repeat(width.saturating_sub(text.len())))
 }
 
-/// Returns the Block Flags of a block as upstream shows them: `c` if its Block Header stores
-/// the Compressed Size and `u` if it stores the Uncompressed Size, or `-` in their place.
+/// Returns the Block Flags column: `c` / `u` when the header stores the Compressed /
+/// Uncompressed Size, `-` otherwise.
 fn block_flags(details: &BlockDetails) -> String {
     let header = &details.header;
     let compressed = if header.has_compressed_size { 'c' } else { '-' };

@@ -1,7 +1,4 @@
-//! Output formatting helpers for CLI commands.
-//!
-//! This module contains presentation-focused helpers (string formatting and
-//! printing routines) that are separate from the CLI orchestration logic.
+//! Output formatting for `--list` and the progress indicator.
 
 pub(crate) mod list;
 pub(crate) mod progress;
