@@ -21,28 +21,35 @@ use crate::options::{AbortCheck, BuiltDecoder, DecompressionOptions, Unsupported
 
 use super::ProgressSink;
 
-/// Size of the I/O buffer used by the decoder during passthrough.
+/// Size of the I/O buffer used for passthrough.
 const IO_BUFFER_SIZE: usize = 8192;
 
-/// Describes how the next read should populate the input buffer.
+/// How the next read fills the input buffer.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ReadMode {
+    /// Replace the consumed input.
     Replace,
+    /// Append to the pending input, which the decoder needs more of.
     Append,
 }
 
-/// Describes what the wrapper should do after advancing the decoder.
+/// What the caller should do after advancing the decoder.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RunAction {
+    /// Advance the decoder again.
     Continue,
+    /// Read more input in the given mode.
     Read(ReadMode),
+    /// Decoding has ended.
     Finished,
 }
 
-/// Result of one decoder state-machine step.
+/// Result of one decoder step.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RunOutcome {
+    /// Bytes of output at the start of the output buffer.
     pub written: usize,
+    /// What the caller should do next.
     pub action: RunAction,
 }
 
@@ -52,20 +59,23 @@ impl RunOutcome {
     }
 }
 
-/// Probe result captured before starting decompression.
+/// Format probe of the input, taken before decompression starts.
 ///
-/// Input that is neither decoded nor passed through is rejected only by
-/// [`Self::check_format`], so callers must check it before decoding any input that isn't
-/// passed through.
+/// Unrecognized input is rejected only by [`Self::check_format`], which callers must call
+/// before decoding.
 pub struct DecompressionProbe {
     prefix: Vec<u8>,
     status: DecompressionStatus,
-    /// Error to report for input that isn't in a format accepted by the decode mode.
+    /// Error for input in a format the decode mode doesn't accept.
     rejection: Option<BackendError>,
 }
 
 impl DecompressionProbe {
-    /// Probe a synchronous reader before creating the decode stream.
+    /// Probes a synchronous reader.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Read`] if reading fails.
     pub fn read_sync<R: Read>(reader: &mut R, options: &DecompressionOptions) -> Result<Self> {
         if options.mode() == DecodeMode::Raw {
             return Ok(Self::decoded(Vec::new()));
@@ -75,18 +85,16 @@ impl DecompressionProbe {
         Ok(Self::classify(prefix, options))
     }
 
-    /// Returns `true` if the pipeline should passthrough the input.
+    /// Returns `true` if the input should be passed through unchanged.
     pub fn is_passthrough(&self) -> bool {
         self.status == DecompressionStatus::Passthrough
     }
 
-    /// Fails like upstream `xz` if the input must be decoded but isn't in a format accepted
-    /// by the decode mode.
+    /// Fails if the input must be decoded but the decode mode doesn't accept its format.
     ///
-    /// The pipelines check this after creating the decoder on purpose, so that invalid
-    /// options are reported the same way whatever the input is. Creating the decoder is
-    /// cheap: even the multithreaded `.xz` decoder starts its worker threads only once it
-    /// decodes blocks.
+    /// The pipelines call this after creating the decoder so that invalid options are
+    /// reported the same way whatever the input. Creating the decoder is cheap: even the
+    /// multi-threaded decoder starts its threads only when it decodes Blocks.
     ///
     /// # Errors
     ///
@@ -99,12 +107,12 @@ impl DecompressionProbe {
         }
     }
 
-    /// Returns the preserved probe prefix.
+    /// Returns the bytes read while probing.
     pub fn prefix(&self) -> &[u8] {
         &self.prefix
     }
 
-    /// Builds the final decompression outcome from a stream summary.
+    /// Builds the decompression outcome from a stream summary.
     pub fn build_outcome(&self, summary: StreamSummary) -> DecompressionOutcome {
         DecompressionOutcome::new(summary, self.status)
     }
@@ -117,11 +125,9 @@ impl DecompressionProbe {
         }
     }
 
-    /// Classifies the probe prefix like upstream `xz` does before initializing a decoder.
-    ///
-    /// Input that isn't in a format accepted by the decode mode (including empty input) is
-    /// passed through unchanged, left to the decoder, or marked to be rejected by
-    /// [`Self::check_format`], depending on the unknown-input policy.
+    /// Classifies the probe prefix. Input in a format the mode doesn't accept (including
+    /// empty input) is passed through, left to the decoder or marked as rejected, depending
+    /// on the unknown-input policy.
     fn classify(prefix: Vec<u8>, options: &DecompressionOptions) -> Self {
         if is_decode_format_for_mode(&prefix, options.mode()) {
             return Self::decoded(prefix);
@@ -147,10 +153,7 @@ impl DecompressionProbe {
     }
 }
 
-/// Copy the reader contents to the output unchanged, keeping `progress` up to date with the
-/// number of bytes copied so far, where copying each chunk is a step (see [`ProgressSink`]).
-///
-/// Like upstream `xz`, each chunk fills the I/O buffer unless the input ends first.
+/// Copies the input to the output unchanged, reporting each copied chunk to `progress`.
 pub fn passthrough_sync<R: Read, W: io::Write, P: ProgressSink + ?Sized>(
     reader: &mut FillingReader<R>,
     writer: &mut W,
@@ -175,7 +178,7 @@ pub fn passthrough_sync<R: Read, W: io::Write, P: ProgressSink + ?Sized>(
 }
 
 #[cfg(feature = "async")]
-/// Async reader wrapper that drains a prefetched prefix before polling the inner reader.
+/// Async reader that returns an already read prefix before reading from the inner reader.
 pub struct PrefixedAsyncReader<R> {
     prefix: Vec<u8>,
     prefix_pos: usize,
@@ -184,7 +187,7 @@ pub struct PrefixedAsyncReader<R> {
 
 #[cfg(feature = "async")]
 impl<R> PrefixedAsyncReader<R> {
-    /// Creates a new async reader wrapper with a preserved prefix.
+    /// Creates a reader that returns `prefix` and then the input of `inner`.
     pub fn new(prefix: Vec<u8>, inner: R) -> Self {
         Self {
             prefix,
@@ -218,7 +221,7 @@ where
 }
 
 #[cfg(feature = "async")]
-/// Probe an async reader before starting decompression.
+/// Probes an async reader like [`DecompressionProbe::read_sync`].
 pub async fn probe_async<R>(
     reader: &mut R,
     options: &DecompressionOptions,
@@ -248,7 +251,7 @@ where
 }
 
 #[cfg(feature = "async")]
-/// Copy already-read prefix and the remaining async reader contents to the output unchanged.
+/// Copies `prefix` and then the rest of the input to the output unchanged.
 pub async fn passthrough_async<R, W>(
     prefix: &[u8],
     reader: &mut R,
@@ -292,7 +295,7 @@ where
     Ok(StreamSummary::new(bytes_read, bytes_written))
 }
 
-/// Shared decoder session state.
+/// Decoder state machine shared by the sync and async pipelines.
 pub struct DecoderSession {
     decoder: BuiltDecoder,
     input: Vec<u8>,
@@ -301,33 +304,35 @@ pub struct DecoderSession {
     consumed: usize,
     total_in: u64,
     total_out: u64,
-    /// Bytes of output at the start of the output buffer that the decoder has produced but
-    /// [`Self::run`] hasn't returned yet, because the buffer isn't full.
+    /// Output at the start of the output buffer not yet returned because the buffer isn't
+    /// full.
     buffered: usize,
-    /// Bytes of output returned by the last call of [`Self::run`] that haven't been
-    /// recorded with [`Self::record_output`] yet.
+    /// Output returned by the last [`Self::run`] not yet recorded with
+    /// [`Self::record_output`].
     unwritten: usize,
-    /// Format of the input, which the decoder has been built for: the format detected from
-    /// the first bytes of the input once the session has bootstrapped, and before that the
-    /// format whose decoder [`DecompressionOptions::build_decoder`] builds.
+    /// Format the decoder is built for: detected from the input once bootstrapped, and the
+    /// default of the mode before that.
     format: InputFormat,
     bootstrapped: bool,
     finishing: bool,
-    /// The decoder has reached the end of a stream or member, and the input that follows
-    /// hasn't been classified yet.
+    /// The decoder reached the end of a stream or member and the input after it hasn't been
+    /// classified yet.
     stream_ended: bool,
-    /// Callback that tells whether to stop before each step of the decoder.
+    /// Checked before each decoder step.
     abort_check: Option<AbortCheck>,
-    /// Callback that learns about the Streams whose integrity check the decoder reports as
-    /// unsupported.
+    /// Told about Streams whose integrity check is unsupported.
     unsupported_check_handler: Option<UnsupportedCheckHandler>,
-    /// Error of a step that has produced output before failing, returned by the next call
-    /// of [`Self::run`] once that output has been handed to the caller.
+    /// Error to return from the next [`Self::run`], deferred so that the output produced
+    /// before it is handed out first.
     pending_error: Option<Error>,
 }
 
 impl DecoderSession {
-    /// Creates a new decoder session with allocated input/output buffers.
+    /// Builds the decoder and allocates its buffers.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the decoder can't be built or the buffers can't be allocated.
     pub fn new(options: &DecompressionOptions) -> Result<Self> {
         Ok(Self {
             decoder: options.build_decoder()?,
@@ -352,36 +357,24 @@ impl DecoderSession {
     /// Advances the decoder until it has filled the output buffer, needs more input, or
     /// finishes.
     ///
-    /// Like upstream `xz`, the output is returned only once it fills the output buffer, at
-    /// the end of decoding, or before an error: the output of the steps that don't fill the
-    /// buffer is kept in it, and the next steps append to it.
+    /// Output is returned only when it fills the output buffer, at the end of decoding or
+    /// before an error, as `xz` writes it. Once the input has ended, each call makes a
+    /// single [`Action::Finish`] step and may return [`RunAction::Continue`] without output.
     ///
-    /// Once the input has ended (see [`Self::commit_read`]), each call makes a single
-    /// [`Action::Finish`] step instead and may return [`RunAction::Continue`] without output.
+    /// A call without progress is retried: the multi-threaded decoder returns without
+    /// progress whenever its timeout expires. Any other stall makes liblzma return
+    /// `LZMA_BUF_ERROR` on the second such call, which while decoding means more input is
+    /// needed, so more is appended to the pending input; after the end of input it is an
+    /// error.
     ///
-    /// A call that makes no progress is retried instead of being taken as a request for
-    /// more input: the multithreaded decoder returns without progress whenever its timeout
-    /// expires (liblzma reports `LZMA_TIMED_OUT` as `LZMA_OK`), even though it still has
-    /// pending input to consume. Any other stall makes liblzma fail with `LZMA_BUF_ERROR` on
-    /// the second consecutive call without progress. While decoding, that means the decoder
-    /// needs more input than is pending, so the pending input is kept and more is appended
-    /// to it. Once the input has ended, it is reported as an error.
+    /// Reads are also requested while the first bytes are too short to detect the format
+    /// and while the input after a stream or member is too short to tell what follows.
     ///
-    /// Reads are also requested before decoding the first bytes while they are too short to
-    /// detect the format of the input (see [`Self::commit_read`]), and after the end of a
-    /// stream or member while the pending input is too short to tell what follows (see
-    /// [`Self::stream_end_action`]).
-    ///
-    /// Like upstream `xz`, a step that fails after producing output (e.g. the data before
-    /// corrupt input, or a complete stream followed by invalid data) returns that output
-    /// first, and the error is returned by the next call. The same goes for the output of
-    /// the previous stream or member if the decoder of a concatenated one cannot be created.
-    /// The output kept in the buffer is discarded if the abort check asks to stop, like
-    /// upstream discards it after a signal.
-    ///
-    /// The abort check of the options is called before each step of the decoder, also when
-    /// a call without progress is retried, so that waiting for the multithreaded decoder
-    /// ends with the next timeout once it asks to stop.
+    /// When a step fails after producing output (e.g. data before corrupt input), or the
+    /// decoder of a concatenated stream can't be created, the output is returned first and
+    /// the error on the next call. On abort, buffered output is discarded, as `xz` does
+    /// after a signal. The abort check runs before every step, including retries, so waiting
+    /// for the multi-threaded decoder stops at its next timeout.
     ///
     /// # Errors
     ///
@@ -393,7 +386,7 @@ impl DecoderSession {
         Ok(outcome)
     }
 
-    /// Performs [`Self::run`] apart from keeping track of the output it returns.
+    /// Does the work of [`Self::run`] except tracking the returned output.
     fn advance(&mut self, options: &DecompressionOptions) -> Result<RunOutcome> {
         if let Some(err) = self.pending_error.take() {
             return Err(err);
@@ -433,8 +426,7 @@ impl DecoderSession {
                 return Ok(RunOutcome::new(0, RunAction::Read(ReadMode::Replace)));
             }
 
-            // `commit_read` bootstraps as soon as input is pending, unless the pending bytes
-            // are too short to detect the format of the input.
+            // `commit_read` bootstraps as soon as the pending bytes can show the format.
             if !self.bootstrapped {
                 self.prepare_append_window();
                 return Ok(RunOutcome::new(0, RunAction::Read(ReadMode::Append)));
@@ -473,10 +465,14 @@ impl DecoderSession {
         }
     }
 
-    /// Returns the mutable slice that should be filled by the next read.
+    /// Returns the slice the next read should fill.
     ///
-    /// Like upstream `xz`, the input replacing the consumed input is read into a buffer of
-    /// the input buffer size of the options, even if the buffer has grown to append input.
+    /// Replacing reads use the configured input buffer size even if the buffer has grown
+    /// for appending, so read sizes match those of `xz`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::AllocationFailed`] if the buffer can't grow for appending.
     pub fn read_buffer_mut(
         &mut self,
         options: &DecompressionOptions,
@@ -491,11 +487,13 @@ impl DecoderSession {
         }
     }
 
-    /// Commits newly read bytes; zero means end of input, after which [`Self::run`] drives
-    /// the decoder to the end of the stream.
+    /// Commits `read` new bytes; zero means end of input.
     ///
-    /// The decoder of the format of the input is created once enough bytes are pending (see
-    /// [`Self::bootstrap_if_needed`]).
+    /// Creates the decoder for the input format once enough bytes are pending.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the decoder for the detected format can't be built.
     pub fn commit_read(
         &mut self,
         options: &DecompressionOptions,
@@ -515,15 +513,12 @@ impl DecoderSession {
         self.bootstrap_if_needed(options)
     }
 
-    /// Decodes the headers at the start of the pending input without producing any output,
-    /// like upstream `xz` does before it opens the output file.
+    /// Decodes the headers at the start of the pending input without producing output, so
+    /// that e.g. a corrupt Stream Header or a too large memory requirement is reported
+    /// before the output file is opened, as `xz` does.
     ///
-    /// The decoder is advanced until it would have to produce output or needs more input, so
-    /// that e.g. a corrupt Stream Header or a first Block that needs more memory than allowed
-    /// is reported before the output is opened. A Stream whose integrity check isn't
-    /// supported is reported like in [`Self::run`], and decoding goes on after it as
-    /// upstream does. Nothing is decoded in [`DecodeMode::Raw`], whose input has no headers,
-    /// or before the first decoder has been created (see [`Self::commit_read`]).
+    /// An unsupported integrity check is reported like in [`Self::run`] and decoding goes
+    /// on. Does nothing in [`DecodeMode::Raw`] or before the first decoder exists.
     ///
     /// # Errors
     ///
@@ -552,37 +547,33 @@ impl DecoderSession {
         Ok(())
     }
 
-    /// Returns the output bytes produced by the last decoder step.
+    /// Returns the first `written` bytes of the output buffer.
     pub fn output_chunk(&self, written: usize) -> &[u8] {
         &self.output[..written]
     }
 
-    /// Records bytes successfully written by the wrapper.
+    /// Records that the caller has written `written` bytes of the returned output.
     pub fn record_output(&mut self, written: usize) {
         self.total_out += written as u64;
         self.unwritten = self.unwritten.saturating_sub(written);
     }
 
-    /// Builds the final stream summary.
+    /// Returns the bytes consumed and the output recorded so far.
     pub fn summary(&self) -> StreamSummary {
         StreamSummary::new(self.total_in, self.total_out)
     }
 
-    /// Returns the input the decoder has processed and the output it has produced so far,
-    /// like upstream `xz` shows in its progress indicator with `lzma_get_progress()`.
+    /// Returns the input processed and output produced so far, for a progress indicator.
     ///
-    /// Unlike [`Self::summary`], this counts the output that [`Self::run`] hasn't returned
-    /// yet, the output returned by its last call that hasn't been recorded with
-    /// [`Self::record_output`] yet, e.g. because writing it has failed, and with the
-    /// multi-threaded decoder, the input and output of its threads, which decode the input
-    /// after it has been consumed and whose output is returned after it has been produced.
+    /// Unlike [`Self::summary`], this includes buffered and unrecorded output (e.g. after a
+    /// failed write) and, with the multi-threaded decoder, the work inside its threads.
     pub fn progress(&mut self) -> StreamSummary {
         let produced = self.unwritten + self.buffered;
         self.decoder_position(self.total_in, self.total_out + produced as u64)
     }
 
-    /// Returns the position of the decoder like [`Self::progress`] once `total_in` bytes have
-    /// been consumed and `total_out` bytes returned.
+    /// Returns the progress position given `total_in` consumed and `total_out` returned
+    /// bytes.
     fn decoder_position(&mut self, total_in: u64, total_out: u64) -> StreamSummary {
         let decoder = &mut self.decoder;
         let (unprocessed_in, unreturned_out) = decoder.progress_backlog();
@@ -592,12 +583,8 @@ impl DecoderSession {
         )
     }
 
-    /// Records the status of a decoder step, returning the input bytes it consumed and the
-    /// output bytes it produced.
-    ///
-    /// A Stream whose integrity check isn't supported is reported to the callback set with
-    /// [`DecompressionOptions::with_unsupported_check_handler`] right away, together with the
-    /// position of the decoder after the step (see [`Self::progress`]).
+    /// Returns the input consumed and output produced by a step, reporting an unsupported
+    /// integrity check to the handler along with the position after the step.
     fn record_progress(&mut self, progress: Progress) -> (usize, usize) {
         if let Status::UnsupportedCheck { check_id } = progress.status {
             if let Some(handler) = self.unsupported_check_handler.clone() {
@@ -612,16 +599,10 @@ impl DecoderSession {
         (progress.bytes_read, progress.bytes_written)
     }
 
-    /// Advances the decoder by one call once the input has ended, feeding it the input that
-    /// is still pending.
+    /// Advances the decoder by one [`Action::Finish`] call after the end of input.
     ///
-    /// Calls without progress are retried like in [`Self::run`]: a stall of a decoder that
-    /// can't reach the end of the stream (truncated or corrupt input) is reported by liblzma
-    /// as an error rather than by an endless series of calls without progress.
-    ///
-    /// When the decoder reaches the end of a stream, the input that is still pending is
-    /// handled like in [`Self::run`]: it either ends decoding or is fed to a new decoder for
-    /// the next concatenated stream or member.
+    /// Retrying calls without progress can't loop forever: liblzma reports a decoder that
+    /// can't reach the end of the stream as an error.
     fn finish(&mut self, options: &DecompressionOptions) -> Result<RunOutcome> {
         if !self.stream_ended {
             self.check_abort()?;
@@ -654,14 +635,12 @@ impl DecoderSession {
         }
     }
 
-    /// Returns the output that the decoder has produced but [`Self::run`] hasn't returned
-    /// yet, which is then no longer kept.
+    /// Hands out the buffered output, returning its length.
     fn take_output(&mut self) -> usize {
         std::mem::take(&mut self.buffered)
     }
 
-    /// Goes on decoding after a step, returning the output kept in the output buffer if it
-    /// has filled it (see [`Self::run`]).
+    /// Continues decoding, returning the buffered output only if it fills the buffer.
     fn continue_with_full_output(&mut self) -> RunOutcome {
         let written = if self.buffered == self.output.len() {
             self.take_output()
@@ -671,7 +650,7 @@ impl DecoderSession {
         RunOutcome::new(written, RunAction::Continue)
     }
 
-    /// Fails with [`Error::Aborted`] if the abort check of the options asks to stop.
+    /// Fails with [`Error::Aborted`] if the abort check asks to stop.
     fn check_abort(&self) -> Result<()> {
         if self
             .abort_check
@@ -683,8 +662,8 @@ impl DecoderSession {
         Ok(())
     }
 
-    /// Fails with the error of a decoder step, after returning the output that the step has
-    /// produced before the error was detected (see [`Self::fail_after_output`]).
+    /// Fails with the error of a decoder step after handing out its output (see
+    /// [`Self::fail_after_output`]).
     fn fail_step(&mut self, failure: Failure) -> Result<RunOutcome> {
         let decoder = &self.decoder;
         let err = decoder.error(failure.error);
@@ -694,11 +673,8 @@ impl DecoderSession {
         self.fail_after_output(err)
     }
 
-    /// Fails with `err` after the output that the decoder has produced but [`Self::run`]
-    /// hasn't returned yet.
-    ///
-    /// If there is such output, it is returned first, and `err` is returned by the next
-    /// call of [`Self::run`].
+    /// Returns the buffered output, if any, and defers `err` to the next [`Self::run`];
+    /// otherwise fails with `err` right away.
     fn fail_after_output(&mut self, err: Error) -> Result<RunOutcome> {
         let written = self.take_output();
         if written == 0 {
@@ -708,17 +684,14 @@ impl DecoderSession {
         Ok(RunOutcome::new(written, RunAction::Continue))
     }
 
-    /// Decides how to go on after the decoder has reached the end of a stream or member.
+    /// Decides how to go on after the end of a stream or member.
     ///
-    /// Without [`lzma_safe::decoder::options::Flags::CONCATENATED`], decoding stops and any
-    /// remaining input is ignored.
-    /// Otherwise, pending input after an lzip member is handled like liblzma's lzip decoder
-    /// does in concatenated mode: another member follows only if the input starts with the
-    /// complete lzip magic bytes, and any other data (including the first 1-3 magic bytes
-    /// at the end of the input) is ignored as trailing data. The `.lzma` and raw formats
-    /// can't be concatenated, so any input after their stream is corrupt data, like in
-    /// upstream `xz`. After any other stream, a new decoder is started for whatever input
-    /// follows. Decoding stops at the end of the input.
+    /// Without [`lzma_safe::decoder::options::Flags::CONCATENATED`] decoding stops there.
+    /// Otherwise:
+    /// - lzip: another member follows only if the complete magic bytes do, as in liblzma's
+    ///   lzip decoder; anything else (including 1-3 magic bytes at the end) is ignored;
+    /// - `.lzma` and raw can't be concatenated, so any following input is corrupt data;
+    /// - `.xz`: any following input starts a new decoder.
     fn stream_end_action(&self, options: &DecompressionOptions) -> StreamEndAction {
         if !options.flags().is_concatenated() {
             return StreamEndAction::Stop;
@@ -750,11 +723,10 @@ impl DecoderSession {
         }
     }
 
-    /// Ends decoding, returning the output that [`Self::run`] hasn't returned yet and
-    /// discarding any input that is still pending.
+    /// Ends decoding, handing out the buffered output and discarding the pending input.
     ///
-    /// Like liblzma's lzip decoder in concatenated mode, which consumes the bytes after the
-    /// last member as long as they match the magic bytes, those bytes count as consumed.
+    /// After the last lzip member, bytes matching the magic count as consumed, as liblzma's
+    /// lzip decoder consumes them.
     fn stop(&mut self, options: &DecompressionOptions) -> RunOutcome {
         if self.format == InputFormat::Lzip && options.flags().is_concatenated() {
             let trailing = &self.input[self.consumed..self.pending_len];
@@ -770,13 +742,10 @@ impl DecoderSession {
         RunOutcome::new(self.take_output(), RunAction::Finished)
     }
 
-    /// Creates the decoder of the format of the input for the first stream or member once
-    /// the pending input shows the format, like upstream `xz` does (see
-    /// [`InputFormat::of_input`]).
+    /// Creates the decoder for the input format once the pending input shows it.
     ///
-    /// In [`DecodeMode::Auto`], the only mode that depends on the input, this waits until
-    /// the input has ended while fewer bytes are pending than the format detection of the
-    /// probe uses, so that detection doesn't depend on how the first reads are split.
+    /// In [`DecodeMode::Auto`] this waits for a full probe's worth of bytes (or the end of
+    /// input), so detection doesn't depend on how the first reads are split.
     fn bootstrap_if_needed(&mut self, options: &DecompressionOptions) -> Result<()> {
         if self.bootstrapped
             || (!self.finishing
@@ -839,7 +808,7 @@ fn shift_unconsumed_to_front(input: &mut [u8], consumed: usize, pending_len: usi
     remaining
 }
 
-/// How decoding goes on after the decoder has reached the end of a stream or member.
+/// How decoding goes on after the end of a stream or member.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum StreamEndAction {
     /// Decode the pending input with a new decoder.
@@ -852,8 +821,8 @@ enum StreamEndAction {
     TrailingData,
 }
 
-/// Returns the error for input that follows a `.lzma` or raw stream, which upstream `xz`
-/// reports as corrupt data.
+/// Returns the error for input after a `.lzma` or raw stream, which `xz` reports as corrupt
+/// data.
 fn trailing_data_error() -> Error {
     Error::Backend(BackendError::DataError)
 }
@@ -929,8 +898,7 @@ mod tests {
         decode_with_options_and_reads(&concatenated_options(), input, read_end)
     }
 
-    /// Drives a session with `options` like [`decode_with_reads`], reading all of `input` at
-    /// once.
+    /// Like [`decode_with_reads`] with `options`, reading all of `input` at once.
     fn decode_with_options(options: &DecompressionOptions, input: &[u8]) -> Result<Vec<u8>> {
         decode_with_options_and_reads(options, input, |_| input.len())
     }
@@ -944,8 +912,7 @@ mod tests {
         decode_with_summary(options, input, read_end).map(|(decompressed, _)| decompressed)
     }
 
-    /// Drives a session with `options` like [`decode_with_reads`], returning the output
-    /// together with the summary of the session.
+    /// Like [`decode_with_reads`] with `options`, also returning the session summary.
     fn decode_with_summary(
         options: &DecompressionOptions,
         input: &[u8],
@@ -1021,9 +988,8 @@ mod tests {
         }
     }
 
-    /// Test that, like in liblzma, the bytes after the last lzip member that match the magic
-    /// bytes count as consumed input wherever the reads end, unless only the first member is
-    /// decoded.
+    /// Test that bytes after the last lzip member that match the magic count as consumed,
+    /// wherever the reads end, unless only the first member is decoded.
     #[test]
     fn lzip_trailing_partial_magic_is_consumed() {
         let garbage = [TWO_LZIP_MEMBERS, b"Trailing garbage\n"].concat();
@@ -1111,10 +1077,8 @@ mod tests {
         }
     }
 
-    /// Test that automatic format detection selects the decoder of the format of the input
-    /// like upstream `xz`, so that it fails at the memory usage limit like the decode mode of
-    /// that format, with the same memory usage: the multi-threaded decoder reports only the
-    /// memory it has used, the others what the dictionary needs.
+    /// Test that automatic detection uses the decoder of the detected format, so it hits the
+    /// memory limit with the same reported usage as that format's mode.
     #[test]
     fn auto_mode_uses_decoder_of_detected_format() {
         let limit = NonZeroU64::MIN;
@@ -1144,8 +1108,8 @@ mod tests {
         }
     }
 
-    /// Test that input after a `.lzma` stream is corrupt data with automatic format
-    /// detection too, like upstream `xz`, unless decoding stops after the first stream.
+    /// Test that input after a `.lzma` stream is corrupt data with automatic detection too,
+    /// unless decoding stops after the first stream.
     #[test]
     fn auto_mode_rejects_data_after_lzma_stream() {
         let input = [&compressed(EncodeFormat::Lzma, HELLO_WORLD)[..], b"garbage"].concat();
