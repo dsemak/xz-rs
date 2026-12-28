@@ -32,10 +32,9 @@ use crate::signals;
 use crate::utils::bytes::round_up_to_mib;
 use crate::utils::numeric::format_int;
 
-/// Resolve the output container format for compression.
+/// Returns the container format to compress to.
 ///
-/// `--format=lzip` never gets here, because parsing the arguments refuses it for compression
-/// like upstream does.
+/// `--format=lzip` is rejected for compression during argument parsing, so it never gets here.
 fn resolve_encode_format(config: &CliConfig) -> EncodeFormat {
     match config.format {
         xz_core::config::DecodeMode::Lzma => EncodeFormat::Lzma,
@@ -55,19 +54,13 @@ fn xz_message_from_core_error(err: &CoreError) -> String {
     }
 }
 
-/// Converts an error of the compression or decompression pipeline into a diagnostic, wrapping
-/// its message with `to_error`.
+/// Converts a pipeline error into a diagnostic, wrapping other messages with `to_error`.
 ///
-/// Like upstream, failing to read the input is a read error about the input. Failing to write
-/// the output is a write error about standard output, which a broken pipe is kept as too, so
-/// that it can be handled like upstream `xz` and `xzdec` do, unless seeking over a hole of
-/// sparse output has failed (see [`SeekError`]). When the output is written to a file,
-/// [`crate::io::OutputFile::abort`] reports an error about that file instead.
-///
-/// Errors about the memory usage limit keep the required memory and the limit, which
-/// upstream reports on a second line (see [`Error::detail`]). Failing to change the filter
-/// chain keeps the number of the chain, which upstream reports in a fatal error (see
-/// [`Error::is_fatal`]).
+/// Write errors are attributed to stdout (a broken pipe stays recognizable for the caller),
+/// except a failed seek over a sparse hole (see [`SeekError`]); for file output,
+/// [`crate::io::OutputFile::abort`] rewrites them. Memory limit errors keep both numbers for the
+/// second line (see [`Error::detail`]), and filter chain changes keep the chain number for the
+/// fatal error (see [`Error::is_fatal`]).
 fn diagnostic_from_core_error(err: CoreError, to_error: fn(String) -> Error) -> DiagnosticCause {
     match err {
         CoreError::Read(source) => DiagnosticCause::from(Error::ReadInput {
@@ -98,9 +91,8 @@ fn diagnostic_from_core_error(err: CoreError, to_error: fn(String) -> Error) -> 
     }
 }
 
-/// Compute the effective compression level, applying `--extreme` when requested.
+/// Returns the compression level, with `--extreme` applied to the selected preset.
 fn resolve_compression_level(config: &CliConfig) -> Result<Compression> {
-    // Extreme is a modifier that applies to the selected preset level, not a separate level.
     match (config.level, config.extreme) {
         (Some(level), true) => {
             let level_u8 = u8::try_from(level)
@@ -111,7 +103,7 @@ fn resolve_compression_level(config: &CliConfig) -> Result<Compression> {
             .map_err(|_| DiagnosticCause::from(Error::InvalidCompressionLevel { level })),
         (None, true) => {
             let preset = Compression::default().to_preset();
-            // Invariant: `Compression::to_preset()` returns a valid xz preset level (`0..=9`).
+            // `to_preset()` returns 0..=9, so this can't fail.
             let preset_u8 = u8::try_from(preset).map_err(|_| {
                 DiagnosticCause::from(Error::InvalidOption {
                     message: format!(
@@ -125,8 +117,7 @@ fn resolve_compression_level(config: &CliConfig) -> Result<Compression> {
     }
 }
 
-/// Returns the filter chain of the preset `level` for raw data: LZMA2 with the options of the
-/// preset, like upstream `xz` uses with `--format=raw`.
+/// Returns the raw-mode filter chain for preset `level`: LZMA2 with the preset's options.
 fn raw_preset_filters(level: Compression) -> Result<Vec<FilterConfig>> {
     let lzma = Lzma1Options::from_preset(level).map_err(|err| {
         DiagnosticCause::from(Error::InvalidOption {
@@ -139,16 +130,14 @@ fn raw_preset_filters(level: Compression) -> Result<Vec<FilterConfig>> {
     }])
 }
 
-/// Returns `true` if the default filter chain is used for compression: always unless
-/// `--block-list` is used, and then only if a Block uses it.
+/// Returns `true` if any Block uses the default filter chain (always without `--block-list`).
 fn uses_default_chain(config: &CliConfig) -> bool {
     config.block_list.is_empty() || config.block_list.iter().any(|entry| entry.chain == 0)
 }
 
-/// Returns the filter chains that the Blocks use for compression by number in ascending
-/// order, like upstream: the default chain unless `--block-list` is used, and otherwise
-/// those of the list. The default chain is `None` if it is the preset, and chains that
-/// aren't set are left out.
+/// Returns the filter chains used by the Blocks, sorted by number.
+///
+/// The default chain is `None` when it is the preset; chains that aren't set are skipped.
 fn used_chains(config: &CliConfig) -> Vec<(u32, Option<&[FilterConfig]>)> {
     let mut chains: Vec<u32> = config.block_list.iter().map(|entry| entry.chain).collect();
     if chains.is_empty() {
@@ -169,8 +158,8 @@ fn used_chains(config: &CliConfig) -> Vec<(u32, Option<&[FilterConfig]>)> {
         .collect()
 }
 
-/// Returns `true` if the number of threads selects the multi-threaded `.xz` encoder, which
-/// an automatic number does even with one processor like in upstream.
+/// Returns `true` if the multi-threaded `.xz` encoder is selected. An automatic thread count
+/// selects it even on a single processor, as in XZ Utils.
 fn uses_multiple_threads(config: &CliConfig) -> bool {
     match config.threads {
         Some(1) => config.force_mt,
@@ -178,14 +167,12 @@ fn uses_multiple_threads(config: &CliConfig) -> bool {
     }
 }
 
-/// Checks that the default filter chain can be used with the output format like upstream
-/// `xz` does: `.lzma` supports only LZMA1, and `.xz` doesn't support LZMA1. The presets use
-/// the filter that the format supports.
+/// Checks that the default filter chain fits the format: `.lzma` needs exactly LZMA1 and `.xz`
+/// can't use LZMA1. Presets always fit.
 ///
 /// # Errors
 ///
-/// Returns [`Error::LzmaFormatRequiresLzma1`] or [`Error::Lzma1InXzFormat`] if the format
-/// doesn't support the chain.
+/// [`Error::LzmaFormatRequiresLzma1`] or [`Error::Lzma1InXzFormat`].
 fn check_filters_for_format(config: &CliConfig) -> Result<()> {
     let filters = &config.filters;
     if filters.is_empty() {
@@ -208,9 +195,8 @@ fn check_filters_for_format(config: &CliConfig) -> Result<()> {
     }
 }
 
-/// Applies the filter chains of `config` to the compression options of `encode_format`,
-/// whose support of the default chain must have been checked (see
-/// [`check_filters_for_format`]).
+/// Applies the filter chains of `config` to `options`. The default chain must already have
+/// passed [`check_filters_for_format`].
 fn apply_filters(
     options: CompressionOptions,
     config: &CliConfig,
@@ -236,7 +222,7 @@ fn apply_filters(
     }
 }
 
-/// Apply `--threads` to compression options when supported by the container format.
+/// Applies `--threads` to compression options; only `.xz` uses it.
 fn apply_threads_for_compression(
     options: CompressionOptions,
     config: &CliConfig,
@@ -247,8 +233,6 @@ fn apply_threads_for_compression(
     };
 
     if matches!(encode_format, EncodeFormat::Lzma | EncodeFormat::Raw) {
-        // `.lzma` is always single-threaded. Keep CLI compatibility by accepting `--threads`
-        // but ignoring it for these single-threaded formats.
         return options;
     }
 
@@ -257,39 +241,33 @@ fn apply_threads_for_compression(
         .with_force_mt(config.force_mt)
 }
 
-/// Returns the memory usage limit for compression, or `None` if it is not limited.
-///
-/// Like upstream, a limit of zero means the default, which is no limit.
+/// Returns the compression memory limit, or `None` for no limit (also for zero).
 fn compression_memory_limit(config: &CliConfig) -> Option<std::num::NonZeroU64> {
     config
         .compression_memory_limit
         .and_then(std::num::NonZeroU64::new)
 }
 
-/// Timeout of the multi-threaded encoder and decoder, after which they return even if they
-/// have made no progress, so that a caught signal is noticed. Upstream `xz` uses the same.
+/// How long the multi-threaded coders may block without progress, so a signal is noticed.
 const MT_TIMEOUT: Duration = Duration::from_millis(300);
 
-/// Size of the input and output buffers of the encoder and the decoder, like upstream
-/// `IO_BUFFER_SIZE`.
+/// Size of the coder input and output buffers, as in XZ Utils.
 ///
-/// Like upstream, the encoder writes its output in chunks of this size and the decoder writes
-/// the output of each of its steps, so the output that the progress indicator counts when
-/// writing it fails runs ahead of the output that has been written by at most this.
+/// Output is written in chunks of at most this size, so after a write error the progress
+/// indicator overcounts by no more than this.
 const IO_BUFFER_SIZE: NonZeroUsize = NonZeroUsize::new(8192).unwrap();
 
-/// Build the compression options from the CLI configuration.
+/// Builds the compression options from `config`.
 ///
-/// Like upstream, compression stops soon after a signal has been caught (see
-/// [`crate::install_signal_handlers`]), also while the multi-threaded encoder waits for its
-/// worker threads.
+/// The encoder stops soon after a signal is caught (see [`crate::install_signal_handlers`]),
+/// even while waiting for worker threads.
 fn build_compression_options(config: &CliConfig) -> Result<CompressionOptions> {
     let encode_format = resolve_encode_format(config);
 
     let compression_level = resolve_compression_level(config)?;
 
-    // Only `.xz` has a multi-threaded encoder and Blocks, and the other formats reject a
-    // timeout. Like upstream, `--block-size` is ignored with them.
+    // Only `.xz` has Blocks and a multi-threaded encoder; the other formats reject a timeout
+    // and ignore `--block-size`.
     let xz = encode_format == EncodeFormat::Xz;
     let timeout = xz.then_some(MT_TIMEOUT);
     let options = CompressionOptions::default()
@@ -314,47 +292,26 @@ fn build_compression_options(config: &CliConfig) -> Result<CompressionOptions> {
     ))
 }
 
-/// Checks the compression settings like upstream `xz` does before processing any file.
+/// Validates the coder settings once, before any file is processed.
 ///
-/// The default filter chain must be supported by the output format. With `--flush-timeout`,
-/// the filter chains must support flushing, and like upstream, a warning is printed to
-/// stderr unless `--quiet` is used if the multi-threaded encoder would otherwise be used, as
-/// the single-threaded one is used instead (see
-/// [`CompressionOptions::with_flush_on_timeout`]).
+/// For compression: the default chain must fit the format, chains must support flushing with
+/// `--flush-timeout` (which also forces single-threaded mode, with a warning), and the settings
+/// are fitted to the memory limit, printing each adjustment (see
+/// [`CompressionOptions::with_memlimit`]). These warnings don't affect the exit status.
 ///
-/// The compression settings are then checked against the memory usage limit.
+/// With `--format=raw`, using a preset draws a warning because its options may change between
+/// versions, and when decompressing or testing only the raw decoder's memory usage is checked.
+/// Other modes check nothing. Invalid options are left for per-file processing to report.
 ///
-/// If the settings have to be adjusted to meet the limit (see
-/// [`CompressionOptions::with_memlimit`]), a warning about each change is printed to stderr
-/// unless `--quiet` is used. Like upstream, the warnings don't affect the exit status.
-///
-/// With `--format=raw`, the filter chain is also used to decompress or test raw data, so
-/// like upstream, a warning is printed unless `--quiet` is used if it is a preset, whose
-/// options may change between versions. When decompressing or testing, the memory usage of
-/// the raw decoder is checked against the limit for decompression instead, as upstream does
-/// too. Nothing is checked in other modes. Invalid options are not reported here but when
-/// processing each file.
-///
-/// With `-vv` ([`CliConfig::very_verbose`]), like upstream, the default filter chain, the
-/// number of threads of the multi-threaded encoder, the memory that the encoder and the
-/// decoder need, and the changes to the number of threads made to meet the limit are printed
-/// to stderr too.
-///
-/// # Parameters
-///
-/// * `config` - CLI configuration specifying the compression settings and the limit
-/// * `program` - Program name to prefix the warnings with
+/// With `-vv` the filter chain, thread count and memory needs are printed as well. Messages go
+/// to stderr prefixed with `program` and, except `-vv` output, are suppressed by `--quiet`.
 ///
 /// # Errors
 ///
-/// Returns [`Error::LzmaFormatRequiresLzma1`] or [`Error::Lzma1InXzFormat`] if the output
-/// format doesn't support the filter chain, [`Error::FlushTimeoutIncompatibleFilters`] if a
-/// filter chain can't be used with `--flush-timeout`, [`Error::UnsupportedChainOptions`] if
-/// the multi-threaded encoder doesn't support a filter chain,
-/// [`Error::UnsupportedCompressionSettings`] if the encoder or decoder doesn't support the
-/// settings, such as a filter chain without LZMA1 or LZMA2 at its end or a too large
-/// `--block-size`, and [`Error::MemlimitTooLow`] if the settings cannot be adjusted to meet
-/// the limit.
+/// [`Error::LzmaFormatRequiresLzma1`], [`Error::Lzma1InXzFormat`],
+/// [`Error::FlushTimeoutIncompatibleFilters`], [`Error::UnsupportedChainOptions`],
+/// [`Error::UnsupportedCompressionSettings`] (e.g. no LZMA filter at the end of a chain or a
+/// too large `--block-size`) or [`Error::MemlimitTooLow`].
 pub fn check_compression_settings(config: &CliConfig, program: &str) -> Result<()> {
     let raw = config.format == xz_core::config::DecodeMode::Raw;
     match config.mode {
@@ -407,9 +364,8 @@ pub fn check_compression_settings(config: &CliConfig, program: &str) -> Result<(
             let err = DiagnosticCause::from(Error::MemlimitTooLow { required, limit });
             (adjustments, Err(err))
         }
-        // Like upstream, settings whose memory usage can't be calculated, such as an invalid
-        // filter chain or a Block size too large for the multi-threaded encoder, are
-        // reported before any file.
+        // Settings whose memory usage can't be computed (an invalid chain, a Block size too
+        // large for the multi-threaded encoder) are rejected up front.
         Err(CoreError::Backend(BackendError::OptionsError)) => {
             return Err(DiagnosticCause::from(Error::UnsupportedCompressionSettings));
         }
@@ -418,8 +374,7 @@ pub fn check_compression_settings(config: &CliConfig, program: &str) -> Result<(
 
     let limit = compression_memory_limit(config).map_or(u64::MAX, std::num::NonZeroU64::get);
     for adjustment in adjustments {
-        // Like upstream, changing the number of threads, which doesn't change the output, is
-        // reported only for debugging.
+        // Thread count changes don't affect the output, so they are shown only with `-vv`.
         let shown = match adjustment {
             MemlimitAdjustment::Threads { .. } | MemlimitAdjustment::SoftLimitExceeded { .. } => {
                 config.very_verbose
@@ -438,23 +393,17 @@ pub fn check_compression_settings(config: &CliConfig, program: &str) -> Result<(
     result
 }
 
-/// Prints the filter chain `filters` to stderr like upstream `xz -vv` does, with all the
-/// options of the filters.
-///
-/// Nothing is printed if the chain can't be described, as invalid settings are reported
-/// afterwards.
+/// Prints the full filter chain for `-vv`. Prints nothing if the chain is invalid; that is
+/// reported later.
 fn show_filter_chain(filters: &[FilterConfig], program: &str) {
     if let Ok(chain) = encoder_filters_string(filters) {
         print_message(&format!("{program}: Filter chain: {chain}"));
     }
 }
 
-/// Prints the memory usage of the encoder with `options`, before it is fitted to the memory
-/// usage limit, to stderr like upstream `xz -vv` does: the number of threads of the
-/// multi-threaded encoder, the memory it needs with the limit of `config`, and the memory
-/// that decompressing will need.
-///
-/// Nothing is printed if the memory usage can't be calculated, which is reported afterwards.
+/// Prints for `-vv` the thread count and the memory the encoder and decoder need, before the
+/// settings are fitted to the limit. Prints nothing if usage can't be computed; that is
+/// reported later.
 fn show_memory_usage(options: &CompressionOptions, config: &CliConfig, program: &str) {
     let Ok(usage) = options.memory_usage() else {
         return;
@@ -475,11 +424,8 @@ fn show_memory_usage(options: &CompressionOptions, config: &CliConfig, program: 
     }
 }
 
-/// Checks the settings of compression with `--flush-timeout`, see
-/// [`check_compression_settings`].
+/// Checks the settings for `--flush-timeout` (see [`check_compression_settings`]).
 fn check_flush_timeout(config: &CliConfig, program: &str) -> Result<()> {
-    // Like upstream, the default filter chain is LZMA1 with `.lzma` and LZMA2 otherwise if it
-    // is the preset.
     let preset = match resolve_encode_format(config) {
         EncodeFormat::Lzma => FilterType::Lzma1,
         EncodeFormat::Xz | EncodeFormat::Raw => FilterType::Lzma2,
@@ -508,9 +454,8 @@ fn check_flush_timeout(config: &CliConfig, program: &str) -> Result<()> {
     Ok(())
 }
 
-/// Checks like upstream that the multi-threaded `.xz` encoder, if it is used without
-/// `--block-size`, can determine its default Block size with each filter chain that the
-/// Blocks use, see [`check_compression_settings`].
+/// Checks that the multi-threaded `.xz` encoder can derive a default Block size from every
+/// used chain when `--block-size` is not given (see [`check_compression_settings`]).
 fn check_mt_block_size(config: &CliConfig) -> Result<()> {
     // `--flush-timeout` selects the single-threaded encoder.
     let multithreaded = uses_multiple_threads(config) && config.flush_timeout.is_none();
@@ -531,11 +476,8 @@ fn check_mt_block_size(config: &CliConfig) -> Result<()> {
     Ok(())
 }
 
-/// Checks the memory usage of the raw decoder against the memory usage limit for
-/// decompression, see [`check_compression_settings`].
-///
-/// Like upstream `xz -vv`, the filter chain of the decoder and its memory usage are printed
-/// to stderr first if `config` is verbose enough.
+/// Checks the raw decoder's memory usage against the decompression limit, printing the chain
+/// and usage first with `-vv` (see [`check_compression_settings`]).
 fn check_raw_decompression_settings(config: &CliConfig, program: &str) -> Result<()> {
     if config.very_verbose {
         if let Ok(filters) = raw_decompression_filters(config) {
@@ -570,8 +512,8 @@ fn check_raw_decompression_settings(config: &CliConfig, program: &str) -> Result
     }
 }
 
-/// Returns the message upstream `xz` prints about `adjustment` made to meet the memory usage
-/// limit, which is `limit` unless the adjustment holds the limit itself.
+/// Returns xz's message for a memory limit `adjustment`; `limit` is used unless the
+/// adjustment carries its own.
 fn memlimit_adjustment_message(adjustment: MemlimitAdjustment, limit: u64) -> String {
     match adjustment {
         MemlimitAdjustment::Threads { from, to, limit } => format!(
@@ -604,7 +546,6 @@ fn memlimit_adjustment_message(adjustment: MemlimitAdjustment, limit: u64) -> St
             to,
         } => {
             let lzma = if filter == FilterType::Lzma1 { 1 } else { 2 };
-            // Like upstream, the chains of `--filters1` to `--filters9` are named.
             let chain = if chain == 0 {
                 String::new()
             } else {
@@ -621,34 +562,12 @@ fn memlimit_adjustment_message(adjustment: MemlimitAdjustment, limit: u64) -> St
     }
 }
 
-/// Compresses data from an input reader to an output writer.
-///
-/// Uses the XZ compression format with settings specified in [`CliConfig`].
-/// Supports configurable compression levels (0-9) and multi-threading.
-///
-/// # Parameters
-///
-/// * `input` - Reader providing uncompressed data
-/// * `output` - Writer receiving compressed XZ data
-/// * `config` - CLI configuration specifying compression level, threads, and verbosity
-///
-/// # Returns
-///
-/// Returns `Ok(())` on successful compression.
+/// Compresses `input` into `output` with the settings of `config`.
 ///
 /// # Errors
 ///
-/// Returns an error in these cases:
-///
-/// - Invalid compression level (must be 0-9)
-/// - Invalid thread count (too large for [`u32`])
-/// - Memory usage limit too low for the compression settings
-/// - Compression operation failure from the underlying XZ library
-/// - I/O errors during read or write operations
-///
-/// # Panics
-///
-/// This function does not panic during compression conversion.
+/// Fails on an invalid level or filter options, a memory limit too low for the settings, an
+/// encoder error, or an I/O error.
 pub fn compress_file(
     input: impl io::Read,
     output: impl io::Write,
@@ -661,15 +580,12 @@ pub fn compress_file(
     )
 }
 
-/// Starts compressing `input` without reading or writing anything, like upstream `xz`
-/// creates the encoder before it opens the output file.
-///
-/// So invalid options are reported before the output file is named and created, and an
-/// existing output file is left alone even with `--force`.
+/// Creates the encoder for `input` without reading or writing anything, so invalid options
+/// are reported before an output file is created.
 ///
 /// # Errors
 ///
-/// Returns the errors of [`compress_file`] that occur before compressing any data.
+/// The errors of [`compress_file`] that occur before any data is compressed.
 pub(crate) fn start_compression<R: io::Read>(
     input: R,
     config: &CliConfig,
@@ -679,13 +595,12 @@ pub(crate) fn start_compression<R: io::Read>(
         .map_err(|e| diagnostic_from_core_error(e, |message| Error::Compression { message }))
 }
 
-/// Finishes the compression started by [`start_compression`], writing the compressed data
-/// to `output` and keeping `progress` up to date with the amount of data the encoder has
-/// processed and produced (see [`PreparedCompression::run_tracked`]).
+/// Runs a compression from [`start_compression`] into `output`, reporting to `progress` (see
+/// [`PreparedCompression::run_tracked`]).
 ///
 /// # Errors
 ///
-/// Returns the errors of [`compress_file`] that occur while compressing.
+/// The errors of [`compress_file`] that occur while compressing.
 pub(crate) fn finish_compression<R: io::Read>(
     compression: PreparedCompression<R>,
     output: impl io::Write,
@@ -697,15 +612,12 @@ pub(crate) fn finish_compression<R: io::Read>(
     Ok(())
 }
 
-/// Returns the soft and hard memory usage limits of decompression like upstream `xz` uses
-/// them.
+/// Returns the soft and hard decompression memory limits.
 ///
-/// `--memlimit-decompress` is the hard limit that makes decompression fail in every format,
-/// and there is none if it is unset or zero. The multi-threaded `.xz` decoder uses fewer
-/// threads to stay within the soft limit: `--memlimit-mt-decompress`, or its default (see
-/// [`default_mt_memlimit`]) if it is unset or zero, capped to the hard limit. With one
-/// thread, the soft limit is the lowest one so that, like in upstream, the decoder decodes
-/// in the calling thread without buffering whole Blocks in a worker thread.
+/// The hard limit is `--memlimit-decompress` (none if unset or zero). The soft limit, which
+/// makes the multi-threaded decoder use fewer threads, is `--memlimit-mt-decompress` or
+/// [`default_mt_memlimit`], capped to the hard limit. With one thread the soft limit is the
+/// minimum, so the decoder runs in the calling thread instead of buffering whole Blocks.
 fn decompression_memlimits(config: &CliConfig) -> (NonZeroU64, NonZeroU64) {
     let hard_limit = config
         .memory_limit
@@ -722,8 +634,8 @@ fn decompression_memlimits(config: &CliConfig) -> (NonZeroU64, NonZeroU64) {
     (mt_limit, hard_limit)
 }
 
-/// Returns `true` if upstream `xz` decodes `.xz` input with one thread: with `-T1` or
-/// `-T+1`, or with an automatic number of threads on a single processor.
+/// Returns `true` if `.xz` input is decoded with one thread: `-T1`, `-T+1`, or an automatic
+/// count on a single processor.
 fn decompresses_with_one_thread(config: &CliConfig) -> bool {
     match config.threads {
         Some(1) => true,
@@ -732,7 +644,7 @@ fn decompresses_with_one_thread(config: &CliConfig) -> bool {
     }
 }
 
-/// Apply the memory usage limits of [`decompression_memlimits`] to decompression options.
+/// Applies [`decompression_memlimits`] to `options`.
 fn apply_memlimit(options: DecompressionOptions, config: &CliConfig) -> DecompressionOptions {
     let (soft_limit, hard_limit) = decompression_memlimits(config);
     options
@@ -740,10 +652,8 @@ fn apply_memlimit(options: DecompressionOptions, config: &CliConfig) -> Decompre
         .with_memlimit_stop(Some(hard_limit))
 }
 
-/// Apply `--threads` to decompression options.
-///
-/// Like upstream, the number of threads applies to `.xz` input, also when the format is
-/// detected automatically, and is ignored for the other formats.
+/// Applies `--threads` to decompression options. Only `.xz` input uses it, including
+/// auto-detected `.xz`.
 fn apply_threads_for_decompression(
     options: DecompressionOptions,
     config: &CliConfig,
@@ -762,7 +672,7 @@ fn apply_threads_for_decompression(
     options.with_threads(xz_core::Threading::Exact(threads))
 }
 
-/// Build decoder flags from CLI configuration.
+/// Returns the decoder flags for `config`.
 fn build_decoder_flags(config: &CliConfig) -> Flags {
     let mut flags = if config.single_stream {
         Flags::empty()
@@ -770,8 +680,7 @@ fn build_decoder_flags(config: &CliConfig) -> Flags {
         Flags::CONCATENATED
     };
 
-    // Like upstream, unsupported integrity checks aren't reported when they wouldn't be
-    // verified anyway.
+    // An unsupported check isn't worth a warning when checks are ignored anyway.
     if config.ignore_check {
         flags |= Flags::IGNORE_CHECK;
     } else {
@@ -781,8 +690,7 @@ fn build_decoder_flags(config: &CliConfig) -> Flags {
     flags
 }
 
-/// Returns the filter chain that a raw stream (no container framing) is decoded with: the
-/// default filter chain, or LZMA2 with the options of the preset like upstream.
+/// Returns the filter chain for decoding raw data: the default chain, or the preset's LZMA2.
 fn raw_decompression_filters(config: &CliConfig) -> Result<Vec<FilterConfig>> {
     if config.filters.is_empty() {
         raw_preset_filters(resolve_compression_level(config)?)
@@ -791,13 +699,11 @@ fn raw_decompression_filters(config: &CliConfig) -> Result<Vec<FilterConfig>> {
     }
 }
 
-/// Build the decompression options of a raw stream, which is decoded with the filter chain
-/// of [`raw_decompression_filters`].
+/// Builds the decompression options for raw data (see [`raw_decompression_filters`]).
 fn build_raw_decompression_options(config: &CliConfig) -> Result<DecompressionOptions> {
     let filters = raw_decompression_filters(config)?;
 
-    // Like upstream, input after the raw stream is corrupt data unless `--single-stream` is
-    // used, in which case it is ignored.
+    // Trailing input after the raw stream is corrupt data unless `--single-stream` ignores it.
     let options = DecompressionOptions::default()
         .with_mode(config.format)
         .with_flags(build_decoder_flags(config))
@@ -809,22 +715,20 @@ fn build_raw_decompression_options(config: &CliConfig) -> Result<DecompressionOp
     Ok(apply_memlimit(options, config))
 }
 
-/// The positions at which the decoder has read the Stream Headers of the Streams whose
-/// integrity check isn't supported, since the warnings about them were last passed on.
+/// Positions of Stream Headers with an unsupported check, not yet reported.
 type UnsupportedChecks = Mutex<Vec<StreamSummary>>;
 
 /// Takes the positions recorded in `unsupported_checks`.
 fn take_unsupported_checks(unsupported_checks: &UnsupportedChecks) -> Vec<StreamSummary> {
-    // The positions are only ever pushed and taken, so they are consistent after a panic.
+    // Only push and take happen under the lock, so the data is consistent after a panic.
     let mut positions = unsupported_checks
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
     std::mem::take(&mut *positions)
 }
 
-/// Passes the warnings about the Streams whose integrity check isn't supported recorded in
-/// `unsupported_checks` to `warnings` as warnings produced while the data is processed
-/// (see [`WarningSink::warn_while_processing`]), one per Stream like upstream.
+/// Emits one [`Warning::UnsupportedCheck`] per recorded Stream via
+/// [`WarningSink::warn_while_processing`].
 fn report_unsupported_checks(
     unsupported_checks: &UnsupportedChecks,
     warnings: &mut impl WarningSink,
@@ -834,14 +738,11 @@ fn report_unsupported_checks(
     }
 }
 
-/// Receives the progress of decompression for `report`, first passing the warnings about
-/// the Streams whose integrity check isn't supported that the decoder has reached to it (see
-/// [`report_unsupported_checks`]).
+/// Forwards decompression progress to `report`, flushing pending unsupported-check warnings
+/// first.
 ///
-/// The progress is recorded after each step of the decoder, before its output is written.
-/// So like upstream, which warns as soon as it reaches the Stream Header, the warning
-/// precedes the data that is written after it, and the data written before it has already
-/// reached the output.
+/// Progress is recorded after each decoder step but before its output is written, so each
+/// warning lands between the data before and after its Stream Header, as in XZ Utils.
 struct UnsupportedCheckReporter<'a, R> {
     report: &'a mut R,
     unsupported_checks: &'a UnsupportedChecks,
@@ -862,7 +763,7 @@ impl<R: WarningSink + ProgressSink> ProgressSink for UnsupportedCheckReporter<'_
     }
 }
 
-/// The warnings of decompression whose progress isn't tracked.
+/// Warning sink for decompression whose progress isn't tracked.
 struct Untracked<'a>(&'a mut dyn WarningSink);
 
 impl WarningSink for Untracked<'_> {
@@ -879,37 +780,20 @@ impl ProgressSink for Untracked<'_> {
     fn record(&mut self, _position: StreamSummary) {}
 }
 
-/// Decompresses XZ or LZMA data from an input reader to an output writer.
+/// Decompresses `input` into `output` in the format selected by `config`.
 ///
-/// Automatically detects the compression format (XZ or LZMA) and decompresses
-/// accordingly.
-///
-/// Like upstream `xz`, input that isn't in the selected format is copied to the output
-/// unchanged when decompressing to standard output with `--force` (`xz -dcf`, `xzcat -f`).
-///
-/// # Parameters
-///
-/// * `input` - Reader providing compressed XZ or LZMA data
-/// * `output` - Writer receiving decompressed data
-/// * `config` - CLI configuration specifying threads, memory limits, and verbosity
+/// With `--stdout --force` (`xz -dcf`, `xzcat -f`) input in an unknown format is copied
+/// through unchanged.
 ///
 /// # Returns
 ///
-/// Returns the non-fatal warnings on successful decompression: one per `.xz` Stream whose
-/// integrity check isn't supported and so isn't verified, unless `--ignore-check` is used.
-/// Like upstream, `--no-warn` doesn't hide them. If decompression fails, the warnings
-/// collected before the error are dropped; the command-line path ([`crate::run_cli`])
-/// reports them.
+/// One warning per `.xz` Stream whose check is unsupported (none with `--ignore-check`;
+/// `--no-warn` doesn't hide them). On failure these are dropped; [`crate::run_cli`] reports
+/// them.
 ///
 /// # Errors
 ///
-/// Returns an error in these cases:
-///
-/// - Invalid thread count (too large for [`u32`])
-/// - Corrupted or invalid input data
-/// - Memory limit exceeded during decompression
-/// - Decompression operation failure from the underlying XZ library
-/// - I/O errors during read or write operations
+/// Fails on corrupt or unsupported input, an exceeded memory limit, or an I/O error.
 pub fn decompress_file(
     input: impl io::Read,
     output: impl io::Write,
@@ -920,16 +804,12 @@ pub fn decompress_file(
     Ok(warnings)
 }
 
-/// Performs [`decompress_file`], passing the warnings to `warnings` as they are produced.
-///
-/// Like upstream, which warns about each Stream whose integrity check isn't supported as
-/// soon as it reaches it, these warnings precede the data decompressed after the Stream
-/// Header is reached, and they are passed even if decompression fails afterwards, e.g.
-/// because a later Stream is corrupt.
+/// Like [`decompress_file`], but passes warnings to `warnings` as soon as each Stream Header
+/// is reached, even if decompression fails later.
 ///
 /// # Errors
 ///
-/// Returns the errors of [`decompress_file`].
+/// The errors of [`decompress_file`].
 pub(crate) fn decompress_file_with_warnings(
     input: impl io::Read,
     output: impl io::Write,
@@ -942,19 +822,13 @@ pub(crate) fn decompress_file_with_warnings(
 /// Decompression of an input started by [`start_decompression`].
 pub(crate) struct StartedDecompression<R> {
     decompression: PreparedDecompression<R>,
-    /// The Streams whose integrity check isn't supported that the decoder has reported since
-    /// the warnings about them were last passed on.
+    /// Unsupported-check Streams not yet reported.
     unsupported_checks: Arc<UnsupportedChecks>,
 }
 
-/// Starts decompressing `input` without producing any output, like upstream `xz` detects
-/// the format and decodes the headers before it opens the output file.
-///
-/// So input that can't be decompressed (e.g. because it isn't in the selected format, its
-/// headers are corrupt, or it needs more memory than allowed) is reported as such before
-/// the output file is named and created, and an existing output file is left alone even
-/// with `--force`. The warnings about the Streams whose integrity check isn't supported that
-/// have been reached are passed to `warnings`, also if this fails.
+/// Detects the format and decodes the headers of `input` without producing output, so bad
+/// input (wrong format, corrupt headers, too much memory) is reported before an output file
+/// is created. Unsupported-check warnings reached so far go to `warnings`, even on failure.
 ///
 /// # Errors
 ///
@@ -968,8 +842,7 @@ pub(crate) fn start_decompression<R: io::Read>(
     let options = build_decompression_options(config, &unsupported_checks)?;
 
     let result = prepare_decompress(input, &options);
-    // Like upstream, these warnings come before the data is processed, so the progress
-    // indicator shows nothing before them.
+    // No data has been processed yet, so there are no progress statistics to show first.
     for _ in take_unsupported_checks(&unsupported_checks) {
         warnings.warn(Warning::UnsupportedCheck);
     }
@@ -983,13 +856,11 @@ pub(crate) fn start_decompression<R: io::Read>(
 }
 
 impl<R: io::Read> StartedDecompression<R> {
-    /// Finishes the decompression, writing the decompressed data to `output` and keeping the
-    /// progress of `report` up to date with the amount of data the decoder has processed and
-    /// produced (see [`PreparedDecompression::run_tracked`]).
+    /// Decompresses into `output`, reporting progress to `report` (see
+    /// [`PreparedDecompression::run_tracked`]).
     ///
-    /// The warnings about the Streams whose integrity check isn't supported are passed to
-    /// `report` before the data that is decompressed after their Stream Header has been
-    /// reached is written, and also if decompression fails.
+    /// Unsupported-check warnings are reported before the data following their Stream Header,
+    /// and also when decompression fails.
     ///
     /// # Errors
     ///
@@ -1012,12 +883,11 @@ impl<R: io::Read> StartedDecompression<R> {
     }
 }
 
-/// Builds the decompression options from the CLI configuration, counting the Streams whose
-/// integrity check isn't supported in `unsupported_checks`.
+/// Builds the decompression options, recording unsupported-check Streams in
+/// `unsupported_checks`.
 ///
-/// Like upstream, decompression stops soon after a signal has been caught (see
-/// [`crate::install_signal_handlers`]), also while the multi-threaded decoder waits for its
-/// worker threads and while nothing is written, like with `--test`.
+/// The decoder stops soon after a signal is caught (see [`crate::install_signal_handlers`]),
+/// even while waiting for worker threads or when nothing is written, as with `--test`.
 fn build_decompression_options(
     config: &CliConfig,
     unsupported_checks: &Arc<UnsupportedChecks>,
@@ -1026,9 +896,8 @@ fn build_decompression_options(
         return build_raw_decompression_options(config);
     }
 
-    // Upstream `xz` copies unrecognized input verbatim only with `--decompress --stdout
-    // --force`, which `xzcat` implies apart from `--force`. `--test` never passes input
-    // through, so that it reports such input as an error.
+    // Unknown input is copied through only with `-dcf` (`xzcat -f`); `--test` must report it
+    // as an error.
     let to_stdout = match config.mode {
         crate::config::OperationMode::Decompress => config.stdout,
         crate::config::OperationMode::Cat => true,
@@ -1063,13 +932,11 @@ fn build_decompression_options(
     )
 }
 
-/// Refuses `--list` with a file format other than `.xz`, like upstream `xz` does before
-/// listing any file.
+/// Checks that `--list` is used with `.xz` or auto-detection, before any file is listed.
 ///
 /// # Errors
 ///
-/// Returns [`Error::ListFormatUnsupported`] if `config` selects another format than `.xz` or
-/// automatic detection.
+/// [`Error::ListFormatUnsupported`] for any other format.
 pub(crate) fn check_list_format(config: &CliConfig) -> Result<()> {
     match config.format {
         xz_core::config::DecodeMode::Auto | xz_core::config::DecodeMode::Xz => Ok(()),
@@ -1079,7 +946,7 @@ pub(crate) fn check_list_format(config: &CliConfig) -> Result<()> {
     }
 }
 
-/// Converts an error of reading the information about a file for `--list`.
+/// Converts an error from reading `--list` information.
 fn list_error(err: CoreError) -> DiagnosticCause {
     match err {
         CoreError::Io(source) => DiagnosticCause::from(Error::SeekInput {
@@ -1089,13 +956,11 @@ fn list_error(err: CoreError) -> DiagnosticCause {
     }
 }
 
-/// Lists information about the XZ file `input_path` like `xz --list` does, as the only
-/// file listed.
+/// Lists `input_path` as `xz --list` would, as the only file.
 ///
 /// # Errors
 ///
-/// Returns an error if the format selected by `config` is not supported by `--list`, or if
-/// listing the file or writing to stdout fails (see [`list_file_with`]).
+/// Fails if `--list` doesn't support the format or listing fails (see [`list_file_with`]).
 pub fn list_file(input_path: &Path, config: &CliConfig) -> Result<()> {
     check_list_format(config)?;
     let mut lister = Lister::new(list_output(), config, Some(1));
@@ -1104,17 +969,12 @@ pub fn list_file(input_path: &Path, config: &CliConfig) -> Result<()> {
     lister.finish()
 }
 
-/// Lists information about the XZ file `input_path` with `lister`, which has been told to
-/// start listing it with [`Lister::start_file`].
+/// Lists `input_path` with `lister`, after [`Lister::start_file`] has been called for it.
 ///
 /// # Errors
 ///
-/// Returns an error if:
-///
-/// - The file cannot be opened or read
-/// - The file is not a valid XZ file
-/// - Memory limit is exceeded during analysis
-/// - Writing the output fails (e.g., broken pipe)
+/// Fails if the file can't be read or isn't valid `.xz`, the memory limit is exceeded, or
+/// writing the output fails.
 pub(crate) fn list_file_with<W: io::Write>(
     input_path: &Path,
     config: &CliConfig,
@@ -1122,7 +982,7 @@ pub(crate) fn list_file_with<W: io::Write>(
 ) -> Result<()> {
     let mut file = crate::io::open_input_file(input_path, config)?;
 
-    // Like upstream, files too small to be valid are refused before anything is decoded.
+    // Reject files too small to be valid before decoding anything.
     let file_size = file
         .metadata()
         .map_err(|source| {
@@ -1158,8 +1018,7 @@ mod tests {
     use crate::error::{Diagnostic, Error};
     use crate::io::SeekError;
 
-    /// Like upstream, failing to write the output to stdout is a write error about `(stdout)`,
-    /// unless seeking over a hole of sparse output has failed, which is reported as such.
+    /// Write errors are about `(stdout)`, and a failed sparse seek is reported as such.
     #[test]
     fn stdout_write_errors_are_about_stdout() {
         let source = || std::io::Error::other("Input/output error");
@@ -1179,10 +1038,8 @@ mod tests {
         }
     }
 
-    /// Like upstream, one thread (`-T1`, `-T+1`) makes the soft limit of decompression the
-    /// lowest one so that `.xz` input is decoded in the calling thread, while more threads
-    /// use `--memlimit-mt-decompress` capped to `--memlimit-decompress`. The hard limit is
-    /// the same either way.
+    /// One thread gives the minimum soft limit; more threads use `--memlimit-mt-decompress`
+    /// capped to `--memlimit-decompress`. The hard limit is the same either way.
     #[test]
     fn decompression_memlimits_depend_on_threads() {
         const MIB: u64 = 1 << 20;
@@ -1229,8 +1086,7 @@ mod tests {
         }
     }
 
-    /// The adjustments to the memory usage limit are reported with the messages of upstream,
-    /// which round the sizes up to mebibytes.
+    /// Memory limit adjustment messages match xz, with sizes rounded up to MiB.
     #[test]
     fn memlimit_adjustment_messages_round_up_to_mib() {
         const MIB: u64 = 1 << 20;
