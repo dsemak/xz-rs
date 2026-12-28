@@ -1,4 +1,4 @@
-//! Synchronous XZ compression and decompression pipeline.
+//! Synchronous compression and decompression.
 
 use std::io::{Chain, Cursor, Read, Write};
 
@@ -10,29 +10,16 @@ use crate::options::{CompressionOptions, DecompressionOptions};
 use super::decode::{passthrough_sync, DecoderSession, DecompressionProbe, ReadMode, RunAction};
 use super::encode::{EncodeAction, EncoderSession};
 
-/// Compresses data from a reader into a writer using the provided options.
-///
-/// # Parameters
-///
-/// * `reader` - Input source implementing [`Read`] trait
-/// * `writer` - Output destination implementing [`Write`] trait
-/// * `options` - Compression configuration options [`CompressionOptions`]
+/// Compresses `reader` into `writer`.
 ///
 /// # Returns
 ///
-/// Returns a [`StreamSummary`] containing statistics about bytes read and written,
-/// or an error if compression fails.
+/// The number of bytes read and written.
 ///
 /// # Errors
 ///
-/// This function will return an error if:
-///
-/// - The encoder cannot be built from the provided options
-/// - I/O operations on reader or writer fail
-/// - Invalid compression parameters are specified
-/// - Threading limits are exceeded
-/// - The abort check set with [`CompressionOptions::with_abort_check`] asks to stop, in which
-///   case [`crate::Error::Aborted`] is returned
+/// Returns an error if the options are invalid, I/O fails or the abort check asks to stop
+/// ([`crate::Error::Aborted`]).
 pub fn compress<R, W>(reader: R, writer: W, options: &CompressionOptions) -> Result<StreamSummary>
 where
     R: Read,
@@ -41,40 +28,31 @@ where
     prepare_compress(reader, options)?.run(writer)
 }
 
-/// Receives the progress of [`PreparedCompression::run_tracked`] or
-/// [`PreparedDecompression::run_tracked`] while it runs.
+/// Receives progress from [`PreparedCompression::run_tracked`] and
+/// [`PreparedDecompression::run_tracked`].
 ///
-/// [`StreamSummary`] implements this by keeping the latest position.
+/// [`StreamSummary`] implements it by keeping the latest position.
 pub trait ProgressSink {
-    /// Records that the coder has processed the input and produced the output of `position`.
-    ///
-    /// This is called whenever they change, also right before an error is returned, so that
-    /// the latest position is the one at which processing has stopped.
+    /// Records the input processed and output produced so far. Called on every change,
+    /// including right before an error, so the last position is where processing stopped.
     fn record(&mut self, position: StreamSummary);
 
-    /// Called after each step of the coder after which processing continues, once the output
-    /// of the step has been written, like where upstream `xz` updates its progress indicator.
+    /// Called after each coder step that processing continues from, once its output is
+    /// written; this is where `xz` updates its progress indicator.
     ///
-    /// It isn't called after the last step, nor after a step that fails, nor when compressing
-    /// after a step in which the encoder only asks for more input, as that doesn't advance
-    /// it. When decompression copies the input unchanged (see
-    /// [`UnknownInputPolicy::Passthrough`](crate::UnknownInputPolicy::Passthrough)), it is
-    /// instead called after each chunk that has been written, including the last one.
-    /// Does nothing by default.
+    /// Not called after the last or a failed step, nor after an encoder step that only asks
+    /// for input. In passthrough
+    /// ([`UnknownInputPolicy::Passthrough`](crate::UnknownInputPolicy::Passthrough)) it is
+    /// called after every written chunk, including the last. Does nothing by default.
     fn step(&mut self) {}
 
-    /// Called once processing has failed, right after the position at which it has stopped
-    /// has been recorded, with the coder, whose position can still be queried until it is
-    /// dropped.
+    /// Called with the coder once processing has failed, after the final position is
+    /// recorded.
     ///
-    /// Like upstream `xz`, which calls `lzma_get_progress()` each time it shows the progress
-    /// of processing that has failed, this lets the progress be shown as it is then: the
-    /// threads of the multi-threaded coders go on with the work they have been given after
-    /// the coder has stopped, e.g. when a signal has aborted reading the input.
-    ///
-    /// It isn't called when decompression copies the input unchanged (see
-    /// [`UnknownInputPolicy::Passthrough`](crate::UnknownInputPolicy::Passthrough)), nor
-    /// when processing succeeds. Drops the coder by default.
+    /// The threads of a multi-threaded coder keep working after a failure (e.g. an
+    /// interrupted read), so the coder's position can still be queried for an up-to-date
+    /// progress display until it is dropped. Not called on success or in passthrough. Drops
+    /// the coder by default.
     fn failed(&mut self, _coder: Box<dyn FailedCoder>) {}
 }
 
@@ -84,12 +62,9 @@ impl ProgressSink for StreamSummary {
     }
 }
 
-/// The coder of [`PreparedCompression::run_tracked`] or
-/// [`PreparedDecompression::run_tracked`] once processing has failed (see
-/// [`ProgressSink::failed`]).
+/// A coder whose processing has failed (see [`ProgressSink::failed`]).
 pub trait FailedCoder {
-    /// Returns the input the coder has processed and the output it has produced so far,
-    /// like the positions passed to [`ProgressSink::record`].
+    /// Returns the current position, like those passed to [`ProgressSink::record`].
     fn position(&mut self) -> StreamSummary;
 }
 
@@ -105,26 +80,22 @@ impl FailedCoder for DecoderSession {
     }
 }
 
-/// Compression of the data of a reader whose encoder has been created, before its output is
-/// written anywhere.
-///
-/// Created by [`prepare_compress`].
+/// Compression with the encoder created but nothing written yet. Created by
+/// [`prepare_compress`].
 pub struct PreparedCompression<R> {
     reader: R,
     session: EncoderSession,
 }
 
-/// Creates the encoder for compressing the data of `reader` with `options`, without reading
-/// or writing anything.
+/// Creates the encoder without reading or writing anything, so the caller can open the
+/// output only once compression can start, as `xz` does.
 ///
-/// Like upstream `xz` does before it opens the output file, this checks that compression
-/// can start at all, so that a caller can open the output only then. [`compress`] is the
-/// same as calling [`PreparedCompression::run`] on the result.
+/// [`compress`] is this followed by [`PreparedCompression::run`].
 ///
 /// # Errors
 ///
-/// Returns the errors of [`compress`] that occur before any data is compressed, e.g. if the
-/// encoder cannot be built from `options`.
+/// Returns the errors of [`compress`] that occur before any data is compressed, e.g. for
+/// invalid options.
 pub fn prepare_compress<R: Read>(
     reader: R,
     options: &CompressionOptions,
@@ -136,7 +107,7 @@ pub fn prepare_compress<R: Read>(
 }
 
 impl<R: Read> PreparedCompression<R> {
-    /// Compresses the data of the reader into `writer`, like [`compress`].
+    /// Compresses the reader into `writer`.
     ///
     /// # Errors
     ///
@@ -145,20 +116,13 @@ impl<R: Read> PreparedCompression<R> {
         self.run_tracked(writer, &mut StreamSummary::default())
     }
 
-    /// Compresses the data of the reader into `writer` like [`Self::run`], keeping
-    /// `progress` up to date with the number of bytes the encoder has processed and the
-    /// number of bytes it has produced (those written to `writer` so far and those it holds
-    /// that haven't been written yet), also when compression fails (see [`ProgressSink`]).
+    /// Like [`Self::run`], reporting progress to `progress` (see [`ProgressSink`]).
     ///
-    /// Like upstream `xz`, the output is written to `writer` in chunks as large as the output
-    /// buffer (see [`CompressionOptions::with_output_buffer_size`]), except when the encoder
-    /// is flushed and at the end of the stream. Like the progress indicator of upstream `xz`,
-    /// which is based on `lzma_get_progress()`, this counts the output held in the output
-    /// buffer and the input and output of the threads of the multi-threaded encoder, so that
-    /// it can differ from the returned summary, which counts the bytes consumed and written,
-    /// until compression has finished. So if writing fails, the output that couldn't be
-    /// written counts as produced. If compression fails, the encoder is handed to
-    /// [`ProgressSink::failed`].
+    /// Output is written in chunks of the output buffer size, except when flushing and at
+    /// the end. Progress counts the input processed and the output produced, including
+    /// buffered output and work inside the encoder threads, so it can differ from the
+    /// returned summary until the end; output that failed to be written counts as produced.
+    /// On failure the encoder is handed to [`ProgressSink::failed`].
     ///
     /// # Errors
     ///
@@ -176,13 +140,12 @@ impl<R: Read> PreparedCompression<R> {
     }
 }
 
-/// Drives `session` over the input of `reader` until the end of the stream, writing the
-/// compressed output to `writer` and keeping `progress` up to date with the progress of
-/// `session` (see [`EncoderSession::progress`] and [`ProgressSink`]).
+/// Runs `session` over `reader` to the end of the stream, writing to `writer` and reporting
+/// progress.
 ///
 /// # Errors
 ///
-/// Returns the encoder errors and the I/O errors of `reader` and `writer`.
+/// Returns encoder errors and I/O errors.
 fn compress_stream<R, W, P>(
     session: &mut EncoderSession,
     reader: &mut R,
@@ -228,30 +191,16 @@ where
     }
 }
 
-/// Decompresses data from a reader into a writer using the provided options.
-///
-/// # Parameters
-///
-/// * `reader` - Input source implementing [`Read`] trait
-/// * `writer` - Output destination implementing [`Write`] trait
-/// * `options` - Decompression configuration options [`DecompressionOptions`]
+/// Decompresses `reader` into `writer`.
 ///
 /// # Returns
 ///
-/// Returns a [`StreamSummary`] containing statistics about bytes read and written,
-/// or an error if decompression fails.
+/// The byte counts and whether the input was decoded or passed through.
 ///
 /// # Errors
 ///
-/// This function will return an error if:
-///
-/// - The decoder cannot be built from the provided options
-/// - I/O operations on reader or writer fail
-/// - The compressed data is corrupted or invalid
-/// - Memory limits are exceeded during decompression
-/// - Threading is requested for unsupported decode modes
-/// - The abort check set with [`DecompressionOptions::with_abort_check`] asks to stop, in
-///   which case [`crate::Error::Aborted`] is returned
+/// Returns an error if the options are invalid, the input is corrupt, a memory limit is
+/// exceeded, I/O fails or the abort check asks to stop ([`crate::Error::Aborted`]).
 pub fn decompress<R, W>(
     reader: R,
     writer: W,
@@ -264,9 +213,7 @@ where
     prepare_decompress(reader, options)?.run(writer)
 }
 
-/// Decompression of the data of a reader whose format has been detected and whose headers
-/// have been decoded, before any output is written anywhere.
-///
+/// Decompression with the format detected and the headers decoded but nothing written yet.
 /// Created by [`prepare_decompress`].
 pub struct PreparedDecompression<R> {
     options: DecompressionOptions,
@@ -277,20 +224,17 @@ pub struct PreparedDecompression<R> {
     session: Option<DecoderSession>,
 }
 
-/// Starts decompressing the data of `reader` with `options` without producing any output,
-/// like upstream `xz` does before it opens the output file.
+/// Detects the format, creates the decoder and decodes the leading headers without writing
+/// output, so the caller can open the output only once decompression has started, as `xz`
+/// does.
 ///
-/// This detects the format of the input, creates the decoder and decodes the headers at the
-/// start of the input (see [`DecompressionOptions::with_unsupported_check_handler`] for the
-/// Streams whose integrity check isn't supported), so that a caller can open the output only
-/// once decompression has started successfully. [`decompress`] is the same as calling
-/// [`PreparedDecompression::run`] on the result.
+/// Unsupported integrity checks found in the headers are already reported. [`decompress`]
+/// is this followed by [`PreparedDecompression::run`].
 ///
 /// # Errors
 ///
-/// Returns the errors of [`decompress`] that occur before any output is produced, e.g. if
-/// the input isn't in a format accepted by the decode mode, its headers are corrupt, or its
-/// first Block needs more memory than allowed.
+/// Returns the errors of [`decompress`] that occur before any output, e.g. an unaccepted
+/// format, corrupt headers or a first Block that needs too much memory.
 pub fn prepare_decompress<R: Read>(
     mut reader: R,
     options: &DecompressionOptions,
@@ -317,7 +261,7 @@ pub fn prepare_decompress<R: Read>(
 }
 
 impl<R: Read> PreparedDecompression<R> {
-    /// Decompresses the data of the reader into `writer`, like [`decompress`].
+    /// Decompresses the reader into `writer`.
     ///
     /// # Errors
     ///
@@ -326,18 +270,12 @@ impl<R: Read> PreparedDecompression<R> {
         self.run_tracked(writer, &mut StreamSummary::default())
     }
 
-    /// Decompresses the data of the reader into `writer` like [`Self::run`], keeping
-    /// `progress` up to date with the number of bytes the decoder has processed (including
-    /// the headers decoded by [`prepare_decompress`]) and the number of bytes it has
-    /// produced (those written to `writer` so far and those it holds that haven't been
-    /// returned yet), also when decompression fails (see [`ProgressSink`]). If writing
-    /// fails, the output that couldn't be written counts as produced too. Input passed
-    /// through unchanged counts as processed once it has been written, which is a step.
+    /// Like [`Self::run`], reporting progress to `progress` (see [`ProgressSink`]).
     ///
-    /// Like the progress indicator of upstream `xz`, which is based on
-    /// `lzma_get_progress()`, this counts the input and output of the threads of the
-    /// multi-threaded decoder, so that it can differ from the returned outcome, which counts
-    /// the bytes consumed and written, e.g. once decoding has failed. If decoding fails, the
+    /// Progress counts the input processed (including the headers decoded by
+    /// [`prepare_decompress`]) and the output produced, including buffered output, output
+    /// that failed to be written and work inside the decoder threads, so it can differ from
+    /// the returned outcome. Passed-through input counts once written. On failure the
     /// decoder is handed to [`ProgressSink::failed`].
     ///
     /// # Errors
@@ -370,12 +308,12 @@ impl<R: Read> PreparedDecompression<R> {
     }
 }
 
-/// Fills the input buffer of `session` from `reader` like upstream `xz` does with its first
-/// read, which it decodes the headers from.
+/// Fills the input buffer of `session` with the first read, which the headers are decoded
+/// from.
 ///
 /// # Errors
 ///
-/// Returns the I/O errors of `reader` and the errors of creating the decoder.
+/// Returns read errors and errors of creating the decoder.
 fn read_first_chunk<R: Read>(
     session: &mut DecoderSession,
     reader: &mut FillingReader<R>,
@@ -386,17 +324,15 @@ fn read_first_chunk<R: Read>(
     session.commit_read(options, ReadMode::Replace, filled)
 }
 
-/// Drives `session` over the input of `reader` until the end of the decoded data, writing
-/// the decoded output to `writer` and keeping `progress` up to date with the progress of
-/// `session` (see [`DecoderSession::progress`] and [`ProgressSink`]).
+/// Runs `session` over `reader` to the end of the data, writing to `writer` and reporting
+/// progress.
 ///
-/// Like upstream `xz`, each read fills the input buffer of `session` unless the input ends
-/// first, and the output is written in chunks that fill the output buffer of `session`,
-/// except for the last one and the one before an error (see [`DecoderSession::run`]).
+/// Reads fill the input buffer and writes fill the output buffer, except at the end and
+/// before an error, so the I/O pattern matches `xz`.
 ///
 /// # Errors
 ///
-/// Returns the decoder errors and the I/O errors of `reader` and `writer`.
+/// Returns decoder errors and I/O errors.
 pub(super) fn decompress_stream<R, W, P>(
     session: &mut DecoderSession,
     reader: &mut FillingReader<R>,
@@ -495,7 +431,7 @@ mod tests {
         let mut compressed = Vec::new();
         let options = CompressionOptions::default();
         let compression_summary = compress(EMPTY_SAMPLE, &mut compressed, &options).unwrap();
-        assert!(compression_summary.bytes_written > 0); // XZ header is always present
+        assert!(compression_summary.bytes_written > 0);
 
         let mut decompressed = Vec::new();
         let options = DecompressionOptions::default();
@@ -548,7 +484,7 @@ mod tests {
         }
     }
 
-    /// Test different integrity checks
+    /// Test round trips with each integrity check.
     #[test]
     fn sync_integrity_checks() {
         let checks = [
@@ -570,13 +506,13 @@ mod tests {
         }
     }
 
-    /// Test different buffer sizes
+    /// Test round trips with various buffer sizes.
     #[test]
     fn sync_buffer_sizes() {
         let buffer_sizes = [
-            NonZeroUsize::new(1024).unwrap(),  // Small buffers
-            NonZeroUsize::new(8192).unwrap(),  // Medium buffers
-            NonZeroUsize::new(65536).unwrap(), // Large buffers
+            NonZeroUsize::new(1024).unwrap(),
+            NonZeroUsize::new(8192).unwrap(),
+            NonZeroUsize::new(65536).unwrap(),
         ];
 
         for size in buffer_sizes {
@@ -601,10 +537,9 @@ mod tests {
         }
     }
 
-    /// Test threading configurations
+    /// Test round trips with automatic and single threads.
     #[test]
     fn sync_threading_options() {
-        // Only test single-threaded mode to avoid threading issues
         let thread_configs = [Threading::Auto, Threading::Exact(1)];
 
         for threads in thread_configs {
@@ -613,7 +548,6 @@ mod tests {
             let compression_summary = compress(SAMPLE, &mut compressed, &options).unwrap();
             assert!(compression_summary.bytes_written > 0);
 
-            // For decompression, only use single-threaded mode to avoid threading issues
             let decompression_options =
                 DecompressionOptions::default().with_threads(Threading::Exact(1));
             let mut decompressed = Vec::new();
@@ -627,7 +561,7 @@ mod tests {
         }
     }
 
-    /// Test memory limits for decompression
+    /// Test decompression within a generous memory limit.
     #[test]
     fn sync_memory_limits() {
         let mut compressed = Vec::new();
@@ -635,7 +569,6 @@ mod tests {
         let compression_summary = compress(SAMPLE, &mut compressed, &options).unwrap();
         assert!(compression_summary.bytes_written > 0);
 
-        // Test with generous memory limit
         let options = DecompressionOptions::default()
             .with_memlimit(NonZeroU64::new(128 * 1024 * 1024).unwrap());
         let mut decompressed = Vec::new();
@@ -643,7 +576,7 @@ mod tests {
         assert!(decompressed == SAMPLE);
     }
 
-    /// Test decode modes
+    /// Test the decode modes.
     #[test]
     fn sync_decode_modes() {
         let modes = [DecodeMode::Auto, DecodeMode::Xz];
@@ -661,7 +594,7 @@ mod tests {
         }
     }
 
-    /// Test with timeout configuration
+    /// Test a round trip with a timeout set.
     #[test]
     fn sync_with_timeout() {
         let timeout = Duration::from_millis(1000);
@@ -734,8 +667,8 @@ mod tests {
         assert!(compressed.is_empty());
     }
 
-    /// Test that the abort check stops the multithreaded encoder with the next timeout while
-    /// it waits for a worker thread to compress a block, instead of once the block is done.
+    /// Test that the abort check stops the multi-threaded encoder at the next timeout while
+    /// it waits for a worker thread, not once the block is done.
     #[test]
     fn sync_abort_check_stops_mt_encoder_waiting_for_block() {
         /// Reader that records when it has reached the end of the input.
@@ -758,9 +691,8 @@ mod tests {
         let eof = Arc::new(AtomicBool::new(false));
         let checks_after_eof = AtomicUsize::new(0);
         let check_eof = Arc::clone(&eof);
-        // All of the input fits in one block. Stop once the encoder has been advanced once
-        // after the end of the input, which waits for the worker thread of the multi-threaded
-        // encoder, forced with one thread.
+        // The input fits in one block. Stop on the first encoder call after the end of
+        // input, which waits for the (forced, single) worker thread.
         let options = CompressionOptions::default()
             .with_threads(Threading::Exact(1))
             .with_force_mt(true)
@@ -809,17 +741,15 @@ mod tests {
         assert!(decompressed.is_empty());
     }
 
-    /// Test that the abort check stops the multithreaded decoder while it waits for its worker
-    /// thread to decode a block, when a call without progress is retried, instead of once
-    /// the decoder has produced output.
+    /// Test that the abort check stops the multi-threaded decoder while it waits for its
+    /// worker thread, on a retried call without progress, before any output.
     #[test]
     fn sync_abort_check_stops_mt_decoder_waiting_for_block() {
-        // The block compresses to less than the input buffer and than the chunks that the
-        // worker thread decodes at once, so all of it is passed to the worker thread right
-        // away, and the decoder has no output until the worker has decoded all of it. Only the
-        // multithreaded encoder stores the sizes in the Block Header, without which the
-        // decoder would decode the block itself instead of in a worker thread. The test
-        // assumes that decoding the block takes far longer than the 1 ms timeout.
+        // The compressed block is smaller than the input buffer and the worker's decoding
+        // chunk, so the worker gets all of it at once and there is no output until it is
+        // done. Only the multi-threaded encoder stores sizes in the Block Header, which the
+        // decoder needs to use a worker thread. Decoding must take far longer than the 1 ms
+        // timeout.
         let data = vec![0; 64 * 1024 * 1024];
         let options = CompressionOptions::default()
             .with_level(Compression::Level1)
@@ -957,9 +887,8 @@ mod tests {
         }
     }
 
-    /// Test that the output that the encoder has produced before failing is written before
-    /// the error is returned, like upstream `xz -T2 --arm=start=2 --lzma2` writes the Stream
-    /// Header.
+    /// Test that output produced before an encoder failure is written before the error is
+    /// returned (the Stream Header, as with `xz -T2 --arm=start=2 --lzma2`).
     #[test]
     fn sync_encoder_error_writes_output_before_it() {
         let filters =
@@ -981,9 +910,8 @@ mod tests {
         assert!(compressed.starts_with(&crate::XZ_STREAM_HEADER_MAGIC));
     }
 
-    /// Test that failing to change to the filter chain of the next Block is reported with
-    /// the number of the chain, without writing the output collected since the output buffer
-    /// was last written, like upstream `xz` exits right away then.
+    /// Test that a failed filter chain change is reported with the chain number, without
+    /// writing the output collected since the last write.
     #[test]
     fn sync_failed_filter_chain_change_is_reported_with_chain() {
         let chain = |filters: &str| {
@@ -1190,7 +1118,7 @@ mod tests {
         }
     }
 
-    /// Test with block size configuration
+    /// Test a round trip with a Block size set.
     #[test]
     fn sync_with_block_size() {
         let block_size = NonZeroU64::new(64 * 1024).unwrap();
@@ -1205,17 +1133,16 @@ mod tests {
         assert!(decompressed == SAMPLE);
     }
 
-    /// Test streaming with small chunks
+    /// Test round trips with small reads.
     #[test]
     fn sync_streaming_small_chunks() {
-        // Read 4 bytes at a time
         let reader = SlowReader::new(SAMPLE, 4);
         let mut compressed = Vec::new();
         let options = CompressionOptions::default();
         let compression_summary = compress(reader, &mut compressed, &options).unwrap();
         assert!(compression_summary.bytes_written > 0);
 
-        let reader = SlowReader::new(&compressed, 8); // Read 8 bytes at a time
+        let reader = SlowReader::new(&compressed, 8);
         let mut decompressed = Vec::new();
         let options = DecompressionOptions::default();
         let _ = decompress(reader, &mut decompressed, &options).unwrap();
@@ -1237,9 +1164,8 @@ mod tests {
         }
     }
 
-    /// Test that, like upstream, the output is written in chunks that fill the output buffer
-    /// except for the last one, however the reads of the input are split, also across
-    /// concatenated Streams.
+    /// Test that output is written in full output-buffer chunks except the last, however the
+    /// reads are split, also across concatenated Streams.
     #[test]
     fn sync_decompression_writes_full_output_buffers() {
         const BUFFER_SIZE: usize = 4096;
@@ -1273,9 +1199,8 @@ mod tests {
         }
     }
 
-    /// Test that, like upstream, input passed through unchanged is written in chunks that
-    /// fill the I/O buffer except for the last one, starting with the bytes read to detect
-    /// its format, however the reads of the input are split.
+    /// Test that passed-through input is written in full I/O-buffer chunks except the last,
+    /// starting with the probed bytes, however the reads are split.
     #[test]
     fn sync_passthrough_writes_full_io_buffers() {
         let input = pseudo_random_text(20_000);
@@ -1288,7 +1213,7 @@ mod tests {
         assert_eq!(writes.0, [8192, 8192, 20_000 - 2 * 8192]);
     }
 
-    /// Test summary statistics accuracy
+    /// Test that the summaries count the bytes correctly.
     #[test]
     fn sync_summary_statistics() {
         let mut compressed = Vec::new();
@@ -1308,7 +1233,7 @@ mod tests {
         assert_eq!(decompression_summary.bytes_written, SAMPLE.len() as u64);
     }
 
-    /// Test with very small buffers to stress internal buffering
+    /// Test round trips with very small buffers.
     #[test]
     fn sync_tiny_buffers() {
         let tiny_size = NonZeroUsize::new(16).unwrap();
@@ -1333,7 +1258,7 @@ mod tests {
         assert!(decompressed == SAMPLE);
     }
 
-    /// Test multiple consecutive operations
+    /// Test several consecutive operations.
     #[test]
     fn sync_multiple_operations() {
         for _ in 0..5 {
@@ -1352,31 +1277,28 @@ mod tests {
     /// Test that a thread count larger than the number of processors is used, not rejected.
     #[test]
     fn sync_large_thread_count_is_used() {
-        // Like upstream, an explicit thread count isn't limited by the number of processors;
-        // the encoder starts worker threads only for the Blocks that it compresses.
+        // The encoder starts worker threads only for the Blocks it compresses, so this is
+        // cheap.
         let options = CompressionOptions::default().with_threads(Threading::Exact(1000));
         let mut compressed = Vec::new();
         let compression_summary = compress(SAMPLE, &mut compressed, &options).unwrap();
         assert!(compression_summary.bytes_written > 0);
 
-        // The produced stream must still be decodable.
         let mut decompressed = Vec::new();
         let options = DecompressionOptions::default();
         let _ = decompress(compressed.as_slice(), &mut decompressed, &options).unwrap();
         assert!(decompressed == SAMPLE);
     }
 
-    /// Test error handling - corrupted data
+    /// Test that corrupt input fails with a backend error.
     #[test]
     fn sync_error_corrupted_data() {
-        // Create some invalid compressed data
         let corrupted_data = b"This is not valid XZ data";
         let mut decompressed = Vec::new();
 
         let options = DecompressionOptions::default();
         let result = decompress(corrupted_data.as_slice(), &mut decompressed, &options);
 
-        // Should fail with a backend error
         assert!(result.is_err());
         matches!(result.unwrap_err(), crate::error::Error::Backend(_));
     }
@@ -1394,21 +1316,18 @@ mod tests {
         ));
     }
 
-    /// Test error handling - memory limit exceeded
+    /// Test that exceeding the memory limit fails decompression.
     #[test]
     fn sync_error_memory_limit() {
-        // Compress some data first
         let mut compressed = Vec::new();
         let options = CompressionOptions::default();
         let _ = compress(LARGE_SAMPLE, &mut compressed, &options).unwrap();
 
-        // Try to decompress with a very restrictive memory limit
         let options = DecompressionOptions::default().with_memlimit(NonZeroU64::new(1024).unwrap());
         let mut decompressed = Vec::new();
 
         let result = decompress(compressed.as_slice(), &mut decompressed, &options);
 
-        // Should fail due to memory limit
         assert!(
             matches!(
                 result,
@@ -1418,15 +1337,13 @@ mod tests {
         );
     }
 
-    /// Test error handling - threading with unsupported mode
+    /// Test that threads are rejected in LZMA mode.
     #[test]
     fn sync_error_threading_unsupported_mode() {
-        // Compress some data first
         let mut compressed = Vec::new();
         let options = CompressionOptions::default();
         let _ = compress(SAMPLE, &mut compressed, &options).unwrap();
 
-        // Try to use threading with LZMA mode (which doesn't support it)
         let options = DecompressionOptions::default()
             .with_mode(DecodeMode::Lzma)
             .with_threads(Threading::Exact(2));
@@ -1434,7 +1351,6 @@ mod tests {
 
         let result = decompress(compressed.as_slice(), &mut decompressed, &options);
 
-        // Should fail with ThreadingUnsupported error
         assert!(result.is_err());
         if let Err(crate::error::Error::ThreadingUnsupported { requested, mode }) = result {
             assert_eq!(requested, 2);
@@ -1444,10 +1360,9 @@ mod tests {
         }
     }
 
-    /// Test error handling - I/O errors during reading
+    /// Test that a read error fails compression.
     #[test]
     fn sync_error_io_failure() {
-        // Fail after 10 bytes
         let failing_reader = FailingReader::new(10);
         let mut compressed = Vec::new();
         let options = CompressionOptions::default();
@@ -1457,10 +1372,9 @@ mod tests {
         assert!(matches!(result, Err(Error::Read(_))), "{result:?}");
     }
 
-    /// Test error handling - I/O errors during writing
+    /// Test that a write error fails compression.
     #[test]
     fn sync_error_write_failure() {
-        // Fail after 5 bytes
         let failing_writer = FailingWriter::new(5);
         let options = CompressionOptions::default();
         let result = compress(SAMPLE, failing_writer, &options);
@@ -1468,7 +1382,7 @@ mod tests {
         assert!(matches!(result, Err(Error::Write(_))), "{result:?}");
     }
 
-    /// Test error handling - very small buffer sizes
+    /// Test that tiny buffers still work.
     #[test]
     fn sync_error_small_buffer_sizes() {
         let small_size = NonZeroUsize::new(64).unwrap();
@@ -1479,11 +1393,10 @@ mod tests {
         let mut compressed = Vec::new();
         let result = compress(SAMPLE, &mut compressed, &options);
 
-        // Should work fine with small buffer sizes
         assert!(result.is_ok());
     }
 
-    /// Test with cursor-based I/O
+    /// Test a round trip through cursors.
     #[test]
     fn sync_cursor_io() {
         let mut input_cursor = Cursor::new(SAMPLE);
@@ -1599,14 +1512,12 @@ mod tests {
         assert_eq!(output, SAMPLE);
     }
 
-    /// Test that under the `Decode` policy, the `.lzma` decoder accepts the headers that the
-    /// format check rejects, and reports the input that it doesn't recognize as it reads it,
-    /// like upstream `lzmadec`.
+    /// Test that under the `Decode` policy, the `.lzma` decoder accepts headers the format
+    /// check rejects and reports unrecognized input as it reads it, as `lzmadec` does.
     #[test]
     fn sync_lzma_decode_policy_leaves_header_to_decoder() {
         let mut lzma = compress_sample(EncodeFormat::Lzma);
-        // Like upstream `xz`, the format check accepts only dictionary sizes of the form
-        // 2^n or 2^n + 2^(n-1).
+        // The format check accepts only dictionary sizes 2^n or 2^n + 2^(n-1).
         lzma[1..5].copy_from_slice(&0x13000_u32.to_le_bytes());
         let options = sample_decompression_options(DecodeMode::Lzma);
         let result = decompress(lzma.as_slice(), &mut Vec::new(), &options);
@@ -1697,7 +1608,7 @@ mod tests {
         concatenated.extend_from_slice(&compressed_a);
         concatenated.extend_from_slice(&compressed_b);
 
-        // Without CONCATENATED we stop after the first stream.
+        // Without `CONCATENATED` decoding stops after the first stream.
         let mut decompressed_single = Vec::new();
         let single_opts = DecompressionOptions::default().with_flags(Flags::empty());
         let _ = match decompress(
@@ -1710,7 +1621,7 @@ mod tests {
         };
         assert_eq!(decompressed_single, SAMPLE);
 
-        // By default we decode both streams.
+        // By default both streams are decoded.
         let mut decompressed_all = Vec::new();
         let concat_opts = DecompressionOptions::default();
         let _ = match decompress(concatenated.as_slice(), &mut decompressed_all, &concat_opts) {
@@ -1746,9 +1657,8 @@ mod tests {
         }
     }
 
-    /// Test that, like upstream `xz`, input after a `.lzma` or raw stream is corrupt data by
-    /// default and is ignored without `CONCATENATED`, whatever the size of the reads, as
-    /// these formats can't be concatenated.
+    /// Test that input after a `.lzma` or raw stream is corrupt data by default and ignored
+    /// without `CONCATENATED`, whatever the size of the reads.
     #[test]
     fn sync_lzma_and_raw_streams_reject_trailing_input() {
         for (mode, format) in [
@@ -1795,10 +1705,9 @@ mod tests {
         }
     }
 
-    /// Test that, like upstream `xz`, the output decoded before an error is written also
-    /// when the decoder detects the error in the same step, whatever the size of the reads:
-    /// a Stream followed by a Stream with a corrupt Stream Header, and a `.lzma` or raw
-    /// stream followed by more input.
+    /// Test that output decoded before an error is written even when the error comes in the
+    /// same step, whatever the size of the reads: a Stream followed by one with a corrupt
+    /// Stream Header, and a `.lzma` or raw stream followed by more input.
     #[test]
     fn sync_output_before_error_is_written() {
         let xz = compress_sample(EncodeFormat::Xz);
@@ -1913,10 +1822,9 @@ mod tests {
         }
     }
 
-    /// Test that the unsupported integrity check of a Stream is reported with the input
-    /// consumed up to the end of its Stream Header and the output produced before it, like
-    /// the progress indicator of upstream `xz` shows them before the warning, whatever the
-    /// size of the reads and also with the multithreaded decoder.
+    /// Test that an unsupported integrity check is reported with the input consumed up to
+    /// the end of its Stream Header and the output produced before it, whatever the size of
+    /// the reads and also with the multi-threaded decoder.
     #[test]
     fn sync_reports_position_of_unsupported_check() {
         let input = [CRC32_CHECK_XZ, UNSUPPORTED_CHECK_XZ, UNSUPPORTED_CHECK_XZ].concat();
@@ -2028,14 +1936,12 @@ mod tests {
         );
     }
 
-    /// Test that, like `lzma_get_progress()` in upstream `xz`, the progress after writing has
-    /// failed counts the output that the coder has produced but couldn't be written, together
-    /// with the input processed to produce it.
+    /// Test that progress after a failed write counts the output that couldn't be written
+    /// and the input processed to produce it.
     #[test]
     fn progress_counts_output_that_failed_to_be_written() {
-        // Like upstream, the encoder collects its output, starting with the Stream Header, in
-        // its output buffer of 4096 bytes, which is written once it is full. Writing the third
-        // one fails.
+        // The encoder writes its 4096-byte output buffer, starting with the Stream Header,
+        // whenever it is full. Writing the third one fails.
         let data = pseudo_random_text(100_000);
         let options = CompressionOptions::default()
             .with_threads(Threading::Exact(1))
@@ -2075,9 +1981,8 @@ mod tests {
         assert!(progress.bytes_read > 0 && progress.bytes_read <= compressed.len() as u64);
     }
 
-    /// Test that the progress of decompression that fails counts the input that the threads
-    /// of the multi-threaded decoder have decoded rather than the input it has consumed,
-    /// like the progress indicator of upstream `xz`, whatever the number of threads.
+    /// Test that the progress of failed decompression counts the input the decoder threads
+    /// have decoded rather than the input consumed, whatever the number of threads.
     #[test]
     fn progress_counts_input_decoded_by_threads() {
         const CORRUPT: &[u8] =
@@ -2187,11 +2092,8 @@ mod tests {
         assert!(progress.coder.is_none());
     }
 
-    /// Test that the progress of compression with the multi-threaded encoder ends with the
-    /// input consumed and the output written.
-    ///
-    /// This is only a sanity check: how far the progress of the threads lags behind the
-    /// input consumed before compression has finished depends on their timing.
+    /// Test that multi-threaded compression progress ends at the input consumed and output
+    /// written. Intermediate values depend on thread timing, so they aren't checked.
     #[test]
     fn progress_of_multithreaded_compression_ends_with_summary() {
         let options = CompressionOptions::default().with_threads(Threading::Exact(2));
@@ -2238,9 +2140,8 @@ mod tests {
         assert_eq!(events.last(), Some(&last));
     }
 
-    /// Test that, like upstream `xz` updates its progress indicator, a step is reported after
-    /// each step of the coder after which processing continues, once its position has been
-    /// recorded, but not after the last step nor after a step that fails.
+    /// Test that a step is reported after each coder step that processing continues from,
+    /// once its position is recorded, but not after the last or a failed step.
     #[test]
     fn progress_steps_are_reported_between_coder_steps() {
         let data = pseudo_random_text(100_000);
@@ -2285,7 +2186,7 @@ mod tests {
             )),
         );
 
-        // Like upstream, copying input unchanged reports a step after each chunk.
+        // Passthrough reports a step after each chunk.
         let options = DecompressionOptions::default()
             .with_unknown_input_policy(UnknownInputPolicy::Passthrough);
         let mut events = Vec::new();
@@ -2502,14 +2403,12 @@ mod tests {
             .is_ok());
     }
 
-    /// Test that preparing decompression decodes the headers at the start of the input, so
-    /// that a first Block that needs more memory than allowed or a corrupt Stream Header is
-    /// reported before any output is written, like upstream `xz` does before it opens the
-    /// output file.
+    /// Test that preparing decompression decodes the leading headers, so a first Block that
+    /// needs too much memory or a corrupt Stream Header is reported before any output.
     #[test]
     fn sync_prepare_decompress_decodes_headers() {
-        // Like in upstream `xz`, the `.lzma` decoder doesn't decode its header without room
-        // for output, so only the `.xz` headers are checked in advance.
+        // The `.lzma` decoder doesn't decode its header without room for output, so only
+        // `.xz` headers are checked in advance.
         let compressed = compress_sample(EncodeFormat::Xz);
         for mode in [DecodeMode::Auto, DecodeMode::Xz] {
             let options = sample_decompression_options(mode)
@@ -2532,7 +2431,7 @@ mod tests {
         }
 
         let mut corrupt = compress_sample(EncodeFormat::Xz);
-        // Change the Check ID in the Stream Flags, which no longer match their CRC32.
+        // Change the Check ID in the Stream Flags so they no longer match their CRC32.
         corrupt[7] ^= 1;
         let err = prepare_decompress(corrupt.as_slice(), &DecompressionOptions::default()).err();
         assert!(
@@ -2594,8 +2493,8 @@ mod tests {
         ));
     }
 
-    /// Test that empty and truncated raw input fail like upstream `xz`, with
-    /// [`BackendError::BufError`] ("Unexpected end of input").
+    /// Test that empty and truncated raw input fail with [`BackendError::BufError`]
+    /// ("Unexpected end of input").
     #[test]
     fn sync_raw_empty_or_truncated_input_errors() {
         let compressed = compress_sample(EncodeFormat::Raw);
