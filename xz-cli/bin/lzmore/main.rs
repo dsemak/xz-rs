@@ -1,7 +1,6 @@
-//! Compressed file pager utility using `more`
+//! Compressed file pager utility using `more`.
 //!
-//! Upstream installs `lzmore` as a link to `xzmore`. Like such a link, this is `xzmore`,
-//! which prints its usage and messages with the name it was invoked as.
+//! This is `xzmore`; usage and messages use the name it is invoked as.
 
 #[path = "../xzmore/main.rs"]
 mod xzmore;

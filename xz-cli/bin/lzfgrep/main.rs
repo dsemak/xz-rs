@@ -1,8 +1,7 @@
-//! Compressed file grep utility using `grep -F`
+//! Compressed file grep utility using `grep -F`.
 //!
-//! Upstream installs `lzfgrep` as a link to `xzgrep`, which selects the `grep` program by the
-//! name it is invoked with. Like such a link, this is `xzgrep`, which runs `grep -F` when
-//! invoked as `lzfgrep`.
+//! This is `xzgrep`, which picks the grep variant from the name it is invoked as, the same
+//! way a `lzfgrep` symlink to `xzgrep` works.
 
 #[path = "../xzgrep/main.rs"]
 mod xzgrep;

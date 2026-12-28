@@ -1,4 +1,4 @@
-//! The program of the small decompressors `xzdec` and `lzmadec`.
+//! Main loop of the small decompressors `xzdec` and `lzmadec`.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -13,14 +13,11 @@ use xz_core::BackendError;
 
 use crate::opts::{Tool, XzDecOpts};
 
-/// Converts a diagnostic of the shared pipeline into the one upstream `xzdec` and `lzmadec`
-/// report, if any.
+/// Maps a diagnostic of the shared `xz` pipeline to what `xzdec` reports, or `None` to drop it.
 ///
-/// Upstream `xzdec` has no warnings: it doesn't ask liblzma to tell about integrity checks
-/// that it doesn't support, so Streams whose integrity check isn't verified aren't reported,
-/// and it fails to read a directory and to open a file with an empty name instead of skipping
-/// them. Read and write errors, corrupt data and unsupported options are worded differently
-/// from upstream `xz`.
+/// `xzdec` has no warnings: unsupported integrity checks pass silently, while a directory or
+/// an empty filename is an error rather than a skipped file. Several messages are also worded
+/// differently from `xz`.
 fn xzdec_diagnostic(diagnostic: Diagnostic) -> Option<Diagnostic> {
     let cause = match diagnostic.cause {
         DiagnosticCause::Error(Error::Decompression { message }) => Error::Decompression {
@@ -45,8 +42,7 @@ fn xzdec_diagnostic(diagnostic: Diagnostic) -> Option<Diagnostic> {
     })
 }
 
-/// Returns the message upstream `xzdec` reports instead of the message of a decompression
-/// error that upstream `xz` reports.
+/// Rewords an `xz` decompression error message the way `xzdec` words it.
 fn xzdec_decompression_message(message: String) -> String {
     if message == BackendError::DataError.xz_message() {
         "File is corrupt".into()
@@ -57,37 +53,35 @@ fn xzdec_decompression_message(message: String) -> String {
     }
 }
 
-/// Returns the error that reading a directory fails with, which upstream `xzdec` reports.
+/// Returns the error `xzdec` reports for reading a directory.
 fn is_a_directory() -> io::Error {
     #[cfg(unix)]
     {
         io::Error::from_raw_os_error(libc::EISDIR)
     }
-    // Elsewhere, raw OS error codes are not errno values, so the text is spelled out.
+    // Raw OS error codes are not errno values here, so spell the text out.
     #[cfg(not(unix))]
     {
         io::Error::other("Is a directory")
     }
 }
 
-/// Returns the error that opening a file with an empty name fails with, which upstream
-/// `xzdec` reports.
+/// Returns the error `xzdec` reports for opening an empty filename.
 fn no_such_file() -> io::Error {
     #[cfg(unix)]
     {
         io::Error::from_raw_os_error(libc::ENOENT)
     }
-    // Elsewhere, raw OS error codes are not errno values, so the text is spelled out.
+    // Raw OS error codes are not errno values here, so spell the text out.
     #[cfg(not(unix))]
     {
         io::Error::other("No such file or directory")
     }
 }
 
-/// Decompresses the input files `files`, or stdin if `files` is empty, to `stdout`, reporting
-/// the diagnostics the way upstream `xzdec` named `program` does.
+/// Decompresses `files`, or stdin if empty, to `stdout` and reports diagnostics as `xzdec`.
 ///
-/// Returns `true` if the input files were decompressed without an error.
+/// Returns `true` if there was no error.
 fn decompress(
     files: &[PathBuf],
     config: &CliConfig,
@@ -107,43 +101,37 @@ fn decompress(
             eprintln!("{msg}");
         }
     }
-    // Like upstream, the exit status 2 is never used: anything left that the shared pipeline
-    // treats as a warning is a failure.
+    // xzdec never exits with 2: whatever the pipeline still counts as a warning is a failure.
     status == ExitStatus::Ok
 }
 
-/// Runs `tool` with the arguments of the process, exiting with the status 1 if it fails.
+/// Runs `tool` with the process arguments, exiting with status 1 on failure.
 pub fn run(tool: &Tool) {
-    // Like upstream, the locale is selected first, which decides what is masked in messages.
+    // The locale decides which characters are masked in messages, so set it first.
     init_locale();
-    // Like upstream, the messages are prefixed with the name the program is invoked with.
     let program = progname(tool.name);
-    // Like upstream, signals are not handled, so a closed pipe on stdout terminates the program.
+    // xzdec does not handle signals, so a closed stdout pipe kills the process.
     restore_default_sigpipe();
     let opts = XzDecOpts::parse_for(tool, &program);
     let config = opts.config(tool.format);
-    // Like upstream, which exits as soon as it has reported an error, the files after the one
-    // that failed are not decompressed.
+    // Stop at the first failing file, as xzdec exits right after reporting an error.
     let files = opts.files();
-    // Like upstream, the output is written through a buffer like that of `stdout`.
     let mut stdout = BufferedStdout::for_xzdec();
     let succeeded = if files.is_empty() {
         decompress(&[], &config, &program, &mut stdout)
     } else {
         files.iter().all(|file| {
-            // Like upstream, "-" is standard input.
             stdout.set_input(Some(file.as_path()).filter(|&file| file != Path::new("-")));
             decompress(std::slice::from_ref(file), &config, &program, &mut stdout)
         })
     };
-    // Like upstream, where `exit()` writes the output still buffered, it is written after the
-    // error messages, and a failure to write it is reported only if decompressing succeeded.
+    // The buffered tail is flushed after the error messages, as C `exit()` does, and a flush
+    // failure is reported only if decompression succeeded.
     let written = stdout.finish();
     if !succeeded {
         process::exit(1);
     }
-    // Like a broken pipe while decompressing, one when writing the rest of the output fails
-    // without a message where there is no `SIGPIPE`.
+    // Without `SIGPIPE`, a broken pipe on the final flush fails silently, as it does mid-stream.
     #[cfg(not(unix))]
     if written
         .as_ref()
@@ -151,6 +139,6 @@ pub fn run(tool: &Tool) {
     {
         process::exit(1);
     }
-    // Like upstream, closing stdout and stderr can still fail.
+    // Closing stdout and stderr can still fail.
     exit_success(&program, written.err(), opts.quiet < 2);
 }

@@ -1,7 +1,6 @@
-//! Compressed file pager utility using `less`
+//! Compressed file pager utility using `less`.
 //!
-//! Upstream installs `lzless` as a link to `xzless`. Like such a link, this is `xzless`,
-//! which prints its usage and messages with the name it was invoked as.
+//! This is `xzless`; usage and messages use the name it is invoked as.
 
 #[path = "../xzless/main.rs"]
 mod xzless;

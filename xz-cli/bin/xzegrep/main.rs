@@ -1,8 +1,7 @@
-//! XZ-compressed file grep utility using `grep -E`
+//! Compressed file grep utility using `grep -E`.
 //!
-//! Upstream installs `xzegrep` as a link to `xzgrep`, which selects the `grep` program by the
-//! name it is invoked with. Like such a link, this is `xzgrep`, which runs `grep -E` when
-//! invoked as `xzegrep`.
+//! This is `xzgrep`, which picks the grep variant from the name it is invoked as, the same
+//! way a `xzegrep` symlink to `xzgrep` works.
 
 #[path = "../xzgrep/main.rs"]
 mod xzgrep;

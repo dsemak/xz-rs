@@ -1,8 +1,7 @@
-//! Small LZMA decompression utility
+//! Small LZMA decompression utility.
 //!
-//! Like upstream, which builds it from the source of `xzdec`, this is `xzdec` decompressing
-//! the `.lzma` format instead of `.xz`. The format is chosen when the program is built, so a
-//! link to `xzdec` named `lzmadec` still decompresses `.xz`, as with upstream.
+//! Built from the `xzdec` sources with the `.lzma` format fixed at build time, so a link to
+//! `xzdec` named `lzmadec` still decodes `.xz`, as upstream does.
 
 #[path = "../xzdec/opts.rs"]
 mod opts;
@@ -12,7 +11,7 @@ mod run;
 use opts::Tool;
 use xz_core::config::DecodeMode;
 
-/// This program, which decompresses only the `.lzma` format.
+/// `lzmadec` decodes only the `.lzma` format.
 const LZMADEC: Tool = Tool {
     name: "lzmadec",
     format: DecodeMode::Lzma,

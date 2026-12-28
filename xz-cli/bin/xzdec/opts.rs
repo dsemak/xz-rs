@@ -9,17 +9,15 @@ use xz_cli::{
 use xz_core::config::DecodeMode;
 use xz_core::LiblzmaVersion;
 
-/// A small decompressor built from the code of `xzdec`, which decompresses one file format.
+/// A small single-format decompressor: `xzdec` or `lzmadec`.
 ///
-/// Like upstream, which builds `lzmadec` from the source of `xzdec`, the programs differ
-/// only in the file format and in the texts naming it.
+/// The two programs differ only in the format and the texts naming it.
 pub struct Tool {
-    /// Name of the program in its version, and in its messages if the arguments of the
-    /// process lack it
+    /// Name shown by `--version`, and in messages when `argv[0]` is missing
     pub name: &'static str,
-    /// The only file format that is decompressed
+    /// The only format this program decodes
     pub format: DecodeMode,
-    /// Name of the file format in the help text, which is also its filename suffix
+    /// Format name in the help text, which is also the filename suffix
     pub format_name: &'static str,
 }
 
@@ -33,9 +31,9 @@ pub struct XzDecOpts {
 }
 
 impl XzDecOpts {
-    /// Parses the arguments of the process as the options of `tool` named `program` in
-    /// messages, like upstream, printing the help text or the version, or reporting an invalid
-    /// option, and exiting if they ask for it.
+    /// Parses the process arguments for `tool`, using `program` in messages.
+    ///
+    /// Handles `--help`, `--version` and invalid options itself and exits.
     pub fn parse_for(tool: &Tool, program: &str) -> Self {
         let args = parse_xzdec_args(program);
         let text = match args.command {
@@ -51,7 +49,7 @@ impl XzDecOpts {
         print_and_exit(program, &text, args.quiet)
     }
 
-    /// Build CLI configuration from the parsed options for decompressing `format`
+    /// Builds the pipeline configuration for decompressing `format` to stdout.
     pub fn config(&self, format: DecodeMode) -> CliConfig {
         CliConfig {
             mode: OperationMode::Cat,
@@ -61,18 +59,15 @@ impl XzDecOpts {
             verbose: false,
             very_verbose: false,
             quiet: self.quiet,
-            // Upstream xzdec has no warnings; main() reports those of the shared pipeline the
-            // way upstream does.
+            // xzdec has no warnings; `run` maps the pipeline's warnings to xzdec's diagnostics.
             no_warn: false,
             level: None,
             threads: None,
             force_mt: false,
             compression_memory_limit: None,
-            // Like upstream, the memory usage is not limited.
             memory_limit: None,
             mt_memory_limit: None,
             extreme: false,
-            // Like upstream, only one format is decompressed.
             format,
             check: xz_core::options::IntegrityCheck::Crc64,
             filters: Vec::new(),
@@ -85,27 +80,26 @@ impl XzDecOpts {
             single_stream: false,
             ignore_check: false,
             no_adjust: false,
-            // Always writes to stdout; sparse output and synchronizing are not applicable.
+            // Output always goes to stdout, where neither applies.
             sparse: false,
             synchronous: false,
-            // Unlike xz, upstream xzdec reads compressed data from a terminal too.
+            // Unlike xz, xzdec reads compressed data from a terminal too.
             refuse_terminal: false,
-            // Like upstream, the format is recognized by the decoder, which reports input too
-            // short to hold an `.xz` stream header as truncated and accepts every `.lzma`
-            // header that it can decode.
+            // xzdec has no format sniffing: input too short for an `.xz` header is reported as
+            // truncated, and any `.lzma` header the decoder accepts is accepted.
             leave_format_to_decoder: true,
         }
     }
 
-    /// Files supplied on the command line
+    /// Files given on the command line.
     pub fn files(&self) -> &[PathBuf] {
         &self.files
     }
 }
 
-/// Returns the text of `--help` of `tool` named `program`, like that of upstream without the
-/// addresses for reporting bugs and of the home page of XZ Utils, which are left out
-/// deliberately, as `xz --help` leaves them out.
+/// Returns the `--help` text of `tool` invoked as `program`.
+///
+/// The bug-report and home page lines are left out on purpose, as in `xz --help`.
 fn help(tool: &Tool, program: &str) -> String {
     format!(
         "Usage: {program} [OPTION]... [FILE]...\n\
@@ -124,9 +118,9 @@ fn help(tool: &Tool, program: &str) -> String {
     )
 }
 
-/// Returns the text of `--version` of `tool`: the versions of this implementation and of
-/// liblzma, like `xz --version`. The first line deliberately differs from upstream, which
-/// prints `(XZ Utils) 5.8.4` after the name.
+/// Returns the `--version` text of `tool`, in the same shape as `xz --version`.
+///
+/// The first line names xz-rs rather than XZ Utils on purpose.
 fn version(tool: &Tool) -> String {
     format!(
         "{} (xz-rs) {}\nliblzma {LiblzmaVersion}\n",
@@ -135,9 +129,9 @@ fn version(tool: &Tool) -> String {
     )
 }
 
-/// Prints `text` to stdout and exits `program` like upstream `tuklib_exit()`: with status 0,
-/// or with status 1 if writing fails, which is reported unless the quiet level `quiet`
-/// suppresses errors (see [`exit_success`]).
+/// Prints `text` to stdout and exits with 0, or with 1 if the write fails.
+///
+/// The write error is reported unless `quiet` is 2 or more (see [`exit_success`]).
 fn print_and_exit(program: &str, text: &str, quiet: u8) -> ! {
     exit_success(program, write_stdout(text.as_bytes()).err(), quiet < 2)
 }
@@ -154,8 +148,7 @@ mod tests {
         }
     }
 
-    /// Test that the files are decompressed to stdout without a memory usage limit, which
-    /// upstream xzdec doesn't support.
+    /// Test that files are decompressed to stdout with no memory usage limit.
     #[test]
     fn config_sets_cat_mode_and_stdout() {
         let config = opts(&["input.xz"], 0).config(DecodeMode::Xz);
@@ -164,13 +157,12 @@ mod tests {
         assert!(config.keep);
         assert!(!config.verbose);
         assert_eq!(config.memory_limit, None);
-        // Like upstream xzdec, compressed data is read from a terminal too.
         assert!(!config.refuse_terminal);
         assert!(config.leave_format_to_decoder);
         assert_eq!(config.format, DecodeMode::Xz);
     }
 
-    /// Test that only the format of the tool is decompressed, like upstream `lzmadec`
+    /// Test that only the tool's own format is decompressed.
     #[test]
     fn config_uses_format_of_tool() {
         let config = opts(&["input.lzma"], 0).config(DecodeMode::Lzma);
@@ -179,14 +171,14 @@ mod tests {
         assert!(config.leave_format_to_decoder);
     }
 
-    /// Test that the quiet level is that of the options
+    /// Test that the quiet level is taken from the options.
     #[test]
     fn config_uses_quiet_level() {
         assert_eq!(opts(&[], 2).config(DecodeMode::Xz).quiet, 2);
     }
 
-    /// Test that, like upstream, the help text names the program as invoked and the format of
-    /// the tool, and the version names the tool.
+    /// Test that help names the program as invoked and the tool's format, and the version
+    /// names the tool.
     #[test]
     fn help_and_version_name_tool() {
         let tool = Tool {

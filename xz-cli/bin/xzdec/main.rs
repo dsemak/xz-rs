@@ -1,7 +1,7 @@
-//! Small XZ decompression utility
+//! Small XZ decompression utility.
 //!
-//! A minimal decompression-only utility for XZ files that serves as a drop-in
-//! replacement for xz --decompress --stdout in common scenarios.
+//! A minimal decompressor for `.xz` files, a drop-in for `xz --decompress --stdout` in
+//! common cases.
 
 mod opts;
 mod run;
@@ -9,7 +9,7 @@ mod run;
 use opts::Tool;
 use xz_core::config::DecodeMode;
 
-/// This program, which decompresses only the `.xz` format.
+/// `xzdec` decodes only the `.xz` format.
 const XZDEC: Tool = Tool {
     name: "xzdec",
     format: DecodeMode::Xz,

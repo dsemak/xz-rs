@@ -1,7 +1,6 @@
-//! XZ-compressed file comparison utility
+//! XZ-compressed file comparison utility using `cmp`.
 //!
-//! Upstream installs `xzcmp` as a link to `xzdiff`, which compares the files like `cmp` when
-//! the name it is invoked with contains `cmp`. Like such a link, this is `xzdiff`.
+//! This is `xzdiff`, which acts as `cmp` when its invocation name contains `cmp`.
 
 #[path = "../xzdiff/main.rs"]
 mod xzdiff;

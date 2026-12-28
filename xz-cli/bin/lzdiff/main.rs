@@ -1,6 +1,6 @@
-//! Compressed file comparison utility using `diff`
+//! Compressed file comparison utility using `diff`.
 //!
-//! Upstream installs `lzdiff` as a link to `xzdiff`. Like such a link, this is `xzdiff`.
+//! This is `xzdiff` under another name.
 
 #[path = "../xzdiff/main.rs"]
 mod xzdiff;
