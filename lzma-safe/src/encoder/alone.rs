@@ -1,19 +1,14 @@
-//! Legacy `.lzma` (`LZMA_Alone`) encoder.
+//! Encoder for the legacy `.lzma` (`LZMA_Alone`) format.
 //!
-//! This encoder targets the historical `.lzma` file format. It exists for compatibility with
-//! legacy tools and data sets.
-//!
-//! The format supports only LZMA1 and does not include an integrity check field. As a result,
-//! only [`crate::Action::Run`] and [`crate::Action::Finish`] are supported.
+//! The format supports only LZMA1 and has no integrity check or flushing, so only
+//! [`crate::Action::Run`] and [`crate::Action::Finish`] are supported.
 
 use crate::encoder::options::Lzma1Options;
 use crate::{Action, Error, Failure, Result, Stream};
 
 use super::Progress;
 
-/// Streaming encoder for the legacy `.lzma` (`LZMA_Alone`) container format.
-///
-/// This is a thin safe wrapper around `lzma_alone_encoder()` + `lzma_code()`.
+/// Streaming encoder for the legacy `.lzma` (`LZMA_Alone`) format.
 pub struct AloneEncoder {
     options: Lzma1Options,
     stream: Option<Stream>,
@@ -78,8 +73,8 @@ impl AloneEncoder {
             return Err(Failure::without_progress(Error::ProgError));
         };
 
-        // Always replace the input window: `input` is only borrowed for this call, so a pointer
-        // left over from a previous call may already be dangling.
+        // `input` is borrowed only for this call, so a pointer left from a previous call may
+        // be dangling.
         stream.set_next_input(input);
         stream.set_next_out(output);
 
@@ -148,5 +143,5 @@ impl Drop for AloneEncoder {
     }
 }
 
-// SAFETY: Like `Encoder`, this type owns an independent `lzma_stream`.
+// SAFETY: Like `Encoder`, this type exclusively owns its `lzma_stream`.
 unsafe impl Send for AloneEncoder {}

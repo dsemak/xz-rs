@@ -902,10 +902,10 @@ fn raw_encoder_rejects_flush_with_bcj() {
     );
 }
 
-/// Test that a failing call reports the output it has produced before the error: the
-/// Stream Header that the multi-threaded `.xz` encoder writes before the options of the
-/// first Block turn out to be unsupported, like upstream `xz -T2 --arm=start=2 --lzma2`
-/// writes. The single-threaded encoder rejects such options when it is created.
+/// Test that a failing call reports the output produced before the error: the Stream
+/// Header that the multi-threaded encoder writes before the options of the first Block turn
+/// out to be unsupported (as with `xz -T2 --arm=start=2 --lzma2`). The single-threaded
+/// encoder rejects such options when it is created.
 #[test]
 fn failure_reports_output_before_error() {
     let filters = options::parse_filter_chain("arm:start=2 lzma2:preset=0", false).unwrap();

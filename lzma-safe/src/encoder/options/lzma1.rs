@@ -1,11 +1,5 @@
-//! LZMA1 encoder options.
-//!
-//! These settings correspond to `lzma_options_lzma` from liblzma and are used by the legacy
-//! `.lzma` (also known as "`LZMA_Alone`") container format.
-//!
-//! Note that the `.lzma` container supports only LZMA1. There is no integrity check field in the
-//! container, and only the actions [`crate::Action::Run`] and [`crate::Action::Finish`] are valid
-//! when coding.
+//! LZMA1 encoder options (`lzma_options_lzma`), used by the legacy `.lzma` format and raw
+//! LZMA1 streams.
 
 use crate::encoder::options::Compression;
 use crate::Result;
@@ -85,15 +79,13 @@ impl std::fmt::Debug for Lzma1Options {
 }
 
 impl Lzma1Options {
-    /// Build options from an `xz(1)`-compatible preset (levels 0-9 and extreme flag).
-    ///
-    /// This uses `lzma_lzma_preset()` as a starting point.
+    /// Build options from an `xz(1)` preset with `lzma_lzma_preset()`.
     ///
     /// # Errors
     ///
     /// Returns [`crate::Error::OptionsError`] if the preset is not supported by the linked liblzma.
     pub fn from_preset(preset: Compression) -> Result<Self> {
-        // SAFETY: lzma_options_lzma is a POD type; zeroed init is valid as a baseline.
+        // SAFETY: `lzma_options_lzma` is a plain C struct; all-zero initialization is valid.
         let mut raw: liblzma_sys::lzma_options_lzma = unsafe { std::mem::zeroed() };
         crate::ffi::lzma_lzma_preset(&mut raw, preset.to_preset())?;
         Ok(Self { raw })
@@ -165,7 +157,7 @@ impl From<&super::LzmaOptions> for Lzma1Options {
     /// Converts the options of an LZMA1 or LZMA2 filter, without the preset dictionary and
     /// the options of LZMA1EXT.
     fn from(options: &super::LzmaOptions) -> Self {
-        // SAFETY: lzma_options_lzma is a POD type; zeroed init is valid as a baseline.
+        // SAFETY: `lzma_options_lzma` is a plain C struct; all-zero initialization is valid.
         let mut raw: liblzma_sys::lzma_options_lzma = unsafe { std::mem::zeroed() };
         raw.dict_size = options.dict_size;
         raw.lc = options.lc;
@@ -181,11 +173,11 @@ impl From<&super::LzmaOptions> for Lzma1Options {
 
 impl Default for Lzma1Options {
     fn default() -> Self {
-        // Prefer a deterministic default and mirror the default preset used elsewhere.
         Self::from_preset(Compression::Level6).unwrap_or_else(|_| {
-            // If the preset isn't supported (unlikely), fall back to a conservative manual config.
-            // This fallback is best-effort; liblzma will still validate during encoder init.
-            // SAFETY: POD.
+            // Not expected to happen; these are the values of preset 6, and the encoder
+            // validates them anyway.
+            // SAFETY: `lzma_options_lzma` is a plain C struct; all-zero initialization is
+            // valid.
             let mut raw: liblzma_sys::lzma_options_lzma = unsafe { std::mem::zeroed() };
             raw.dict_size = 8 * 1024 * 1024;
             raw.lc = 3;

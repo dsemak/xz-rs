@@ -1,4 +1,4 @@
-//! Helper types describing filter chains passed to liblzma.
+//! Filter chains and their conversion to the form liblzma takes.
 
 /// Single element of an encoder filter chain.
 #[derive(Debug, Clone)]
@@ -164,20 +164,13 @@ impl std::fmt::Display for FilterChainError {
 
 impl std::error::Error for FilterChainError {}
 
-/// Parses a filter chain or a preset with `lzma_str_to_filters`, which implements the syntax
-/// of `xz --filters`.
-///
-/// A filter chain consists of filters separated by spaces or `--`, each optionally followed
-/// by a colon (or `=`) and comma-separated `name=value` options, such as
-/// `x86 lzma2:preset=9e,dict=32MiB`. A preset, such as `6e`, gives the LZMA2 filter with the
-/// options of the preset.
+/// Parses a filter chain or a preset in the syntax of `xz --filters`, such as
+/// `x86 lzma2:preset=9e,dict=32MiB` or `6e`, with `lzma_str_to_filters`.
 ///
 /// # Parameters
 ///
-/// - `input`: The filter chain string. Like a C string, it ends at the first NUL character,
-///   if any.
-/// - `all_filters`: Whether to accept also the filters that can't be used in the `.xz`
-///   format, which is LZMA1.
+/// - `input`: The filter chain string. Like a C string, it ends at the first NUL, if any.
+/// - `all_filters`: Also accept LZMA1, which can't be used in `.xz` files.
 ///
 /// # Errors
 ///
@@ -187,14 +180,14 @@ pub fn parse_filter_chain(
     all_filters: bool,
 ) -> std::result::Result<Vec<FilterConfig>, FilterChainError> {
     let input = input.split('\0').next().unwrap_or_default();
-    // The string has no NUL characters left.
+    // Can't fail: the NUL characters have been cut off above.
     let input = std::ffi::CString::new(input).unwrap_or_default();
     crate::ffi::lzma_str_to_filters(&input, all_filters)
         .map_err(|(message, position)| FilterChainError { message, position })
 }
 
-/// Describes the filters that the encoder supports and their options, one filter per line,
-/// as `xz --filters-help` lists them, such as `delta:dist=<1-256>`.
+/// Lists the filters the encoder supports and their options, one per line, as
+/// `xz --filters-help` does (e.g. `delta:dist=<1-256>`).
 ///
 /// # Errors
 ///
@@ -203,14 +196,13 @@ pub fn encoder_filters_help() -> crate::Result<String> {
     crate::ffi::lzma_str_list_encoder_filters()
 }
 
-/// Describes the filter chain `configs` with the options of the encoder in the syntax of the
-/// filter options of `xz`, such as `--x86 --lzma2=dict=8MiB,lc=3,...`, as `xz -vv` shows the
-/// filter chain.
+/// Describes the filter chain `configs` as `xz -vv` shows it, e.g.
+/// `--x86 --lzma2=dict=8MiB,lc=3,...`.
 ///
 /// # Errors
 ///
-/// Returns the error of liblzma if the chain is empty, if it can't describe one of its
-/// filters, or if memory allocation fails.
+/// Returns the liblzma error if the chain is empty or can't be described, or if memory
+/// allocation fails.
 pub fn encoder_filters_string(configs: &[FilterConfig]) -> crate::Result<String> {
     crate::ffi::lzma_str_from_encoder_filters(&prepare_filters(configs))
 }
@@ -404,11 +396,7 @@ pub(crate) struct RawFilters {
 }
 
 impl RawFilters {
-    /// Return a pointer to the filter chain expected by liblzma.
-    ///
-    /// # Safety
-    ///
-    /// Pointer is valid while `self` is alive.
+    /// Pointer to the filter chain for liblzma, valid while `self` is alive.
     pub(crate) fn as_ptr(&self) -> *const liblzma_sys::lzma_filter {
         if self.filters.is_empty() {
             std::ptr::null()
@@ -418,10 +406,8 @@ impl RawFilters {
     }
 }
 
-/// Calculates the memory usage of a raw encoder with the given filter chain.
-///
-/// This is also the memory usage of a single-threaded `.xz` or `.lzma` encoder using the
-/// chain, apart from a small constant overhead.
+/// Calculates the memory usage of a raw encoder with the given filter chain, which is also
+/// that of a single-threaded `.xz` or `.lzma` encoder apart from a small constant.
 ///
 /// # Returns
 ///
@@ -430,8 +416,8 @@ pub fn raw_encoder_memusage(configs: &[FilterConfig]) -> Option<u64> {
     crate::ffi::lzma_raw_encoder_memusage(&prepare_filters(configs))
 }
 
-/// Returns the default Block size of the multithreaded encoder with the given filter chain,
-/// which is also the largest Block size recommended for it.
+/// Returns the default (and largest recommended) Block size of the multithreaded encoder
+/// with the given filter chain.
 ///
 /// # Returns
 ///
@@ -474,23 +460,14 @@ pub(crate) fn prepare_lzma1_filters(
     }
 }
 
-/// Creates LZMA filter options and returns the filter entry with owned options.
-///
-/// # Parameters
-///
-/// - `filter_type`: Type of LZMA filter (`LZMA1`, `LZMA1Ext`, or `LZMA2`).
-/// - `user_options`: Optional user-provided LZMA options.
-///
-/// # Returns
-///
-/// A tuple containing the `lzma_filter` entry and the owned options.
+/// Builds an LZMA1, LZMA1EXT or LZMA2 filter entry and the options it points to; `None`
+/// gives the defaults.
 fn create_lzma_filter(
     filter_type: FilterType,
     user_options: Option<&LzmaOptions>,
 ) -> (liblzma_sys::lzma_filter, OwnedFilterOptions) {
     use std::os::raw::c_void;
 
-    // Create default LZMA options structure.
     let mut opts = Box::new(liblzma_sys::lzma_options_lzma {
         dict_size: LzmaOptions::LZMA_DICT_SIZE_DEFAULT,
         preset_dict: std::ptr::null(),
@@ -518,9 +495,8 @@ fn create_lzma_filter(
         reserved_ptr2: std::ptr::null_mut(),
     });
 
-    // Apply user options if provided and handle preset dictionary.
+    // liblzma validates the ranges when the coder is initialized.
     let dict_owned = if let Some(lo) = user_options {
-        // SAFETY: All values are copied into the C struct; liblzma will validate ranges.
         opts.dict_size = lo.dict_size;
         opts.lc = lo.lc;
         opts.lp = lo.lp;
@@ -533,7 +509,6 @@ fn create_lzma_filter(
         opts.ext_size_low = lo.ext_size_low;
         opts.ext_size_high = lo.ext_size_high;
 
-        // Handle preset dictionary if provided.
         let dict = lo
             .preset_dict
             .as_ref()
@@ -555,7 +530,6 @@ fn create_lzma_filter(
         _dict: dict_owned,
     };
 
-    // Get pointer to the options struct.
     let opt_ptr = match &owned {
         OwnedFilterOptions::Lzma { opts, .. } => std::ptr::addr_of!(**opts) as *mut c_void,
         _ => unreachable!(),
@@ -569,21 +543,12 @@ fn create_lzma_filter(
     (filter, owned)
 }
 
-/// Creates Delta filter options and returns the filter entry with owned options.
-///
-/// # Parameters
-///
-/// - `user_options`: Optional user-provided Delta options.
-///
-/// # Returns
-///
-/// A tuple containing the `lzma_filter` entry and the owned options.
+/// Builds a Delta filter entry and the options it points to; `None` gives the defaults.
 fn create_delta_filter(
     user_options: Option<&DeltaOptions>,
 ) -> (liblzma_sys::lzma_filter, OwnedFilterOptions) {
     use std::os::raw::c_void;
 
-    // Create default Delta options structure.
     let mut opts = Box::new(liblzma_sys::lzma_options_delta {
         type_: liblzma_sys::lzma_delta_type_LZMA_DELTA_TYPE_BYTE,
         dist: DeltaOptions::default().distance,
@@ -595,14 +560,12 @@ fn create_delta_filter(
         reserved_ptr2: std::ptr::null_mut(),
     });
 
-    // Apply user options if provided.
     if let Some(do_) = user_options {
         opts.dist = do_.distance;
     }
 
     let owned = OwnedFilterOptions::Delta(opts);
 
-    // Get pointer to the options struct.
     let opt_ptr = match &owned {
         OwnedFilterOptions::Delta(opts) => std::ptr::addr_of!(**opts) as *mut c_void,
         _ => unreachable!(),
@@ -616,35 +579,23 @@ fn create_delta_filter(
     (filter, owned)
 }
 
-/// Creates BCJ filter options and returns the filter entry with owned options.
-///
-/// # Parameters
-///
-/// - `filter_type`: Type of BCJ filter.
-/// - `user_options`: Optional user-provided BCJ options.
-///
-/// # Returns
-///
-/// A tuple containing the `lzma_filter` entry and the owned options.
+/// Builds a BCJ filter entry and the options it points to; `None` gives the defaults.
 fn create_bcj_filter(
     filter_type: FilterType,
     user_options: Option<&BcjOptions>,
 ) -> (liblzma_sys::lzma_filter, OwnedFilterOptions) {
     use std::os::raw::c_void;
 
-    // Create default BCJ options structure.
     let mut opts = Box::new(liblzma_sys::lzma_options_bcj {
         start_offset: BcjOptions::default().start_offset,
     });
 
-    // Apply user options if provided.
     if let Some(bo) = user_options {
         opts.start_offset = bo.start_offset;
     }
 
     let owned = OwnedFilterOptions::Bcj(opts);
 
-    // Get pointer to the options struct.
     let opt_ptr = match &owned {
         OwnedFilterOptions::Bcj(opts) => std::ptr::addr_of!(**opts) as *mut c_void,
         _ => unreachable!(),
@@ -658,26 +609,11 @@ fn create_bcj_filter(
     (filter, owned)
 }
 
-/// Prepares a liblzma filter chain and collects owned option buffers.
+/// Builds a filter chain terminated by `LZMA_VLI_UNKNOWN` together with the option buffers
+/// it points to, which stay valid as long as the returned `RawFilters` is alive.
 ///
-/// This function builds a filter chain (terminated by `LZMA_VLI_UNKNOWN`)
-/// and allocates/owns all option buffers so their pointers remain valid
-/// during the FFI call to liblzma. Each filter in `configs` is converted
-/// to a `liblzma_sys::lzma_filter` entry with the appropriate options.
-///
-/// # Parameters
-///
-/// - `configs`: Slice of filter configurations to build the chain.
-///
-/// # Returns
-///
-/// - `RawFilters`: Contains the filter chain and owned option buffers.
-///
-/// # Safety
-///
-/// The returned pointers are valid as long as the returned `RawFilters` is alive.
+/// Options of the wrong kind for a filter are ignored and the filter gets its defaults.
 pub(crate) fn prepare_filters(configs: &[FilterConfig]) -> RawFilters {
-    // Preallocate space for the filter chain and owned option buffers.
     let mut filters = Vec::with_capacity(configs.len() + 1);
     let mut owned = Vec::with_capacity(configs.len());
 
@@ -722,7 +658,7 @@ pub(crate) fn prepare_filters(configs: &[FilterConfig]) -> RawFilters {
         owned.push(owned_opts);
     }
 
-    // Terminate the filter chain with `LZMA_VLI_UNKNOWN` (`u64::MAX`) as required by liblzma.
+    // `LZMA_VLI_UNKNOWN` terminates the chain.
     filters.push(liblzma_sys::lzma_filter {
         id: u64::MAX,
         options: std::ptr::null_mut(),

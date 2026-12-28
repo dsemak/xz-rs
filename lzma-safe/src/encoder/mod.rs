@@ -30,9 +30,9 @@ pub struct Progress {
 
 /// Safe wrapper around an `lzma_stream` configured for compression.
 pub struct Encoder {
-    /// Encoder configuration options (compression level, check, threads, etc.).
+    /// Encoder configuration.
     options: Options,
-    /// Underlying LZMA stream. `None` if encoding is finished or stream is dropped.
+    /// Underlying LZMA stream; `None` once encoding has finished.
     stream: Option<Stream>,
     /// Total number of bytes read from input so far.
     total_in: u64,
@@ -46,25 +46,22 @@ pub struct Encoder {
 }
 
 impl Encoder {
-    /// Creates a new single-threaded encoder with the given compression level and integrity check.
+    /// Creates a single-threaded `.xz` encoder from a compression preset.
     ///
     /// # Parameters
     ///
-    /// * `level` - Compression level or preset to use (see [`options::Compression`]).
-    /// * `check` - Integrity check type (see [`options::IntegrityCheck`]).
-    /// * `stream` - An initialized [`Stream`] for LZMA operations.
+    /// * `level` - Compression preset.
+    /// * `check` - Integrity check type.
+    /// * `stream` - Stream to encode with.
     ///
     /// # Errors
     ///
-    /// Returns [`crate::Error::OptionsError`] if the encoder options are invalid.
-    /// Returns [`crate::Error::MemError`] if memory allocation fails.
-    /// Returns [`crate::Error::MemLimitError`] if the memory limit is exceeded.
-    /// Returns [`crate::Error::UnsupportedCheck`] if the integrity check type is not supported.
-    /// Returns [`crate::Error::ProgError`] if the encoder is misused.
+    /// Returns the error reported by liblzma, such as [`crate::Error::OptionsError`] for
+    /// unsupported options or [`crate::Error::MemError`].
     ///
     /// # Returns
     ///
-    /// Returns the new encoder if successful.
+    /// The new encoder.
     pub fn new(
         level: options::Compression,
         check: options::IntegrityCheck,
@@ -87,24 +84,22 @@ impl Encoder {
         })
     }
 
-    /// Creates a new single-threaded encoder with a custom filter chain and integrity check.
+    /// Creates a single-threaded `.xz` encoder with a custom filter chain.
     ///
     /// # Parameters
     ///
-    /// * `filters` - Filter chain to use (see [`options::FilterConfig`]).
-    /// * `check` - Integrity check type (see [`options::IntegrityCheck`]).
-    /// * `stream` - An initialized [`Stream`] for LZMA operations.
+    /// * `filters` - Filter chain.
+    /// * `check` - Integrity check type.
+    /// * `stream` - Stream to encode with.
     ///
     /// # Errors
     ///
-    /// Returns [`crate::Error::OptionsError`] if the filter chain is invalid.
-    /// Returns [`crate::Error::MemError`] if memory allocation fails.
-    /// Returns [`crate::Error::UnsupportedCheck`] if the integrity check type is not supported.
-    /// Returns [`crate::Error::ProgError`] if the encoder is misused.
+    /// Returns the error reported by liblzma, such as [`crate::Error::OptionsError`] for
+    /// unsupported options or [`crate::Error::MemError`].
     ///
     /// # Returns
     ///
-    /// Returns the new encoder if successful.
+    /// The new encoder.
     pub fn new_with_filters(
         filters: Vec<options::FilterConfig>,
         check: options::IntegrityCheck,
@@ -126,24 +121,21 @@ impl Encoder {
         })
     }
 
-    /// Creates a new multi-threaded encoder with the specified options.
+    /// Creates a multi-threaded `.xz` encoder.
     ///
     /// # Parameters
     ///
-    /// * `options` - Encoder configuration (see [`Options`]).
-    /// * `stream` - An initialized [`Stream`] for LZMA operations.
+    /// * `options` - Encoder configuration.
+    /// * `stream` - Stream to encode with.
     ///
     /// # Errors
     ///
-    /// Returns [`crate::Error::OptionsError`] if the encoder options are invalid.
-    /// Returns [`crate::Error::MemError`] if memory allocation fails.
-    /// Returns [`crate::Error::MemLimitError`] if the memory limit is exceeded.
-    /// Returns [`crate::Error::UnsupportedCheck`] if the integrity check type is not supported.
-    /// Returns [`crate::Error::ProgError`] if the encoder is misused.
+    /// Returns the error reported by liblzma, such as [`crate::Error::OptionsError`] for
+    /// unsupported options or [`crate::Error::MemError`].
     ///
     /// # Returns
     ///
-    /// Returns the new encoder if successful.
+    /// The new encoder.
     pub fn new_mt(options: Options, mut stream: Stream) -> Result<Self> {
         let prepared_filters = crate::ffi::lzma_stream_encoder_mt(&options, &mut stream)?;
 
@@ -160,24 +152,21 @@ impl Encoder {
     ///
     /// # Parameters
     ///
-    /// * `input` - Input data to compress.
-    /// * `output` - Output buffer for compressed data.
-    /// * `action` - Action to perform (e.g., [`Action::Run`], [`Action::Finish`]).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`crate::Error::BufError`] if no progress is possible (e.g., output buffer too small).
-    /// Returns [`crate::Error::DataError`] if input data is corrupted.
-    /// Returns [`crate::Error::MemError`] if memory allocation fails.
-    /// Returns [`crate::Error::ProgError`] if the encoder is misused (e.g., called again after
-    /// the stream has finished).
+    /// * `input` - Data to compress.
+    /// * `output` - Buffer for compressed data.
+    /// * `action` - What to do with the input, e.g. [`Action::Run`] or [`Action::Finish`].
     ///
     /// # Returns
     ///
-    /// Returns a tuple `(bytes_read, bytes_written)` indicating how many bytes were consumed from
-    /// the input and how many bytes were written to the output. Unconsumed input
-    /// (`input[bytes_read..]`) is not retained and must be passed again on the next call.
-    /// Use [`Self::process_with_status`] to find out when a flush has completed.
+    /// `(bytes_read, bytes_written)`. Unconsumed input (`input[bytes_read..]`) is not kept
+    /// and must be passed again. Use [`Self::process_with_status`] to find out when a flush
+    /// has completed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::BufError`] if no progress is possible,
+    /// [`crate::Error::ProgError`] if the stream has already finished, or another error
+    /// reported by liblzma, such as [`crate::Error::MemError`].
     pub fn process(
         &mut self,
         input: &[u8],
@@ -199,14 +188,13 @@ impl Encoder {
     ///
     /// # Errors
     ///
-    /// Returns a [`Failure`] with the same errors as [`Self::process`], together with the
-    /// input consumed and the output produced by the call before the error was detected,
-    /// e.g. the Stream Header written before the options of the first Block turn out to be
-    /// unsupported.
+    /// Returns a [`Failure`] with the same errors as [`Self::process`] and the progress made
+    /// before the error, e.g. the Stream Header written before the options of the first
+    /// Block turn out to be unsupported.
     ///
     /// # Returns
     ///
-    /// Returns the [`Progress`] made by the call.
+    /// The [`Progress`] made by the call.
     pub fn process_with_status(
         &mut self,
         input: &[u8],
@@ -214,15 +202,12 @@ impl Encoder {
         action: Action,
     ) -> std::result::Result<Progress, Failure> {
         let Some(mut stream) = self.stream.take() else {
-            // Stream is already finished; this is a logic error.
             return Err(Failure::without_progress(crate::Error::ProgError));
         };
 
-        // Always replace the input window: `input` is only borrowed for this call, so a pointer
-        // left over from a previous call may already be dangling.
+        // `input` is borrowed only for this call, so a pointer left from a previous call may
+        // be dangling.
         stream.set_next_input(input);
-
-        // Set up output buffer pointers and lengths for the FFI call.
         stream.set_next_out(output);
 
         let input_before = stream.avail_in();
@@ -232,7 +217,6 @@ impl Encoder {
         let bytes_read = input_before - stream.avail_in();
         let bytes_written = output_before - stream.avail_out();
 
-        // Update total bytes processed.
         self.total_in = stream.total_in();
         self.total_out = stream.total_out();
 
@@ -240,7 +224,6 @@ impl Encoder {
             Ok(()) => false,
             Err(crate::Error::StreamEnd) => true,
             Err(error) => {
-                // On error, retain the stream for possible recovery or inspection.
                 self.stream = Some(stream);
                 return Err(Failure {
                     error,
@@ -273,16 +256,15 @@ impl Encoder {
     /// completed. The single-threaded encoder can also change the options of the filters in
     /// the middle of a Block if the filters themselves stay the same.
     ///
-    /// # Errors
-    ///
-    /// Returns [`crate::Error::OptionsError`] if the filter chain is invalid.
-    /// Returns [`crate::Error::MemError`] if memory allocation fails.
-    /// Returns [`crate::Error::ProgError`] if the encoder has finished or can't change the
-    /// filter chain at this point.
-    ///
     /// The option buffers of every chain passed in, such as a preset dictionary, are kept
     /// until the encoder is dropped, because the multi-threaded encoder may still initialize
     /// Blocks from older chains.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::OptionsError`] if the filter chain is invalid,
+    /// [`crate::Error::MemError`] if allocation fails, and [`crate::Error::ProgError`] if the
+    /// encoder has finished or can't change the filter chain at this point.
     pub fn update_filters(&mut self, filters: &[options::FilterConfig]) -> Result<()> {
         let Some(stream) = self.stream.as_mut() else {
             return Err(crate::Error::ProgError);
@@ -323,15 +305,12 @@ impl Encoder {
         self.total_out
     }
 
-    /// Amount of input the encoder has processed and of output it has produced, returned as
-    /// `(progress_in, progress_out)`, like `lzma_get_progress()`.
+    /// Input processed and output produced so far, as `(progress_in, progress_out)` from
+    /// `lzma_get_progress()`.
     ///
-    /// The multi-threaded encoder reports the input and output its threads have processed
-    /// so far, which can be less input than [`Self::total_in`], as it buffers input that
-    /// hasn't been compressed yet, and more output than [`Self::total_out`], as it buffers
-    /// output that hasn't been returned yet. The single-threaded encoder reports
-    /// [`Self::total_in`] and [`Self::total_out`], as does any encoder once encoding has
-    /// finished.
+    /// The multi-threaded encoder buffers data, so it can report less input than
+    /// [`Self::total_in`] and more output than [`Self::total_out`]. Otherwise, and once
+    /// encoding has finished, these are the totals.
     pub fn progress(&mut self) -> (u64, u64) {
         self.stream.as_mut().map_or(
             (self.total_in, self.total_out),
@@ -341,7 +320,6 @@ impl Encoder {
 }
 
 impl Drop for Encoder {
-    /// Ensures the underlying stream is finalized and resources are released.
     fn drop(&mut self) {
         if let Some(stream) = self.stream.take() {
             stream.finish();
@@ -349,6 +327,7 @@ impl Drop for Encoder {
     }
 }
 
-// SAFETY: Encoder is Send because the underlying lzma_stream is not shared across threads.
-// liblzma streams are not thread-safe for concurrent access, so Sync is not implemented.
+// SAFETY: The encoder exclusively owns its `lzma_stream`, which liblzma allows to be used
+// from any thread, one at a time. Sync is not implemented because liblzma streams don't
+// support concurrent access.
 unsafe impl Send for Encoder {}

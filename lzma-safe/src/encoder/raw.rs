@@ -1,6 +1,4 @@
-//! Raw encoder.
-//!
-//! This encoder targets raw liblzma filter streams without any container header or footer.
+//! Encoder for raw filter streams, without any container headers.
 
 use crate::encoder::options::{FilterConfig, FilterType, Lzma1Options, RawFilters};
 use crate::{Action, Error, Failure, Result, Stream};
@@ -12,6 +10,7 @@ pub struct RawEncoder {
     stream: Option<Stream>,
     total_in: u64,
     total_out: u64,
+    /// Option buffers that liblzma points to while encoding.
     _filters: RawFilters,
 }
 
@@ -97,8 +96,8 @@ impl RawEncoder {
             return Err(Failure::without_progress(Error::ProgError));
         };
 
-        // Always replace the input window: `input` is only borrowed for this call, so a pointer
-        // left over from a previous call may already be dangling.
+        // `input` is borrowed only for this call, so a pointer left from a previous call may
+        // be dangling.
         stream.set_next_input(input);
         stream.set_next_out(output);
 
@@ -164,5 +163,5 @@ impl Drop for RawEncoder {
     }
 }
 
-// SAFETY: Like the other stream wrappers, this type owns an independent `lzma_stream`.
+// SAFETY: Like `Encoder`, this type exclusively owns its `lzma_stream`.
 unsafe impl Send for RawEncoder {}

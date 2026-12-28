@@ -82,7 +82,6 @@ impl Compression {
             Compression::Level8 => 8,
             Compression::Level9 => 9,
             Compression::Extreme(level) => {
-                // Clamp level to 0..=9 as required by liblzma.
                 let level = u32::from(level.min(9));
                 level | Self::LZMA_PRESET_EXTREME
             }
@@ -102,7 +101,7 @@ mod tests {
         assert_eq!(Compression::Level9.to_preset(), 9);
     }
 
-    // Tests the conversion of extreme presets to liblzma preset values.
+    /// Tests the conversion of extreme presets to liblzma preset values.
     #[test]
     fn test_to_preset_extreme() {
         let extreme_flag = 1u32 << 31;

@@ -19,7 +19,7 @@ pub enum IntegrityCheck {
 }
 
 impl IntegrityCheck {
-    /// The size in bytes of the integrity check value for each variant.
+    /// Sizes in bytes of the check values.
     const LZMA_CHECK_NONE_SIZE: usize = 0;
     const LZMA_CHECK_CRC32_SIZE: usize = 4;
     const LZMA_CHECK_CRC64_SIZE: usize = 8;
@@ -37,10 +37,6 @@ impl IntegrityCheck {
 }
 
 impl From<IntegrityCheck> for liblzma_sys::lzma_check {
-    /// Converts an [`IntegrityCheck`] variant to the corresponding `lzma_check` constant.
-    ///
-    /// This conversion is used internally to pass integrity check settings to
-    /// the liblzma C API. The conversion is always safe and cannot fail.
     fn from(check: IntegrityCheck) -> Self {
         match check {
             IntegrityCheck::None => liblzma_sys::lzma_check_LZMA_CHECK_NONE,
@@ -54,16 +50,9 @@ impl From<IntegrityCheck> for liblzma_sys::lzma_check {
 impl TryFrom<liblzma_sys::lzma_check> for IntegrityCheck {
     type Error = Error;
 
-    /// Attempts to convert a raw `lzma_check` value into an [`IntegrityCheck`] variant.
-    ///
-    /// This conversion is used when reading integrity check information from
-    /// compressed streams or liblzma API responses.
-    ///
     /// # Errors
     ///
-    /// Returns [`crate::Error::UnsupportedCheck`] if the value does not correspond to
-    /// a supported check type. This can happen with newer liblzma versions that
-    /// support check types not yet known to this crate.
+    /// Returns [`crate::Error::UnsupportedCheck`] for a check ID this crate doesn't know.
     fn try_from(check: liblzma_sys::lzma_check) -> std::result::Result<Self, Self::Error> {
         match check {
             liblzma_sys::lzma_check_LZMA_CHECK_NONE => Ok(IntegrityCheck::None),

@@ -121,12 +121,12 @@ impl Options {
         crate::ffi::lzma_stream_encoder_mt_memusage(self)
     }
 
-    /// Convert to the raw `lzma_mt` structure and keep filter buffers alive if needed.
+    /// Convert to a raw `lzma_mt`. The returned filters own the buffers that `lzma_mt`
+    /// points to and must outlive it.
     pub(crate) fn to_lzma_options(&self) -> (liblzma_sys::lzma_mt, Option<filter::RawFilters>) {
-        // SAFETY: lzma_mt is a POD struct; zeroed then filled with required fields.
+        // SAFETY: `lzma_mt` is a plain C struct; all-zero initialization is valid, and zero
+        // is the default of every field not set below.
         let mut options = unsafe { std::mem::zeroed::<liblzma_sys::lzma_mt>() };
-
-        // Set only the required fields; leave others at their default zeroed values.
         options.threads = self.threads;
         options.block_size = self.block_size;
         options.timeout = self.timeout;
