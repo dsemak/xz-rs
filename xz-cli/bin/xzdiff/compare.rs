@@ -599,10 +599,19 @@ impl<'a> Feed<'a> {
     /// Returns exit status `2` if no pipe can be created; the error has been reported.
     fn start(self, program_name: &str) -> Result<(io::PipeReader, Feeder), i32> {
         let (reader, writer) = pipe(program_name)?;
+        #[cfg(not(unix))]
+        let unread = reader.try_clone().map_err(|err| {
+            eprintln!("{program_name}: {}", IoErrorNoCode::new(err));
+            EXIT_ERROR
+        })?;
         let mut command = self.command();
         command.stdout(writer);
         let feeder = match spawn(program_name, &mut command) {
-            Ok(child) => Feeder::Child(child),
+            Ok(process) => Feeder::Child {
+                process,
+                #[cfg(not(unix))]
+                unread,
+            },
             // Like a shell, compare against empty input when the decompressor can't run.
             Err(status) => Feeder::Failed(status),
         };
@@ -628,7 +637,13 @@ impl<'a> Feed<'a> {
 /// What decompresses a file into a pipe.
 enum Feeder {
     /// A decompressor that is running.
-    Child(Child),
+    Child {
+        /// The decompressor
+        process: Child,
+        /// Read end of its pipe, for the output that the comparison program leaves unread
+        #[cfg(not(unix))]
+        unread: io::PipeReader,
+    },
     /// An external decompressor that could not be run, with the exit status that a shell
     /// reports for it.
     Failed(i32),
@@ -637,9 +652,23 @@ enum Feeder {
 impl Feeder {
     /// Waits for decompression to finish and returns its exit status like a shell reports
     /// it.
+    ///
+    /// Call this only after the comparison program has exited: without `SIGPIPE`, the rest of
+    /// the output is read here, since a broken pipe would look like a decompression error.
     fn wait(self, program_name: &str) -> i32 {
         match self {
-            Feeder::Child(mut child) => wait(program_name, &mut child),
+            Feeder::Child {
+                mut process,
+                #[cfg(not(unix))]
+                mut unread,
+            } => {
+                // If reading fails, the decompressor fails to write and reports that itself.
+                #[cfg(not(unix))]
+                let _ = io::copy(&mut unread, &mut io::sink());
+                #[cfg(not(unix))]
+                drop(unread);
+                wait(program_name, &mut process)
+            }
             Feeder::Failed(status) => status,
         }
     }

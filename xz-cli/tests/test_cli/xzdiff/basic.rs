@@ -1,8 +1,7 @@
 use super::write_xz;
 use crate::add_test;
-use crate::common::{BinaryType, Fixture};
-#[cfg(unix)]
-use crate::{common::generate_random_data, MB};
+use crate::common::{generate_random_data, BinaryType, Fixture};
+use crate::MB;
 
 // Exits with 0 for equal and with 1 for different decompressed contents.
 add_test!(exit_codes_equal_and_different, async {
@@ -120,9 +119,6 @@ add_test!(compares_decompressed_contents, async {
 
 // diff may exit before reading all of the decompressed data; the broken pipe that `xz` then
 // hits is not an error.
-//
-// Windows has no `SIGPIPE`: `xz` just fails there, which can't be told from other errors.
-#[cfg(unix)]
 add_test!(early_exit_of_diff_is_not_an_error, async {
     let mut first = generate_random_data(4 * MB);
     let mut fixture = Fixture::with_file("dummy", b"");
