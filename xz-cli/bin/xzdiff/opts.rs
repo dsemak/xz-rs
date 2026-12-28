@@ -217,9 +217,16 @@ mod tests {
     /// The name of the binary stands in for an empty `argv[0]`.
     #[test]
     fn parse_args_without_argv0_uses_binary_name() {
+        let binary = env!("CARGO_BIN_NAME");
         let parsed = parse_args(OsStr::new(""), &[]);
-        assert_eq!(parsed.program_path, env!("CARGO_BIN_NAME"));
-        assert_eq!(parsed.program_name, env!("CARGO_BIN_NAME"));
-        assert_eq!(parsed.mode, Mode::Diff);
+        assert_eq!(parsed.program_path, binary);
+        assert_eq!(parsed.program_name, binary);
+        // This module is also built into `xzcmp` and `lzcmp`.
+        let mode = if binary.contains("cmp") {
+            Mode::Cmp
+        } else {
+            Mode::Diff
+        };
+        assert_eq!(parsed.mode, mode);
     }
 }
