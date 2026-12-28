@@ -14,4 +14,6 @@ keywords = ["compression", "lzma", "lzma2", "xz"]
 categories = ["api-bindings", "command-line-utilities", "compression"]
 
 [workspace.dependencies]
+lzma-safe = { path = "lzma-safe", version = "0.1.1" }
+xz-pipeline = { path = "xz-pipeline", version = "0.1.1" }
 tokio = { version = "1.0", features = ["full"] }

@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 authors.workspace = true
 license.workspace = true
-description = "Streaming compression/decompression pipeline for XZ format"
+description = "Compress and decompress .xz between any reader and writer, blocking or with Tokio"
 repository.workspace = true
 homepage.workspace = true
 keywords = ["compression", "lzma", "lzma2", "streaming", "xz"]
@@ -15,7 +15,7 @@ default = ["async"]
 async = ["dep:tokio"]
 
 [dependencies]
-lzma-safe = { path = "../lzma-safe" }
+lzma-safe = { workspace = true }
 tokio = { workspace = true, optional = true }
 
 [target.'cfg(unix)'.dependencies]

@@ -4,9 +4,11 @@ version.workspace = true
 edition.workspace = true
 authors.workspace = true
 license.workspace = true
-description = "Command-line XZ compression utility"
+description = "The XZ Utils command line tools in Rust: xz, xzdec, xzgrep, xzdiff and others"
 repository.workspace = true
 homepage.workspace = true
+keywords = ["cli", "compression", "lzma", "xz"]
+categories = ["command-line-utilities", "compression"]
 
 [lib]
 name = "xz_cli"
@@ -127,7 +129,7 @@ libc = "0.2"
 thiserror = "2.0"
 tempfile = "3.8"
 tokio = { workspace = true }
-xz-pipeline = { path = "../xz-pipeline" }
+xz-pipeline = { workspace = true }
 
 [dev-dependencies]
 which = "4.4"
