@@ -294,7 +294,7 @@ where
 
 /// Shared decoder session state.
 pub struct DecoderSession {
-    decoder: Option<BuiltDecoder>,
+    decoder: BuiltDecoder,
     input: Vec<u8>,
     output: Buffer,
     pending_len: usize,
@@ -330,7 +330,7 @@ impl DecoderSession {
     /// Creates a new decoder session with allocated input/output buffers.
     pub fn new(options: &DecompressionOptions) -> Result<Self> {
         Ok(Self {
-            decoder: Some(options.build_decoder()?),
+            decoder: options.build_decoder()?,
             input: vec![0u8; options.input_capacity()],
             output: Buffer::new(options.output_capacity())?,
             pending_len: 0,
@@ -443,9 +443,7 @@ impl DecoderSession {
             self.check_abort()?;
             let consumed = self.consumed;
             let pending_len = self.pending_len;
-            let Some(decoder) = self.decoder.as_mut() else {
-                unreachable!("decoder session always retains a decoder")
-            };
+            let decoder = &mut self.decoder;
             let input = &self.input[consumed..pending_len];
             let output = &mut self.output[self.buffered..];
             let progress = match decoder.process(input, output, Action::Run) {
@@ -466,12 +464,9 @@ impl DecoderSession {
             self.total_in += used as u64;
             self.buffered += written;
 
-            self.stream_ended = match self.decoder.as_ref() {
-                Some(decoder) => decoder.is_finished(),
-                None => unreachable!("decoder session always retains a decoder"),
-            };
-            // The decoder is never called with a full output buffer, which it would take as
-            // a call without progress.
+            self.stream_ended = self.decoder.is_finished();
+            // Never call the decoder with a full output buffer: liblzma would count it as a
+            // call without progress.
             if self.buffered == self.output.len() {
                 return Ok(RunOutcome::new(self.take_output(), RunAction::Continue));
             }
@@ -539,9 +534,7 @@ impl DecoderSession {
         }
 
         while !self.stream_ended {
-            let Some(decoder) = self.decoder.as_mut() else {
-                unreachable!("decoder session always retains a decoder")
-            };
+            let decoder = &mut self.decoder;
             let input = &self.input[self.consumed..self.pending_len];
             let progress = match decoder.process(input, &mut [], Action::Run) {
                 Ok(progress) => progress,
@@ -591,9 +584,7 @@ impl DecoderSession {
     /// Returns the position of the decoder like [`Self::progress`] once `total_in` bytes have
     /// been consumed and `total_out` bytes returned.
     fn decoder_position(&mut self, total_in: u64, total_out: u64) -> StreamSummary {
-        let Some(decoder) = self.decoder.as_mut() else {
-            unreachable!("decoder session always retains a decoder")
-        };
+        let decoder = &mut self.decoder;
         let (unprocessed_in, unreturned_out) = decoder.progress_backlog();
         StreamSummary::new(
             total_in.saturating_sub(unprocessed_in),
@@ -634,9 +625,7 @@ impl DecoderSession {
     fn finish(&mut self, options: &DecompressionOptions) -> Result<RunOutcome> {
         if !self.stream_ended {
             self.check_abort()?;
-            let Some(decoder) = self.decoder.as_mut() else {
-                unreachable!("decoder session always retains a decoder")
-            };
+            let decoder = &mut self.decoder;
             let input = &self.input[self.consumed..self.pending_len];
             let output = &mut self.output[self.buffered..];
             let progress = match decoder.process(input, output, Action::Finish) {
@@ -697,9 +686,7 @@ impl DecoderSession {
     /// Fails with the error of a decoder step, after returning the output that the step has
     /// produced before the error was detected (see [`Self::fail_after_output`]).
     fn fail_step(&mut self, failure: Failure) -> Result<RunOutcome> {
-        let Some(decoder) = self.decoder.as_ref() else {
-            unreachable!("decoder session always retains a decoder")
-        };
+        let decoder = &self.decoder;
         let err = decoder.error(failure.error);
         self.consumed += failure.bytes_read;
         self.total_in += failure.bytes_read as u64;
@@ -801,7 +788,7 @@ impl DecoderSession {
 
         let format = InputFormat::of_input(options.mode(), &self.input[..self.pending_len]);
         if format != self.format {
-            self.decoder = Some(options.build_decoder_for(format)?);
+            self.decoder = options.build_decoder_for(format)?;
             self.format = format;
         }
         self.bootstrapped = true;
@@ -830,7 +817,7 @@ impl DecoderSession {
     }
 
     fn rebuild_for_next_member(&mut self, options: &DecompressionOptions) -> Result<()> {
-        self.decoder = Some(options.build_decoder_for(self.format)?);
+        self.decoder = options.build_decoder_for(self.format)?;
         self.stream_ended = false;
         if self.pending_len > self.consumed {
             self.pending_len =
