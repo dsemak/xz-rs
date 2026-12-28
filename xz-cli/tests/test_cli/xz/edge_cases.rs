@@ -826,7 +826,10 @@ add_test!(truncated_input_leaves_no_output, async {
             "xz {args:?}"
         );
         assert!(!fixture.file_exists(FILE_NAME), "xz {args:?}");
-        assert_eq!(std::fs::read(&compressed_path).unwrap(), truncated);
+        assert!(
+            std::fs::read(&compressed_path).unwrap() == truncated,
+            "xz {args:?} changed the input"
+        );
     }
 });
 

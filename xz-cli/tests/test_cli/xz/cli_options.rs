@@ -932,7 +932,7 @@ add_test!(threaded_auto_decompression_does_not_fail, async {
         .run_cargo("xz", &["-d", "-T4", "-c", &compressed_path])
         .await;
     assert!(output.status.success());
-    assert_eq!(output.stdout_raw, data);
+    assert!(output.stdout_raw == data);
 });
 
 // Test -S/--suffix option

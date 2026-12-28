@@ -558,7 +558,10 @@ impl Fixture {
         for (name, expected_contents) in names.iter().zip(contents) {
             let path = self.root_dir.path().join(name);
             let actual_contents = fs::read(path).unwrap_or_default();
-            assert!(actual_contents == *expected_contents);
+            assert!(
+                actual_contents == *expected_contents,
+                "unexpected contents of {name}"
+            );
         }
     }
 
