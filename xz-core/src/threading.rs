@@ -3,30 +3,26 @@
 /// Thread configuration options for compression and decompression operations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Threading {
-    /// Use as many worker threads as there are processor threads (see [`cpu_threads`]),
-    /// like upstream `xz` does by default and with `--threads=0`.
+    /// Use as many worker threads as there are processor threads (see [`cpu_threads`]).
     ///
-    /// Like in upstream, the `.xz` encoder is then the multi-threaded one even if only one
-    /// thread is used, so the output doesn't depend on the number of processor threads.
+    /// The `.xz` encoder is then always the multi-threaded one, even with one thread, so the
+    /// output doesn't depend on the number of processor threads.
     #[default]
     Auto,
     /// Use an explicit number of worker threads.
     ///
-    /// The count is used as is, apart from being reduced to meet a memory usage limit, and
-    /// liblzma rejects counts above 16384 when the multi-threaded coder is initialized. If 0
-    /// is specified, it will be treated as `Auto`.
+    /// The count is used as is, apart from being reduced to meet a memory usage limit;
+    /// liblzma rejects counts above 16384. `Exact(0)` means `Auto`.
     Exact(u32),
 }
 
 impl Threading {
-    /// Returns `true` if the number of threads is chosen automatically: with [`Self::Auto`]
-    /// and with `Exact(0)`.
+    /// Returns `true` for [`Self::Auto`] and `Exact(0)`.
     pub(crate) fn is_automatic(self) -> bool {
         matches!(self, Self::Auto | Self::Exact(0))
     }
 
-    /// Returns the number of threads to use, which is at least one: [`cpu_threads`] if it is
-    /// chosen automatically, and the explicit count otherwise.
+    /// Returns the number of threads to use, at least one.
     pub(crate) fn count(self) -> u32 {
         match self {
             Self::Auto | Self::Exact(0) => cpu_threads(),
@@ -35,8 +31,7 @@ impl Threading {
     }
 }
 
-/// Returns the number of processor threads that liblzma detects, or 1 if it cannot determine
-/// it, like upstream `xz` shows with `--info-memory`.
+/// Returns the number of processor threads that liblzma detects, or 1 if it cannot tell.
 pub fn cpu_threads() -> u32 {
     lzma_safe::lzma_cputhreads().max(1)
 }
@@ -55,8 +50,7 @@ mod tests {
         assert!(cpu_threads() >= 1);
     }
 
-    /// Test that an explicit number of threads is used as is, regardless of the number of
-    /// processor threads.
+    /// Test that an explicit number of threads is used as is.
     #[test]
     fn explicit_count_is_not_limited() {
         for requested in [1, 2, 64, 16384, u32::MAX] {
@@ -81,13 +75,11 @@ mod tests {
         let exact2 = Threading::Exact(4);
         let exact3 = Threading::Exact(8);
 
-        // Test PartialEq
         assert_eq!(auto1, auto2);
         assert_eq!(exact1, exact2);
         assert_ne!(auto1, exact1);
         assert_ne!(exact1, exact3);
 
-        // Test Debug formatting (should not panic)
         let _debug_auto = format!("{auto1:?}");
         let _debug_exact = format!("{exact1:?}");
     }

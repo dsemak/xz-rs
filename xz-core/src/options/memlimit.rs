@@ -1,4 +1,4 @@
-//! Fitting compression settings to the memory usage limit like upstream `xz` does.
+//! Fitting compression settings to the memory usage limit the way `xz` does.
 
 use std::collections::BTreeMap;
 use std::num::NonZeroU64;
@@ -14,35 +14,31 @@ use crate::error::{BackendError, Error, Result};
 /// One mebibyte, the step in which the dictionary size is reduced.
 const MIB: u32 = 1 << 20;
 
-/// Amount of physical memory assumed if liblzma cannot determine it, like the default of
-/// upstream's `--enable-assume-ram` configure option.
+/// Physical memory assumed if liblzma can't determine it (the default of XZ Utils'
+/// `--enable-assume-ram`).
 const ASSUME_RAM: u64 = 128 << 20;
 
-/// Amount of memory that upstream `xz` keeps free below a resource limit for itself, the
-/// allocation overhead and, in the address space, the code.
+/// Memory kept free below a resource limit for the program itself, allocation overhead and
+/// code, as in `xz`.
 const RESOURCE_LIMIT_MARGIN: u64 = 64 << 20;
 
-/// A change made to the compression settings to keep the memory usage of the encoder within
-/// the limit set with [`CompressionOptions::with_memlimit`].
+/// A change made to the compression settings to meet the memory usage limit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MemlimitAdjustment {
-    /// The number of threads of the multi-threaded encoder was reduced, which doesn't change
-    /// the compressed output.
+    /// The thread count was reduced. Doesn't change the output.
     Threads {
         /// Original number of threads
         from: u32,
         /// Reduced number of threads
         to: u32,
-        /// The limit that was met, which is that of multi-threaded coding (see
-        /// [`default_mt_memlimit`]) if the number of threads is chosen automatically and no
+        /// The limit that was met: [`default_mt_memlimit`] if threads are automatic and no
         /// limit is set
         limit: u64,
     },
 
-    /// The number of threads chosen automatically was reduced to one, but the multi-threaded
-    /// encoder still exceeds the default limit of multi-threaded coding (see
-    /// [`default_mt_memlimit`]). That limit is only used to reduce the number of threads, so
-    /// the encoder is used anyway.
+    /// Automatic threads were reduced to one, but the encoder still exceeds
+    /// [`default_mt_memlimit`]. That limit only reduces threads, so the encoder is used
+    /// anyway.
     SoftLimitExceeded {
         /// Original number of threads
         from: u32,
@@ -52,14 +48,13 @@ pub enum MemlimitAdjustment {
         limit: u64,
     },
 
-    /// The single-threaded encoder is used instead of the multi-threaded one, which changes
-    /// the compressed output.
+    /// The single-threaded encoder is used instead. Changes the output.
     SingleThreaded,
 
     /// The dictionary size of the LZMA1 or LZMA2 filter was reduced.
     DictSize {
-        /// Number of the filter chain of the filter, where 0 is the default chain and the
-        /// others are those set with [`CompressionOptions::with_block_filters`]
+        /// Filter chain: 0 is the default, others are set with
+        /// [`CompressionOptions::with_block_filters`]
         chain: u32,
         /// The adjusted filter, [`FilterType::Lzma1`] or [`FilterType::Lzma2`]
         filter: FilterType,
@@ -70,17 +65,16 @@ pub enum MemlimitAdjustment {
     },
 }
 
-/// Memory usage of the encoder and of the decoder with the compression settings before they
-/// are fitted to the memory usage limit, which upstream `xz -vv` reports.
+/// Memory usage of the encoder and decoder before fitting to the limit, as `xz -vv` reports
+/// it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MemoryUsage {
-    /// Number of threads of the multi-threaded `.xz` encoder, or `None` if the
-    /// single-threaded encoder is used
+    /// Threads of the multi-threaded encoder, or `None` for the single-threaded one
     pub threads: Option<u32>,
-    /// Highest memory usage of the encoder with one of the filter chains, in bytes
+    /// Highest encoder memory usage over the filter chains, in bytes
     pub encoder: u64,
-    /// Highest memory usage of the decoder with one of the filter chains, in bytes, or
-    /// `None` if liblzma can't calculate it
+    /// Highest decoder memory usage over the filter chains, in bytes, or `None` if liblzma
+    /// can't calculate it
     pub decoder: Option<u64>,
 }
 
@@ -88,24 +82,20 @@ pub struct MemoryUsage {
 pub(super) struct XzSetup {
     /// Number of threads of the multi-threaded encoder, or `None` for the single-threaded one
     pub(super) threads: Option<u32>,
-    /// Filter chains of the Blocks by number (see [`CompressionOptions::block_chains`]),
-    /// whose dictionary sizes have been reduced for the single-threaded encoder if needed
+    /// Filter chains by number, with dictionaries reduced for the single-threaded encoder
+    /// if needed
     pub(super) chains: BTreeMap<u32, Vec<FilterConfig>>,
     /// Changes made to the settings
     adjustments: Vec<MemlimitAdjustment>,
 }
 
 impl CompressionOptions {
-    /// Returns the changes made to the settings to meet the memory usage limit (see
-    /// [`Self::with_memlimit`]) when the encoder is built.
+    /// Returns the changes building the encoder makes to meet the memory usage limit.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::MemlimitTooLow`] if the limit cannot be met.
-    ///
-    /// Returns other errors if the options are invalid, as building the encoder would, such
-    /// as [`BackendError::OptionsError`] if the multi-threaded `.xz` encoder doesn't support
-    /// them.
+    /// Returns [`Error::MemlimitTooLow`] if the limit can't be met, or the error building
+    /// the encoder would fail with for invalid options (e.g. [`BackendError::OptionsError`]).
     pub fn memlimit_adjustments(&self) -> Result<Vec<MemlimitAdjustment>> {
         match self.format {
             EncodeFormat::Xz => self.xz_setup().map(|setup| setup.adjustments),
@@ -121,10 +111,8 @@ impl CompressionOptions {
         }
     }
 
-    /// Returns the default filter chain before it is fitted to the memory usage limit: LZMA1
-    /// with the options set with [`Self::with_lzma1_options`] or those of the preset in the
-    /// `.lzma` format, and otherwise the custom chain (see [`Self::with_filters`]) or LZMA2
-    /// with the options of the preset.
+    /// Returns the default filter chain before fitting to the memory limit: LZMA1 for
+    /// `.lzma`, otherwise the custom chain or LZMA2 with the preset.
     ///
     /// # Errors
     ///
@@ -143,15 +131,13 @@ impl CompressionOptions {
         }
     }
 
-    /// Returns the memory usage of the encoder and of the decoder with the filter chains of
-    /// the Blocks (see [`Self::with_block_list`]), or with the default chain, before the
-    /// settings are fitted to the memory usage limit.
+    /// Returns the encoder and decoder memory usage with the Block list chains (or the
+    /// default chain) before fitting to the memory limit.
     ///
     /// # Errors
     ///
-    /// Returns [`BackendError::OptionsError`] if liblzma can't calculate the memory usage of
-    /// the encoder, as it rejects the options, and the other errors of building the encoder
-    /// with invalid options.
+    /// Returns [`BackendError::OptionsError`] if liblzma rejects the options, or another
+    /// error building the encoder would fail with.
     pub fn memory_usage(&self) -> Result<MemoryUsage> {
         let chains = match self.format {
             EncodeFormat::Xz => self.block_chains()?,
@@ -184,24 +170,17 @@ impl CompressionOptions {
         })
     }
 
-    /// Returns `true` if the multi-threaded `.xz` encoder is used with `threads` threads: with
-    /// more than one thread, with an automatic number of threads, or if it is forced (see
-    /// [`Self::with_force_mt`]), unless the encoder must be able to flush (see
-    /// [`Self::with_flush_on_timeout`]).
+    /// Returns `true` if the multi-threaded encoder is used: with several threads, automatic
+    /// threads or [`Self::with_force_mt`], unless the encoder must be able to flush. A Block
+    /// size or timeout alone doesn't select it.
     fn uses_mt_encoder(&self, threads: u32) -> bool {
         (threads > 1 || self.threads.is_automatic() || self.force_mt) && !self.flush_on_timeout
     }
 
-    /// Returns the settings of the `.xz` encoder fitted to the memory usage limit.
+    /// Returns the `.xz` encoder settings fitted to the memory usage limit.
     ///
-    /// The multi-threaded encoder is used with more than one thread, with an automatic
-    /// number of threads, or if it is forced (see [`Self::with_force_mt`]), unless the
-    /// encoder must be able to flush (see [`Self::with_flush_on_timeout`]). A Block size or
-    /// timeout alone doesn't select it.
-    ///
-    /// Like upstream, the number of threads is reduced until the multi-threaded encoder
-    /// with each filter chain of the Blocks meets the limit, and the dictionary size is
-    /// reduced separately for each filter chain that doesn't meet it.
+    /// Threads are reduced until every chain fits; failing that, each chain's dictionary is
+    /// reduced separately for the single-threaded encoder.
     pub(super) fn xz_setup(&self) -> Result<XzSetup> {
         let threads = self.threads.count();
         let mut chains = self.block_chains()?;
@@ -226,7 +205,7 @@ impl CompressionOptions {
             limit,
             adjustments: adjustments.to_vec(),
         };
-        // Without adjusting, upstream reports the highest memory usage of the chains.
+        // Without adjusting, report the highest usage over the chains, as `xz` does.
         if !self.auto_adjust {
             let required = chains
                 .values()
@@ -252,8 +231,8 @@ impl CompressionOptions {
         })
     }
 
-    /// Checks the filter chain `filters` of the raw encoder against the memory usage limit.
-    /// Like upstream, the settings are never adjusted in raw format.
+    /// Checks the raw encoder's `filters` against the memory limit. Raw settings are never
+    /// adjusted.
     ///
     /// # Errors
     ///
@@ -294,26 +273,24 @@ impl CompressionOptions {
         Ok((options, adjustment))
     }
 
-    /// Reduces the number of threads of the multi-threaded encoder with the filter chains of
-    /// the Blocks `chains` to meet the memory usage limit.
+    /// Reduces the thread count of the multi-threaded encoder to meet the memory limit.
     ///
     /// # Returns
     ///
-    /// The number of threads to use with the adjustment made to it, if any, or `None` if the
-    /// single-threaded encoder must be used.
+    /// The thread count and the adjustment, if any, or `None` if the single-threaded encoder
+    /// must be used.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::MemlimitTooLow`] if the limit cannot be met even with one thread and
-    /// auto-adjusting is disabled, and [`BackendError::OptionsError`] if the memory usage of
-    /// the encoder can't be calculated because its options are unsupported.
+    /// Returns [`Error::MemlimitTooLow`] if one thread is too many and auto-adjusting is off,
+    /// or [`BackendError::OptionsError`] if liblzma rejects the options.
     fn fit_threads_to_memlimit(
         &self,
         threads: u32,
         chains: &BTreeMap<u32, Vec<FilterConfig>>,
     ) -> Result<Option<(u32, Option<MemlimitAdjustment>)>> {
-        // Without an explicit limit, the number of threads chosen automatically is limited
-        // by a soft limit that never makes the encoder fail or change its output.
+        // Without an explicit limit, automatic threads use a soft limit that never fails the
+        // encoder or changes its output.
         let soft_limit = self.memlimit.is_none() && self.threads.is_automatic();
         let limit = if soft_limit {
             default_mt_memlimit()
@@ -353,13 +330,13 @@ impl CompressionOptions {
         }
     }
 
-    /// Returns the highest memory usage of the multi-threaded encoder using `threads` threads
-    /// with one of the filter chains of the Blocks `chains`.
+    /// Returns the highest memory usage of the multi-threaded encoder with `threads` threads
+    /// over `chains`.
     ///
     /// # Errors
     ///
-    /// Like upstream, options whose memory usage can't be calculated, such as a Block size
-    /// too large for the encoder, are unsupported: [`BackendError::OptionsError`].
+    /// Returns [`BackendError::OptionsError`] if the usage can't be calculated, e.g. for a
+    /// Block size too large for the encoder.
     pub(super) fn mt_memusage(
         &self,
         threads: u32,
@@ -389,11 +366,9 @@ pub(super) fn preset_filters(level: Compression) -> Result<Vec<FilterConfig>> {
     }])
 }
 
-/// Returns the amount of physical memory, or the amount upstream `xz` assumes by default if it
-/// cannot be determined.
+/// Returns the amount of physical memory, or 128 MiB if it can't be determined.
 ///
-/// Upstream bases the default memory usage limit of multi-threaded coding on it, as well as
-/// memory usage limits given as a percentage, such as `--memlimit=50%`.
+/// Percentage limits such as `--memlimit=50%` and [`default_mt_memlimit`] are based on it.
 pub fn total_ram() -> u64 {
     match lzma_safe::lzma_physmem() {
         0 => ASSUME_RAM,
@@ -401,13 +376,12 @@ pub fn total_ram() -> u64 {
     }
 }
 
-/// Returns the default memory usage limit of multi-threaded coding, a quarter of the
-/// physical memory (see [`total_ram`]) like in upstream `xz`, lowered to stay within the
-/// resource limits of the process on Unix like since XZ Utils 5.8.2.
+/// Returns the default limit for multi-threaded coding: a quarter of [`total_ram`], lowered
+/// to stay within the process resource limits on Unix.
 ///
-/// Upstream uses it as the limit of the multi-threaded encoder with an automatic number of
-/// threads and as the default of `--memlimit-mt-decompress`, the soft limit of the
-/// multi-threaded decoder (see [`DecompressionOptions::with_memlimit`]).
+/// It limits the multi-threaded encoder with automatic threads, and `xz` uses it as the
+/// default soft limit of the multi-threaded decoder
+/// ([`DecompressionOptions::with_memlimit`]).
 ///
 /// [`DecompressionOptions::with_memlimit`]: super::DecompressionOptions::with_memlimit
 pub fn default_mt_memlimit() -> u64 {
@@ -421,12 +395,11 @@ pub fn default_mt_memlimit() -> u64 {
     }
 }
 
-/// Lowers `limit` so that it stays [`RESOURCE_LIMIT_MARGIN`] below each of the resource
-/// limits `resource_limits`, like upstream `xz`.
+/// Lowers `limit` to stay [`RESOURCE_LIMIT_MARGIN`] below each of `resource_limits`.
 ///
-/// Exceeding a resource limit makes memory allocations fail, which makes liblzma fail
-/// instead of using fewer threads. A resource limit that leaves no room at all lowers the
-/// limit to one byte rather than to zero, which `--info-memory` treats specially.
+/// Hitting a resource limit makes allocations fail, and liblzma then fails instead of using
+/// fewer threads. A limit leaving no room gives one byte, not zero, which `--info-memory`
+/// treats specially.
 fn fit_to_resource_limits(limit: u64, resource_limits: &[u64]) -> u64 {
     resource_limits
         .iter()
@@ -440,12 +413,10 @@ fn fit_to_resource_limits(limit: u64, resource_limits: &[u64]) -> u64 {
         })
 }
 
-/// Returns the soft limits of the data segment and the address space of the process that
-/// are set, which upstream `xz` takes into account in the default memory usage limit of
-/// multi-threaded coding (see [`default_mt_memlimit`]).
+/// Returns the set soft limits of the data segment and the address space.
 ///
-/// Upstream also checks `RLIMIT_VMEM` where it differs from `RLIMIT_AS`, but on all the
-/// platforms that define it, it is the same limit. OpenBSD has no `RLIMIT_AS`.
+/// `RLIMIT_VMEM` isn't checked: wherever it is defined it equals `RLIMIT_AS`. OpenBSD has no
+/// `RLIMIT_AS`.
 #[cfg(unix)]
 // `rlim_t` is `u64` only on some platforms: it is `u32` on 32-bit Linux and `i64` on FreeBSD.
 #[allow(clippy::unnecessary_cast)]
@@ -482,30 +453,24 @@ fn resource_limits() -> Vec<u64> {
         .collect()
 }
 
-/// Returns the resource limits of the process that upstream `xz` takes into account,
-/// none outside Unix.
+/// Returns no resource limits outside Unix.
 #[cfg(not(unix))]
 fn resource_limits() -> Vec<u64> {
     Vec::new()
 }
 
-/// Reduces the dictionary size of the LZMA1 or LZMA2 filter in the filter chain `chain`,
-/// `filters`, in steps of one mebibyte until the memory usage of the encoder doesn't exceed
-/// `limit`, like upstream `xz`.
+/// Reduces the LZMA1/LZMA2 dictionary of chain `chain` in 1 MiB steps until the encoder fits
+/// in `limit`.
 ///
 /// # Returns
 ///
-/// The adjustment, or `None` if the limit is met without one.
+/// The adjustment, or `None` if the chain already fits.
 ///
 /// # Errors
 ///
-/// Returns [`BackendError::OptionsError`] if the memory usage of the filter chain cannot be
-/// calculated because liblzma doesn't support it, which upstream reports before
-/// compressing anything.
-///
-/// Returns [`Error::MemlimitTooLow`] if the limit is exceeded and `auto_adjust` is `false`,
-/// the chain has no LZMA1 or LZMA2 filter or even a dictionary of one mebibyte needs too
-/// much memory.
+/// Returns [`BackendError::OptionsError`] if liblzma can't calculate the memory usage, and
+/// [`Error::MemlimitTooLow`] if the limit is exceeded and `auto_adjust` is off, there is no
+/// LZMA filter, or even a 1 MiB dictionary is too large.
 fn fit_filters_to_memlimit(
     chain: u32,
     filters: &mut [FilterConfig],
@@ -609,9 +574,9 @@ mod tests {
         level9(Threading::Exact(2), limit)
     }
 
-    /// Like upstream, an automatic number of threads selects the multi-threaded encoder even
-    /// with one thread, as on a host with one processor, whereas one explicit thread selects
-    /// it only if it is forced. Flushing still requires the single-threaded encoder.
+    /// Automatic threads select the multi-threaded encoder even with one thread; one
+    /// explicit thread does only if forced. Flushing still requires the single-threaded
+    /// encoder.
     #[test]
     fn automatic_threads_use_mt_encoder_with_one_thread() {
         for threads in [Threading::Auto, Threading::Exact(0)] {
@@ -627,8 +592,8 @@ mod tests {
         assert!(options.with_force_mt(true).uses_mt_encoder(1));
     }
 
-    /// Like upstream, an explicit number of threads is used as is, regardless of the number
-    /// of processors of the host, unless the memory usage limit reduces it.
+    /// An explicit thread count is used as is, regardless of the host's processors, unless
+    /// the memory limit reduces it.
     #[test]
     fn explicit_threads_are_not_limited_by_processors() {
         let options = CompressionOptions::default().with_threads(Threading::Exact(64));
@@ -715,8 +680,8 @@ mod tests {
         assert!(setup.adjustments.is_empty());
     }
 
-    /// Like upstream `xz -T1 -9 --memlimit-compress=50MiB`, the 64 MiB dictionary is reduced
-    /// to 4 MiB.
+    /// The 64 MiB dictionary is reduced to 4 MiB, matching
+    /// `xz -T1 -9 --memlimit-compress=50MiB`.
     #[test]
     fn single_threaded_dictionary_is_reduced() {
         let setup = level9(Threading::Exact(1), LIMIT_50_MIB)
@@ -783,8 +748,8 @@ mod tests {
         );
     }
 
-    /// With `--no-adjust`, upstream fails instead of changing the compressed output and
-    /// reports the memory usage of the multi-threaded encoder with one thread.
+    /// Without auto-adjusting, compression fails instead of changing the output and reports
+    /// the usage of the multi-threaded encoder with one thread.
     #[test]
     fn no_adjust_fails_when_threads_are_not_enough() {
         let options = level9_mt(10 << 20).with_auto_adjust(false);
@@ -816,8 +781,7 @@ mod tests {
         ));
     }
 
-    /// If even a dictionary of one mebibyte needs too much memory, the memory usage with it
-    /// is reported like upstream does.
+    /// If even a 1 MiB dictionary needs too much memory, the usage with it is reported.
     #[test]
     fn too_low_limit_fails() {
         let mut filters = preset_filters(Compression::Level9).unwrap();
@@ -833,8 +797,8 @@ mod tests {
         ));
     }
 
-    /// Like upstream, switching to single-threaded mode is reported even if the limit
-    /// cannot be met after it.
+    /// Switching to single-threaded mode is reported even if the limit can't be met after
+    /// it.
     #[test]
     fn failure_reports_earlier_adjustments() {
         assert!(matches!(
@@ -878,9 +842,8 @@ mod tests {
         ));
     }
 
-    /// The automatic number of threads is reduced to meet a soft limit. The number of
-    /// threads is given explicitly, so many that the encoder exceeds the soft limit of any
-    /// host, rather than chosen from the processors of the host.
+    /// Automatic threads are reduced to meet the soft limit. The test passes a thread count
+    /// large enough to exceed the soft limit on any host.
     #[test]
     fn automatic_threads_are_reduced_to_soft_limit() {
         const THREADS: u32 = 4096;
@@ -929,8 +892,8 @@ mod tests {
         );
     }
 
-    /// Like upstream, the default limit of multi-threaded coding stays 64 MiB below each
-    /// resource limit, but never drops to zero.
+    /// The default multi-threaded limit stays 64 MiB below each resource limit but never
+    /// drops to zero.
     #[test]
     fn default_limit_fits_resource_limits() {
         const GIB: u64 = 1 << 30;
@@ -965,9 +928,8 @@ mod tests {
         filters
     }
 
-    /// Like upstream, only the filter chains of the Block list are used, the multi-threaded
-    /// encoder needs to meet the limit with each of them, and the dictionary size of each
-    /// chain that exceeds the limit is reduced separately.
+    /// Only the Block list chains are used, the multi-threaded encoder must fit with each of
+    /// them, and each chain's dictionary is reduced separately.
     #[test]
     fn block_filter_chains_are_fitted_separately() {
         let block = |chain| crate::options::BlockListEntry {
@@ -1016,8 +978,8 @@ mod tests {
         );
     }
 
-    /// Like upstream, without auto-adjusting the highest memory usage of the filter chains
-    /// is reported, and a chain of the Block list that isn't set is an error.
+    /// Without auto-adjusting, the highest usage of the chains is reported, and an unset
+    /// Block list chain is an error.
     #[test]
     fn block_filter_chain_errors() {
         let block = |chain| crate::options::BlockListEntry {
