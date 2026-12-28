@@ -19,6 +19,7 @@ mod tests {
     use std::io;
     use std::sync::{Arc, Mutex};
 
+    #[cfg(feature = "async")]
     use tokio::io::AsyncRead;
 
     use crate::options::DecompressionOptions;
