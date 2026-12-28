@@ -1,9 +1,7 @@
-//! XZ-compressed file diff and comparison utility
+//! XZ-compressed file diff and comparison utility.
 //!
-//! This utility compares XZ-compressed files without explicitly
-//! decompressing them to disk. Like the upstream `xzdiff` script, which is
-//! installed as `xzcmp` too, it compares them like `cmp` when the name it is
-//! invoked with contains `cmp`, and like `diff` otherwise.
+//! Compares the uncompressed contents of files without writing them to disk: like `cmp` when
+//! the invocation name contains `cmp`, like `diff` otherwise.
 
 use std::env;
 use std::ffi::OsString;
@@ -14,17 +12,15 @@ use xz_cli::{restore_default_sigpipe, script_write_stdout};
 mod compare;
 mod opts;
 
-/// Runs `xzdiff`, which also runs as `xzcmp`, `lzcmp` and `lzdiff`, the
-/// names that upstream installs as links to it.
+/// Runs `xzdiff`, also when invoked as `xzcmp`, `lzcmp` or `lzdiff`.
 pub(crate) fn main() {
     let argv0 = env::args_os().next().unwrap_or_default();
     let args: Vec<OsString> = env::args_os().skip(1).collect();
     let parsed = opts::parse_args(&argv0, &args);
 
-    // Like the shell running the upstream script, be terminated by the signals that it doesn't
-    // trap, also by `SIGPIPE`. Upstream traps signals only where it decompresses into
-    // temporary files because `/dev/fd` cannot be used, which is never the case here on Unix.
-    // Like those of upstream, diff or cmp and the decompressors are left running then.
+    // Die on `SIGPIPE` like the shell. The script traps signals only when it falls back to
+    // temporary files for lack of `/dev/fd`, which never happens here on Unix; the children
+    // are left running, as in the script.
     restore_default_sigpipe();
     if parsed.show_help {
         process::exit(print_usage(&parsed));
@@ -37,11 +33,7 @@ pub(crate) fn main() {
     process::exit(run(&parsed));
 }
 
-/// Execute the `xzdiff` or `xzcmp` command.
-///
-/// # Returns
-///
-/// Returns the exit code to use for the process:
+/// Compares the operands and returns the exit code:
 ///
 /// - `0`: no differences
 /// - `1`: differences found
@@ -67,10 +59,9 @@ fn run(parsed: &opts::ParsedArgs) -> i32 {
     )
 }
 
-/// Print usage text to stdout.
+/// Prints the usage text.
 ///
-/// The line `Report bugs to <xz@tukaani.org>.` that ends the usage of upstream is left
-/// out deliberately, like the addresses that `xz --help` leaves out.
+/// The `Report bugs to` line is left out on purpose, as in `xz --help`.
 ///
 /// Returns the exit status of [`script_write_stdout`].
 fn print_usage(parsed: &opts::ParsedArgs) -> i32 {
@@ -88,10 +79,9 @@ OPTIONs are the same as for '{compare_display}'.\n\n",
     script_write_stdout(&parsed.program_path, usage.as_bytes())
 }
 
-/// Print version text to stdout.
+/// Prints the version text.
 ///
-/// Like `xz --version`, the version deliberately names this implementation and its version
-/// number, where upstream prints `(XZ Utils) 5.8.4` after the name.
+/// Like `xz --version`, it names xz-rs rather than XZ Utils on purpose.
 ///
 /// Returns the exit status of [`script_write_stdout`].
 fn print_version(parsed: &opts::ParsedArgs) -> i32 {

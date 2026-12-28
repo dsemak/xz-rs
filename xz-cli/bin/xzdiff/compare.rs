@@ -1,22 +1,15 @@
 //! Comparison of possibly compressed files, shared by `xzdiff` and `xzcmp`.
 //!
-//! Like the upstream `xzdiff` script, which is installed as `xzcmp` too, compressed files are
-//! decompressed into pipes that `diff` or `cmp` reads, so that it reports the files by the
-//! same names as with upstream: when one file is compressed, it is read from standard input
-//! (`-`), and when both are, the first one is read from `/dev/fd/5` and the second one from
-//! standard input. Which files are compressed is decided from their names alone. Like
-//! upstream, the decompressors are separate processes, `xz` (see [`xz_command`]) for the
-//! formats that it supports.
+//! Compressed files are decompressed by separate processes (`xz`, see [`xz_command`], or the
+//! format's own tool) into pipes that `diff` or `cmp` reads, so the files are reported under
+//! the same names as by the `xzdiff` script: a single compressed file is read as `-`; with
+//! two, the first is `/dev/fd/5` and the second `-`. Compression is decided by name alone.
 //!
-//! When both files are compressed and the second one is `-`, it stands for the decompressed
-//! standard input, like with `- FILE` and with `diff` and `cmp`. This deliberately doesn't
-//! reproduce a bug of upstream, which runs the decompressor of the second file with
-//! `</dev/null`, so that `xzdiff FILE -` and `xzcmp FILE -` compare to empty input.
-//!
-//! If standard output is closed, upstream fails on `exec 3>&1` before comparing, with status 1
-//! and a message of the shell in bash. This deliberately doesn't reproduce that behaviour,
-//! which depends on the shell: the files are still compared, and `diff` or `cmp` reports that
-//! it fails to write the differences, which makes the status 2.
+//! Two deliberate deviations from the script:
+//! - With two compressed operands, a second `-` is the decompressed stdin, as with `- FILE`.
+//!   The script runs that decompressor with `</dev/null`, comparing against empty input.
+//! - With stdout closed, the files are still compared and the failed write of `diff` or `cmp`
+//!   gives status 2. The script fails on `exec 3>&1` first, in a shell-dependent way.
 
 use std::ffi::{OsStr, OsString};
 #[cfg(not(unix))]
@@ -31,15 +24,13 @@ use xz_cli::{
     ScriptCommand,
 };
 
-/// Environment variables of compressors that upstream unsets so that they don't affect the
-/// decompressors it runs.
+/// Compressor option variables unset so they don't affect the decompressors.
 const UNSET_ENV_VARS: &[&str] = &["GZIP", "BZIP", "BZIP2", "LZOP"];
 
 /// Operand that stands for standard input.
 const STDIN_OPERAND: &str = "-";
 
-/// File descriptor from which the comparison program reads the first file when both files
-/// are decompressed.
+/// Descriptor the comparison program reads the first file from when both are decompressed.
 #[cfg(unix)]
 const FIRST_FILE_FD: std::os::fd::RawFd = 5;
 
@@ -50,50 +41,42 @@ const FIRST_FILE_FD_PATH: &str = "/dev/fd/5";
 /// Exit status for errors.
 const EXIT_ERROR: i32 = 2;
 
-/// Names by which the program reports itself, like the upstream script.
+/// Names the program reports itself by.
 #[derive(Debug, Clone, Copy)]
 pub struct ProgramNames<'a> {
-    /// `argv[0]` as it is given, like `$0`, which is also `$0` of the shell that runs a
-    /// `DIFF` or `CMP` command.
+    /// `argv[0]` as given (`$0`), also `$0` of the shell running a `DIFF` or `CMP` command.
     pub argv0: &'a OsStr,
-    /// Prefix of the messages: [`argv0`](Self::argv0) converted lossily to UTF-8.
+    /// Message prefix: [`argv0`](Self::argv0) converted lossily to UTF-8.
     pub path: &'a str,
-    /// Name in the hint to run `--help`: the basename of `argv[0]`, like `${0##*/}`.
+    /// Basename of `argv[0]` (`${0##*/}`), used in the `--help` hint.
     pub name: &'a str,
-    /// `xzdiff` or `xzcmp`, like `$prog`, which names the temporary files that are used
-    /// where `/dev/fd` cannot be.
+    /// `xzdiff` or `xzcmp` (`$prog`), which names the temporary files used without `/dev/fd`.
     #[cfg(not(unix))]
     pub program: &'a str,
 }
 
-/// Restores the default action of `SIGCHLD` if the parent process has left it ignored.
+/// Restores the default `SIGCHLD` action in case the parent left it ignored.
 ///
-/// With `SIGCHLD` ignored, the kernel reaps child processes as soon as they exit, so their
-/// exit statuses are lost and their process IDs can be reused while this process still
-/// refers to them. A shell, like the one that runs the upstream script, waits for its child
-/// processes regardless.
-///
-/// Does nothing on non-Unix platforms.
+/// With `SIGCHLD` ignored, the kernel reaps children on exit, losing their statuses and
+/// freeing their PIDs for reuse. Does nothing on non-Unix platforms.
 pub fn restore_default_sigchld() {
-    // SAFETY: SIG_DFL is a valid action for SIGCHLD. signal() fails only for an invalid
-    // signal number.
+    // SAFETY: SIG_DFL is a valid action for SIGCHLD; signal() fails only for an invalid
+    // signal number, so its result is not checked.
     #[cfg(unix)]
     unsafe {
         libc::signal(libc::SIGCHLD, libc::SIG_DFL);
     }
 }
 
-/// Compares the (decompressed) contents of the operands with `compare_command` (`diff` or
-/// `cmp`), passing `compare_args` to it.
+/// Compares the decompressed operands with `compare_command` (`diff` or `cmp`) and
+/// `compare_args`.
 ///
-/// With a single operand, it is compared to the file whose name is that of the operand with
-/// the compression suffix removed.
+/// A single operand is compared to its own name without the compression suffix.
 ///
 /// # Returns
 ///
-/// Returns the exit status of the comparison program like a shell reports it, or `2` if an
-/// operand cannot be read, the operands are invalid or decompression fails. Errors are
-/// reported to stderr, prefixed with the path in `names`.
+/// The shell-style exit status of the comparison program, or `2` if an operand is unreadable,
+/// the operand count is wrong or decompression fails. Errors are reported to stderr.
 pub fn run(
     names: ProgramNames<'_>,
     compare_command: &ScriptCommand,
@@ -102,7 +85,7 @@ pub fn run(
 ) -> i32 {
     let program_name = names.path;
 
-    // Like upstream, check that the files can be read before doing anything else.
+    // Check that every file is readable before starting anything.
     for file in operands {
         if file.as_os_str() == STDIN_OPERAND {
             continue;
@@ -126,8 +109,8 @@ pub fn run(
                 );
                 return EXIT_ERROR;
             };
-            // Like upstream, which runs `xz -cd` here, data in an unknown format isn't
-            // passed through: the file name claims that it is compressed.
+            // No `-f` here: the name claims the file is compressed, so unknown data is an
+            // error rather than passed through.
             Invocation::piped(
                 [STDIN_OPERAND.into(), uncompressed_name(file.as_os_str())],
                 Feed::new(file, decompressor, false),
@@ -143,8 +126,7 @@ pub fn run(
                 {
                     Invocation::piped([STDIN_OPERAND.into(), STDIN_OPERAND.into()], feed1)
                 }
-                // Unlike upstream, `FILE -` compares to the decompressed standard input (see
-                // the module documentation).
+                // `FILE -` compares to the decompressed stdin (see the module docs).
                 (Some(feed1), Some(feed2)) => {
                     return compare_both_decompressed(
                         names,
@@ -175,9 +157,9 @@ pub fn run(
     execute(names, compare_command, compare_args, invocation)
 }
 
-/// Checks that `file` can be opened for reading, like `<"$file"` in upstream does.
+/// Checks that `file` can be opened for reading, like `<"$file"` in the shell.
 ///
-/// Like there, opening a FIFO waits for a writer. On Unix, `O_NOCTTY` keeps a terminal from
+/// Opening a FIFO waits for a writer, as in the shell. `O_NOCTTY` keeps a terminal from
 /// becoming the controlling terminal.
 fn check_readable(file: &Path) -> io::Result<()> {
     let mut options = OpenOptions::new();
@@ -193,8 +175,7 @@ fn check_readable(file: &Path) -> io::Result<()> {
 
 /// Compares two files that are both decompressed.
 ///
-/// The comparison program reads the first file from `/dev/fd/5` and the second one from
-/// standard input, like upstream does on systems that support `/dev/fd`.
+/// The comparison program reads the first file from `/dev/fd/5` and the second from stdin.
 #[cfg(unix)]
 fn compare_both_decompressed(
     names: ProgramNames<'_>,
@@ -213,9 +194,8 @@ fn compare_both_decompressed(
 
 /// Compares two files that are both decompressed.
 ///
-/// Like upstream does on systems that don't support `/dev/fd`, the second file is
-/// decompressed into a temporary directory first, and the comparison program reads the first
-/// file from standard input.
+/// Without `/dev/fd`, the second file is first decompressed into a temporary directory and
+/// the comparison program reads the first one from stdin.
 #[cfg(not(unix))]
 fn compare_both_decompressed(
     names: ProgramNames<'_>,
@@ -274,11 +254,9 @@ fn compare_both_decompressed(
 struct Invocation<'a> {
     /// File operands of the comparison program.
     files: [OsString; 2],
-    /// File whose decompressed contents are piped to standard input of the comparison
-    /// program. If `None`, it inherits standard input.
+    /// File decompressed into the comparison program's stdin; `None` inherits stdin.
     stdin: Option<Feed<'a>>,
-    /// File whose decompressed contents the comparison program reads from
-    /// [`FIRST_FILE_FD`].
+    /// File decompressed into [`FIRST_FILE_FD`].
     #[cfg(unix)]
     first_file_fd: Option<Feed<'a>>,
 }
@@ -294,8 +272,7 @@ impl<'a> Invocation<'a> {
         }
     }
 
-    /// Compares `files`, one of which is `-`, which stands for the decompressed contents of
-    /// `stdin`.
+    /// Compares `files`, where `-` stands for the decompressed `stdin` feed.
     fn piped(files: [OsString; 2], stdin: Feed<'a>) -> Self {
         Self {
             stdin: Some(stdin),
@@ -304,11 +281,9 @@ impl<'a> Invocation<'a> {
     }
 }
 
-/// Runs the comparison program as described by `invocation`, decompressing the files that
-/// it reads from pipes at the same time.
+/// Runs the comparison program for `invocation`, with the decompressors feeding its pipes.
 ///
-/// Returns the exit status of the comparison program like a shell reports it, or `2` if
-/// decompression failed.
+/// Returns its shell-style exit status, or `2` if decompression failed.
 fn execute(
     names: ProgramNames<'_>,
     compare_command: &ScriptCommand,
@@ -333,8 +308,7 @@ fn execute(
         Err(status) => *status,
     };
 
-    // Wait for all decompressors, not only until the first one that failed, also if the
-    // comparison program could not be started.
+    // Reap every decompressor, even after a failure or if the comparison program never ran.
     let statuses: Vec<i32> = feeders
         .into_iter()
         .map(|feeder| feeder.wait(program_name))
@@ -347,23 +321,22 @@ fn execute(
     }
 }
 
-/// Starts decompressing the files of `invocation` into pipes, and then the comparison program
-/// of `command`, which reads from them.
+/// Starts the decompressors of `invocation`, then the comparison program reading from them.
 ///
-/// The decompressors that have been started are added to `feeders`, also if starting another
-/// one or the comparison program fails.
+/// Started decompressors are pushed to `feeders` even if a later start fails, so the caller
+/// can reap them.
 ///
 /// # Errors
 ///
-/// Returns the exit status that a shell reports if the comparison program cannot be run, or
-/// `2` if a decompressor cannot be started. The error has been reported.
+/// The shell-style status if the comparison program cannot run, or `2` if a pipe cannot be
+/// created. The error has already been reported.
 fn start(
     program_name: &str,
     mut command: Command,
     invocation: Invocation<'_>,
     feeders: &mut Vec<Feeder>,
 ) -> Result<Child, i32> {
-    // Start decompressing the first file first, like upstream.
+    // Same start order as the script: first file first.
     #[cfg(unix)]
     let first_file_fd = match invocation.first_file_fd {
         Some(feed) => {
@@ -388,9 +361,8 @@ fn start(
     }
 
     let child = spawn(program_name, &mut command);
-    // Close the read ends of the pipes in this process (which the early returns above do as
-    // well), so that the decompressors aren't left blocked writing to them if the comparison
-    // program exits early or couldn't be started.
+    // Drop our copies of the read ends so the decompressors can't block on them if the
+    // comparison program exits early or failed to start.
     drop(command);
     #[cfg(unix)]
     drop(first_file_fd);
@@ -404,9 +376,8 @@ fn pass_as_first_file_fd(command: &mut Command, fd: &std::os::fd::OwnedFd) {
     use std::os::unix::process::CommandExt;
 
     let fd = fd.as_raw_fd();
-    // SAFETY: the closure only calls dup2() and fcntl(), which are async-signal-safe, so it
-    // can be run in the child process between fork() and exec(). `fd` stays open in this
-    // process until the child has been spawned.
+    // SAFETY: the closure calls only async-signal-safe dup2() and fcntl(), so it may run
+    // between fork() and exec(). `fd` stays open here until the child is spawned.
     unsafe {
         command.pre_exec(move || {
             if fd == FIRST_FILE_FD {
@@ -426,19 +397,16 @@ fn pass_as_first_file_fd(command: &mut Command, fd: &std::os::fd::OwnedFd) {
 /// Program that decompresses a file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Decompressor {
-    /// Run `xz --format=auto -qQ` (see [`xz_command`]). Like upstream, it reads its options
-    /// from `XZ_DEFAULTS` and `XZ_OPT` too, which may set e.g. a memory usage limit.
+    /// `xz --format=auto -qQ` (see [`xz_command`]). `XZ_DEFAULTS` and `XZ_OPT` still apply,
+    /// e.g. for a memory usage limit.
     Xz,
-    /// Run an external decompressor: its program and the arguments that precede the
-    /// decompression options.
+    /// An external decompressor: program and the arguments before the decompression options.
     External(&'static [&'static str]),
 }
 
-/// Selects the decompressor for the file `name` like upstream does, or returns `None` if
-/// the name doesn't have a compression suffix that upstream recognizes.
+/// Selects the decompressor for the file `name`, or `None` without a known suffix.
 ///
-/// Like the shell patterns of upstream, the suffixes are case-sensitive and may be preceded
-/// by `-` instead of `.`.
+/// Suffixes are case-sensitive and may follow `-` instead of `.`, as in the script's patterns.
 fn decompressor_for(name: &OsStr) -> Option<Decompressor> {
     let name = name.as_encoded_bytes();
     let has_suffix = |suffix: &[u8]| ends_with_separated(name, suffix);
@@ -482,9 +450,9 @@ fn ends_with_separated(name: &[u8], suffix: &[u8]) -> bool {
 
 /// Returns the name of the file that a single compressed operand `name` is compared to.
 ///
-/// Like upstream, the compression suffix is removed, and `.t*z` style suffixes are replaced
-/// with `.tar`. If upstream cannot remove the suffix (e.g. from `foo_z`), the name is empty,
-/// so the comparison program reports that the file doesn't exist.
+/// The compression suffix is removed and `.t*z`-style suffixes become `.tar`. A suffix the
+/// script's `expr` cannot strip (e.g. `foo_z`) gives an empty name, which the comparison
+/// program reports as missing.
 fn uncompressed_name(name: &OsStr) -> OsString {
     let bytes = name.as_encoded_bytes();
     let len = bytes.len();
@@ -523,11 +491,8 @@ fn uncompressed_name(name: &OsStr) -> OsString {
     }
 }
 
-/// Returns the name of the temporary file into which the second of two compressed operands,
-/// `name`, is decompressed when `/dev/fd` cannot be used.
-///
-/// Like upstream, this is the last component of `name` without the compression suffix, or
-/// `program_name` if that is empty.
+/// Returns the temporary file name for the second compressed operand `name` without
+/// `/dev/fd`: its last component minus the suffix, or `program_name` if that is empty.
 #[cfg(not(unix))]
 fn temporary_file_name(name: &Path, program_name: &str) -> OsString {
     // Like `expr "/$2" : '.*/\(.*\)[-.][ablmotxz2]*$'`.
@@ -578,11 +543,9 @@ impl<'a> Feed<'a> {
         }
     }
 
-    /// Returns how `file`, one of two operands, is decompressed, or `None` if it is compared
-    /// as is.
+    /// Returns how `file`, one of two operands, is decompressed, or `None` to compare it as is.
     ///
-    /// Like upstream, standard input and files whose names have a compression suffix are
-    /// decompressed, and data in an unknown format is copied unchanged.
+    /// Stdin and files with a compression suffix are decompressed; unknown data passes through.
     fn for_operand(file: &'a Path) -> Option<Self> {
         let decompressor = if file.as_os_str() == STDIN_OPERAND {
             Decompressor::Xz
@@ -638,12 +601,10 @@ impl<'a> Feed<'a> {
         command.stdout(writer);
         let feeder = match spawn(program_name, &mut command) {
             Ok(child) => Feeder::Child(child),
-            // Like a shell, compare with empty input from the decompressor that could not be
-            // run.
+            // Like a shell, compare against empty input when the decompressor can't run.
             Err(status) => Feeder::Failed(status),
         };
-        // Close the write end of the pipe in this process, so that the comparison program
-        // sees the end of the output once the decompressor exits.
+        // Drop our write end so the reader sees EOF once the decompressor exits.
         drop(command);
         Ok((reader, feeder))
     }
@@ -694,7 +655,8 @@ fn pipe(program_name: &str) -> Result<(io::PipeReader, io::PipeWriter), i32> {
     })
 }
 
-/// Prepares `command` to run like a command of the upstream script.
+/// Sets up the environment and `SIGPIPE` disposition of a child the way the script's shell
+/// would.
 fn prepare_child(command: &mut Command) {
     for var in UNSET_ENV_VARS {
         command.env_remove(var);
@@ -702,19 +664,18 @@ fn prepare_child(command: &mut Command) {
     inherit_ignored_sigpipe(command);
 }
 
-/// Starts `command`, reporting failure like a shell does (see [`script_spawn_failed`]).
+/// Starts `command`, reporting a failure like a shell (see [`script_spawn_failed`]).
 ///
 /// # Errors
 ///
-/// Returns the exit status a shell uses when it cannot run a command: `127` if the program
-/// was not found and `126` otherwise.
+/// The shell's status for an unrunnable command: `127` if not found, `126` otherwise.
 fn spawn(program_name: &str, command: &mut Command) -> Result<Child, i32> {
     command
         .spawn()
         .map_err(|err| script_spawn_failed(OsStr::new(program_name), command.get_program(), err))
 }
 
-/// Waits for `child` to exit and returns its exit status like a shell reports it.
+/// Waits for `child` and returns its exit status as a shell reports it.
 fn wait(program_name: &str, child: &mut Child) -> i32 {
     match child.wait() {
         Ok(status) => shell_exit_status(status).unwrap_or(EXIT_ERROR),
@@ -742,7 +703,7 @@ fn is_success_or_sigpipe(status: i32) -> bool {
 mod tests {
     use super::*;
 
-    /// Files are dispatched to the decompressors by name like upstream does.
+    /// Files are dispatched to the decompressors by their name suffix.
     #[test]
     fn decompressor_for_matches_suffix_patterns() {
         let cases: &[(Option<Decompressor>, &[&str])] = &[
@@ -795,7 +756,7 @@ mod tests {
         }
     }
 
-    /// The single operand is compared to the file named like upstream does.
+    /// A single operand is compared to its name with the compression suffix stripped.
     #[test]
     fn uncompressed_name_strips_suffix() {
         for (name, expected) in [
@@ -819,7 +780,7 @@ mod tests {
             ("foo.tbz2", "foo.tar"),
             ("foo.tzo", "foo.tar"),
             ("foo.tzst", "foo.tar"),
-            // Upstream cannot remove these suffixes.
+            // The script's `expr` cannot strip these suffixes.
             ("foo_z", ""),
             ("a.b_z", ""),
         ] {

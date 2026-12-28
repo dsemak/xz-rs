@@ -1,7 +1,6 @@
 //! Argument handling for `xzdiff` and `xzcmp`.
 //!
-//! Like the upstream `xzdiff` script, which is installed as `xzcmp` too, the name it is
-//! invoked with selects whether the files are compared like `cmp` or like `diff`.
+//! The invocation name selects whether files are compared like `cmp` or like `diff`.
 
 use std::env;
 use std::ffi::{OsStr, OsString};
@@ -9,7 +8,7 @@ use std::path::PathBuf;
 
 use xz_cli::{script_name, script_path, ScriptCommand};
 
-/// How the files are compared, which the name the program is invoked with selects.
+/// How the files are compared, chosen by the invocation name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
     /// Compare like `diff`, as `xzdiff` does.
@@ -19,11 +18,10 @@ pub enum Mode {
 }
 
 impl Mode {
-    /// Returns the mode of the program invoked as `program_name`, the basename of
-    /// `argv[0]`: like upstream, any name that contains `cmp` compares like `cmp`.
+    /// Returns the mode for `program_name` (the basename of `argv[0]`): any name containing
+    /// `cmp` selects [`Mode::Cmp`].
     ///
-    /// On Windows, where file names ignore case, the case of the name is ignored too, like
-    /// upstream puts the program name in lowercase on DOS-like systems.
+    /// The match ignores case on Windows, where file names do.
     pub fn from_program_name(program_name: &OsStr) -> Self {
         let name = program_name.as_encoded_bytes();
         let contains_cmp = if cfg!(windows) {
@@ -39,8 +37,7 @@ impl Mode {
         }
     }
 
-    /// Returns the name of the program in this mode, `xzdiff` or `xzcmp`, which upstream
-    /// prints in the version text and uses in the names of temporary files.
+    /// Returns `xzdiff` or `xzcmp`, used in the version text and temporary file names.
     pub fn program(self) -> &'static str {
         match self {
             Self::Diff => "xzdiff",
@@ -68,11 +65,10 @@ impl Mode {
 /// Parsed command-line arguments for `xzdiff` and `xzcmp`.
 #[derive(Debug, Clone)]
 pub struct ParsedArgs {
-    /// Name that prefixes the messages: `argv[0]` as it is given, like `$0` in upstream.
+    /// `argv[0]` as given (`$0`), which prefixes messages.
     pub program_path: OsString,
-    /// Name the program was invoked as (the basename of `argv[0]`), such as `lzcmp`, which
-    /// the usage and the hint to run `--help` are printed with like upstream does with
-    /// `${0##*/}`.
+    /// Basename of `argv[0]` (`${0##*/}`), such as `lzcmp`, used in the usage and the
+    /// `--help` hint.
     pub program_name: OsString,
     /// Whether the files are compared like `diff` or like `cmp`.
     pub mode: Mode,
@@ -81,7 +77,7 @@ pub struct ParsedArgs {
     pub compare_command: ScriptCommand,
     /// Options forwarded to the comparison command.
     pub compare_args: Vec<OsString>,
-    /// FILE1 [FILE2] operands as provided by the user.
+    /// `FILE1 [FILE2]` operands as provided by the user.
     pub operands: Vec<PathBuf>,
     /// Whether `--help` (or `--h*`) was requested.
     pub show_help: bool,
@@ -89,11 +85,10 @@ pub struct ParsedArgs {
     pub show_version: bool,
 }
 
-/// Parse the CLI arguments of the program invoked as `argv0`.
+/// Parses the arguments of the program invoked as `argv0`.
 ///
-/// This intentionally does *not* validate options: unknown flags are forwarded to the
-/// comparison command to match upstream behavior. Like upstream, parsing stops at the first
-/// `--help` or `--version`, so later arguments are ignored then.
+/// Options are not validated: they go to the comparison command. Parsing stops at the first
+/// `--help` or `--version`.
 pub fn parse_args(argv0: &OsStr, args: &[OsString]) -> ParsedArgs {
     let default_name = env!("CARGO_BIN_NAME");
     let program_path = script_path(argv0, default_name);
@@ -172,7 +167,7 @@ mod tests {
         assert!(parsed.operands == vec![PathBuf::from("a"), PathBuf::from("b")]);
     }
 
-    /// Like upstream, the first of `--help` and `--version` wins and ends parsing.
+    /// The first of `--help` and `--version` wins and ends parsing.
     #[test]
     fn parse_args_stops_at_first_help_or_version() {
         for (args, help, version) in [
@@ -187,8 +182,7 @@ mod tests {
         }
     }
 
-    /// Like upstream, any name that contains `cmp` compares like `cmp` and is reported as
-    /// `xzcmp`, and the names are taken from `argv[0]`.
+    /// Any name containing `cmp` selects `xzcmp`; the names come from `argv[0]`.
     #[test]
     fn parse_args_takes_mode_and_names_from_argv0() {
         let upper_cmp = if cfg!(windows) {
@@ -214,7 +208,7 @@ mod tests {
         }
     }
 
-    /// The name of the binary stands in for an empty `argv[0]`.
+    /// The name of the binary stands in for an empty `argv[0]`, and also selects the mode.
     #[test]
     fn parse_args_without_argv0_uses_binary_name() {
         let binary = env!("CARGO_BIN_NAME");
