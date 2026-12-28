@@ -62,7 +62,7 @@ fn sparse_data() -> Vec<u8> {
     data
 }
 
-// Test that compressing keeps a private input private and copies its timestamps.
+// Compressing keeps a private input private and copies its timestamps.
 add_test!(compress_preserves_mode_and_timestamps, async {
     let data = SAMPLE_TEXT.as_bytes();
     let mut fixture = Fixture::with_file("secret", data);
@@ -80,7 +80,7 @@ add_test!(compress_preserves_mode_and_timestamps, async {
     assert_attributes(&fixture.compressed_path("secret"), 0o600, times);
 });
 
-// Test that decompressing copies the mode and timestamps, with and without sparse output.
+// Decompressing copies the mode and timestamps, with and without sparse output.
 add_test!(decompress_preserves_mode_and_timestamps, async {
     let data = sparse_data();
     let mut fixture = Fixture::with_file("file", &data);
@@ -112,7 +112,7 @@ add_test!(decompress_preserves_mode_and_timestamps, async {
     }
 });
 
-// Test that the setuid, setgid and sticky bits are not copied when such inputs are accepted.
+// The setuid, setgid and sticky bits are not copied to the output.
 #[cfg(unix)]
 add_test!(special_mode_bits_are_not_copied, async {
     let mut fixture = Fixture::with_file("special", SAMPLE_TEXT.as_bytes());
@@ -130,7 +130,7 @@ add_test!(special_mode_bits_are_not_copied, async {
     }
 });
 
-// Test that the attributes of the output match those created by upstream xz.
+// The output gets the same mode, owner and timestamps as with upstream xz.
 #[cfg(unix)]
 add_test!(attributes_match_upstream, async {
     use std::os::unix::fs::MetadataExt;

@@ -2,7 +2,7 @@ use crate::add_test;
 use crate::common::{generate_random_data, Fixture, SAMPLE_TEXT};
 use crate::MB;
 
-// Our xz (format=lzma) -> system xz -d.
+// A `.lzma` file from our xz decompresses with upstream xz.
 add_test!(our_lzma_to_system_xz, async {
     const FILE_NAME: &str = "test.txt";
 
@@ -29,7 +29,8 @@ add_test!(our_lzma_to_system_xz, async {
     );
 });
 
-// Interop matrix for `--lzma1`: our encoder <-> system decoder and vice versa.
+// `.lzma` files made with various `--lzma1` options decode with the other implementation,
+// in both directions.
 add_test!(lzma1_interop_matrix, async {
     const FILE_NAME: &str = "test.txt";
 
@@ -47,7 +48,6 @@ add_test!(lzma1_interop_matrix, async {
     ];
 
     for opts in option_strings {
-        // Our encode -> system decode.
         let mut fixture = Fixture::with_file(FILE_NAME, data);
         let file_path = fixture.path(FILE_NAME);
         let lzma_path = fixture.lzma_path(FILE_NAME);
@@ -81,7 +81,7 @@ add_test!(lzma1_interop_matrix, async {
         );
         fixture.assert_files(&[FILE_NAME], &[data]);
 
-        // System encode -> our decode.
+        // And the other way round.
         let mut fixture = Fixture::with_file(FILE_NAME, data);
         let file_path = fixture.path(FILE_NAME);
         let lzma_path = fixture.lzma_path(FILE_NAME);
@@ -111,7 +111,7 @@ add_test!(lzma1_interop_matrix, async {
     }
 });
 
-// Test decompressing files created by system xz
+// Our xz decompresses a file compressed by upstream xz.
 add_test!(decompress_system_xz, async {
     const FILE_NAME: &str = "system_compressed.txt";
 
@@ -121,13 +121,11 @@ add_test!(decompress_system_xz, async {
     let file_path = fixture.path(FILE_NAME);
     let compressed_path = fixture.compressed_path(FILE_NAME);
 
-    // Compress with system xz if available
     if let Some(output) = fixture.run_upstream("xz", &["--keep", &file_path]).await {
         assert!(output.status.success());
 
         fixture.remove_file(FILE_NAME);
 
-        // Decompress with our xz
         let output = fixture.run_cargo("xz", &["-d", &compressed_path]).await;
         assert!(output.status.success());
 
@@ -135,7 +133,7 @@ add_test!(decompress_system_xz, async {
     }
 });
 
-// Test system xz decompressing our files
+// Upstream xz decompresses a file compressed by our xz.
 add_test!(system_decompress_our_xz, async {
     const FILE_NAME: &str = "our_compressed.txt";
 
@@ -145,13 +143,11 @@ add_test!(system_decompress_our_xz, async {
     let file_path = fixture.path(FILE_NAME);
     let compressed_path = fixture.compressed_path(FILE_NAME);
 
-    // Compress with our xz
     let output = fixture.run_cargo("xz", &["--keep", &file_path]).await;
     assert!(output.status.success());
 
     fixture.remove_file(FILE_NAME);
 
-    // Decompress with system xz if available
     if let Some(output) = fixture.run_upstream("xz", &["-d", &compressed_path]).await {
         assert!(output.status.success());
 
@@ -159,7 +155,7 @@ add_test!(system_decompress_our_xz, async {
     }
 });
 
-// Test cross-compatibility with system xz (bidirectional)
+// Files round-trip between our xz and upstream xz in both directions via stdout.
 add_test!(bidirectional_compatibility, async {
     const FILE_NAME_1: &str = "system_test.txt";
     const FILE_NAME_2: &str = "our_test.txt";
@@ -172,22 +168,18 @@ add_test!(bidirectional_compatibility, async {
     let compressed_path_1 = fixture.compressed_path(FILE_NAME_1);
     let compressed_path_2 = fixture.compressed_path(FILE_NAME_2);
 
-    // Try to compress with system xz
     if let Some(output) = fixture.run_upstream("xz", &["--keep", &file_path_1]).await {
         assert!(output.status.success());
 
-        // Decompress with our xz using stdout
         let output = fixture
             .run_cargo("xz", &["-d", "-c", &compressed_path_1])
             .await;
         assert!(output.status.success());
         assert!(output.stdout_raw == data);
 
-        // Compress with our xz
         let output = fixture.run_cargo("xz", &["-k", &file_path_2]).await;
         assert!(output.status.success());
 
-        // Decompress with system xz using stdout
         if let Some(output) = fixture
             .run_upstream("xz", &["--decompress", "--stdout", &compressed_path_2])
             .await
@@ -198,7 +190,7 @@ add_test!(bidirectional_compatibility, async {
     }
 });
 
-// Test compatibility with different compression levels
+// Upstream xz decompresses our output at several preset levels.
 add_test!(system_compatibility_levels, async {
     const FILE_NAME: &str = "level_compat.txt";
 
@@ -210,7 +202,6 @@ add_test!(system_compatibility_levels, async {
         let file_path = fixture.path(FILE_NAME);
         let compressed_path = fixture.compressed_path(FILE_NAME);
 
-        // Compress with our xz at specific level
         let output = fixture
             .run_cargo("xz", &[&format!("-{level}"), "-k", &file_path])
             .await;
@@ -221,7 +212,6 @@ add_test!(system_compatibility_levels, async {
 
         fixture.remove_file(FILE_NAME);
 
-        // Decompress with system xz if available
         if let Some(output) = fixture.run_upstream("xz", &["-d", &compressed_path]).await {
             assert!(
                 output.status.success(),
@@ -233,7 +223,7 @@ add_test!(system_compatibility_levels, async {
     }
 });
 
-// Test system xz with various formats
+// Our xz decompresses upstream output for various file names.
 add_test!(system_format_compatibility, async {
     const FILES: [&str; 3] = ["test.txt", "test.tar", "test"];
 
@@ -245,13 +235,11 @@ add_test!(system_format_compatibility, async {
         let file_path = fixture.path(file_name);
         let compressed_path = fixture.compressed_path(file_name);
 
-        // Compress with system xz if available
         if let Some(output) = fixture.run_upstream("xz", &["--keep", &file_path]).await {
             assert!(output.status.success(), "System xz failed for {file_name}");
 
             fixture.remove_file(file_name);
 
-            // Decompress with our xz
             let output = fixture.run_cargo("xz", &["-d", &compressed_path]).await;
             assert!(
                 output.status.success(),
@@ -263,7 +251,7 @@ add_test!(system_format_compatibility, async {
     }
 });
 
-// Test backward compatibility with large files
+// Upstream xz decompresses 1 MiB of random data compressed by our xz.
 add_test!(large_file_backward_compat, async {
     const FILE_NAME: &str = "large_compat.bin";
 
@@ -273,13 +261,11 @@ add_test!(large_file_backward_compat, async {
     let file_path = fixture.path(FILE_NAME);
     let compressed_path = fixture.compressed_path(FILE_NAME);
 
-    // Compress with our xz
     let output = fixture.run_cargo("xz", &["--keep", &file_path]).await;
     assert!(output.status.success());
 
     fixture.remove_file(FILE_NAME);
 
-    // Decompress with system xz if available
     if let Some(output) = fixture.run_upstream("xz", &["-d", &compressed_path]).await {
         assert!(output.status.success());
 
@@ -287,7 +273,7 @@ add_test!(large_file_backward_compat, async {
     }
 });
 
-// Test stdout compatibility
+// Both implementations write compressed data to stdout.
 add_test!(stdout_compatibility, async {
     const FILE_NAME: &str = "stdout_compat.txt";
 
@@ -296,16 +282,13 @@ add_test!(stdout_compatibility, async {
 
     let file_path = fixture.path(FILE_NAME);
 
-    // Compress with our xz to stdout
     let our_output = fixture.run_cargo("xz", &["-c", &file_path]).await;
     assert!(our_output.status.success());
 
-    // Compress with system xz to stdout if available
     if let Some(system_output) = fixture.run_upstream("xz", &["--stdout", &file_path]).await {
         assert!(system_output.status.success());
 
-        // Both compressed outputs should decompress to the same data
-        // (we don't compare compressed data directly as compression may differ slightly)
+        // The compressed bytes may legitimately differ, so they aren't compared.
         assert!(!our_output.stdout.is_empty());
         assert!(!system_output.stdout.is_empty());
     }

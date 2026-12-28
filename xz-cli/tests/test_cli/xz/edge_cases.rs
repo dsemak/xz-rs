@@ -14,7 +14,7 @@ use std::os::unix::ffi::{OsStrExt, OsStringExt};
 #[cfg(unix)]
 use std::path::PathBuf;
 
-// Test empty file handling
+// An empty file round-trips.
 add_test!(empty_file, async {
     const FILE_NAME: &str = "empty.txt";
 
@@ -23,11 +23,9 @@ add_test!(empty_file, async {
     let file_path = fixture.path(FILE_NAME);
     let compressed_path = fixture.compressed_path(FILE_NAME);
 
-    // Compress empty file
     let output = fixture.run_cargo("xz", &["-k", &file_path]).await;
     assert!(output.status.success());
 
-    // Decompress and verify
     let output = fixture
         .run_cargo("xz", &["-d", "-f", &compressed_path])
         .await;
@@ -36,7 +34,7 @@ add_test!(empty_file, async {
     fixture.assert_files(&[FILE_NAME], &[]);
 });
 
-// Test large file handling (10 MB)
+// A 10 MiB file round-trips.
 add_test!(large_file, async {
     const FILE_NAME: &str = "large.txt";
 
@@ -46,13 +44,11 @@ add_test!(large_file, async {
     let file_path = fixture.path(FILE_NAME);
     let compressed_path = fixture.compressed_path(FILE_NAME);
 
-    // Compress large file
     let output = fixture.run_cargo("xz", &["-k", &file_path]).await;
     assert!(output.status.success());
 
     fixture.remove_file(FILE_NAME);
 
-    // Decompress and verify
     let output = fixture
         .run_cargo("xz", &["-d", "-f", &compressed_path])
         .await;
@@ -61,37 +57,32 @@ add_test!(large_file, async {
     fixture.assert_files(&[FILE_NAME], &[&data]);
 });
 
-// Test corrupted file handling
+// Data in no known format fails -t and -d, and the input is kept.
 add_test!(corrupted_file, async {
     const FILE_NAME: &str = "corrupted.xz";
 
-    // Create a corrupted xz file
     let corrupted_data = b"This is not a valid xz file, just some random text";
     let mut fixture = Fixture::with_file(FILE_NAME, corrupted_data);
 
     let file_path = fixture.path(FILE_NAME);
 
-    // Test should fail gracefully
     let output = fixture.run_cargo("xz", &["-t", &file_path]).await;
     assert!(!output.status.success());
 
     let output = fixture.run_cargo("xz", &["-d", "-f", &file_path]).await;
     assert!(!output.status.success());
 
-    // Original corrupted file should still exist (with -f it stays)
     fixture.assert_files(&[FILE_NAME], &[corrupted_data]);
 });
 
-// Test binary file with all byte values
+// Data with every byte value round-trips.
 add_test!(binary_all_bytes, async {
     const FILE_NAME: &str = "all_bytes.bin";
 
-    // Create binary data with all possible byte values
     let mut binary_data = Vec::new();
     for i in 0x00..0xFF {
         binary_data.push(i);
     }
-    // Repeat pattern multiple times
     for _ in 0..1000 {
         binary_data.extend_from_slice(&[0x00, 0xFF, 0xAA, 0x55]);
     }
@@ -101,13 +92,11 @@ add_test!(binary_all_bytes, async {
     let file_path = fixture.path(FILE_NAME);
     let compressed_path = fixture.compressed_path(FILE_NAME);
 
-    // Compress binary file
     let output = fixture.run_cargo("xz", &["-k", &file_path]).await;
     assert!(output.status.success());
 
     fixture.remove_file(FILE_NAME);
 
-    // Decompress and verify
     let output = fixture
         .run_cargo("xz", &["-d", "-f", &compressed_path])
         .await;
@@ -116,7 +105,7 @@ add_test!(binary_all_bytes, async {
     fixture.assert_files(&[FILE_NAME], &[&binary_data]);
 });
 
-// Test file that cannot be compressed well (random data)
+// Incompressible random data round-trips.
 add_test!(incompressible_data, async {
     const FILE_NAME: &str = "random.dat";
 
@@ -126,20 +115,18 @@ add_test!(incompressible_data, async {
     let file_path = fixture.path(FILE_NAME);
     let compressed_path = fixture.compressed_path(FILE_NAME);
 
-    // Compress random data (likely won't compress well)
     let output = fixture.run_cargo("xz", &["-k", &file_path]).await;
     assert!(output.status.success());
 
     fixture.remove_file(FILE_NAME);
 
-    // Decompress and verify
     let output = fixture.run_cargo("xz", &["-d", &compressed_path]).await;
     assert!(output.status.success());
 
     fixture.assert_files(&[FILE_NAME], &[&data]);
 });
 
-// Test very small file (1 byte)
+// A one-byte file round-trips.
 add_test!(one_byte_file, async {
     const FILE_NAME: &str = "one_byte.txt";
 
@@ -160,7 +147,7 @@ add_test!(one_byte_file, async {
     fixture.assert_files(&[FILE_NAME], &[data]);
 });
 
-// Test file with null bytes
+// A file of NUL bytes round-trips.
 add_test!(null_bytes_file, async {
     const FILE_NAME: &str = "nulls.bin";
 
@@ -181,7 +168,7 @@ add_test!(null_bytes_file, async {
     fixture.assert_files(&[FILE_NAME], &[&data]);
 });
 
-// Test handling of already compressed file
+// A `.xz` file is not compressed again, even with -f.
 add_test!(already_compressed, async {
     const FILE_NAME: &str = "already.txt";
 
@@ -190,13 +177,11 @@ add_test!(already_compressed, async {
 
     let file_path = fixture.path(FILE_NAME);
 
-    // First compression
     let output = fixture.run_cargo("xz", &["-k", &file_path]).await;
     assert!(output.status.success());
 
     let compressed_path = fixture.compressed_path(FILE_NAME);
 
-    // Re-compressing in file mode is rejected even with -f (like upstream xz).
     let output = fixture
         .run_cargo("xz", &["-f", "-k", &compressed_path])
         .await;
@@ -207,7 +192,7 @@ add_test!(already_compressed, async {
     assert!(!fixture.file_exists(&format!("{FILE_NAME}.xz.xz")));
 });
 
-// Test decompression of non-existent file
+// Decompressing a missing file fails.
 add_test!(non_existent_file, async {
     let mut fixture = Fixture::with_file("dummy.txt", b"dummy");
 
@@ -217,7 +202,7 @@ add_test!(non_existent_file, async {
     assert!(!output.status.success());
 });
 
-// Test `xz -d` skips `.xz` files with an unknown suffix like upstream xz.
+// `xz -d` skips `.xz` data whose file name has an unknown suffix.
 add_test!(decompress_unknown_suffix_is_skipped, async {
     const FILE_NAME: &str = "unknown_suffix_input.bin";
 
@@ -237,8 +222,8 @@ add_test!(decompress_unknown_suffix_is_skipped, async {
     );
 });
 
-// Test `xz -d` reports input that isn't compressed as such rather than its suffix, like
-// upstream xz, which detects the format before it names the output file.
+// `xz -d` reports uncompressed input as unrecognized rather than complaining about its
+// suffix: the format is detected before the output name is derived.
 add_test!(decompress_unrecognized_input_with_unknown_suffix, async {
     let mut fixture = Fixture::with_files(&["b.txt", "b.gz"], &[b"plain\n", b"plain\n"]);
     let txt_path = fixture.path("b.txt");
@@ -255,8 +240,8 @@ add_test!(decompress_unrecognized_input_with_unknown_suffix, async {
     fixture.assert_files(&["b.txt", "b.gz"], &[b"plain\n", b"plain\n"]);
 });
 
-// Test `xz -d` reports input that isn't in the selected format instead of an existing
-// output file, and leaves that file alone even with `--force`, like upstream xz.
+// `xz -d` reports input in the wrong format instead of an existing output file, and leaves
+// that file alone even with `--force`.
 add_test!(decompress_unrecognized_input_keeps_existing_output, async {
     let mut fixture = Fixture::with_files(
         &["plain.xz", "plain", "empty.xz", "empty", "b.txt"],
@@ -298,9 +283,9 @@ add_test!(decompress_unrecognized_input_keeps_existing_output, async {
     assert!(fixture.file_exists("b.txt.xz"));
 });
 
-// Test `xz -d` reports a first Block that needs more memory than allowed or a corrupt Stream
-// Header instead of an existing output file, and leaves that file alone even with `--force`,
-// like upstream xz, which decodes the headers before it opens the output file.
+// Header errors (memory limit, corrupt Stream Header) are reported instead of an existing
+// output file, which is left alone even with `--force`: headers are decoded before the
+// output is opened.
 add_test!(decompress_header_errors_keep_existing_output, async {
     let mut fixture = Fixture::with_files(&["big", "bad"], &[b"big\n", b"bad\n"]);
     let big_path = fixture.path("big");
@@ -313,7 +298,7 @@ add_test!(decompress_header_errors_keep_existing_output, async {
     let bad_xz_path = fixture.compressed_path("bad");
     let big_xz = std::fs::read(&big_xz_path).unwrap();
     let mut bad_xz = std::fs::read(&bad_xz_path).unwrap();
-    // Change the Check ID in the Stream Flags, which no longer match their CRC32.
+    // Flip the Check ID so that the Stream Flags don't match their CRC32.
     bad_xz[7] ^= 1;
     std::fs::write(&bad_xz_path, &bad_xz).unwrap();
     std::fs::write(&big_path, b"existing\n").unwrap();
@@ -348,8 +333,8 @@ add_test!(decompress_header_errors_keep_existing_output, async {
     );
 });
 
-// Test `xz -d` warns about an unsupported integrity check before it reports an existing
-// output file, like upstream xz, which decodes the headers before it opens the output file.
+// The unsupported-check warning comes before the "File exists" error, since headers are
+// decoded before the output is opened.
 add_test!(
     decompress_unsupported_check_warning_precedes_existing_output,
     async {
@@ -375,8 +360,7 @@ add_test!(
     }
 );
 
-// Test `xz -d --format=raw` reports an existing output file without touching the input or
-// that file.
+// `xz -d --format=raw` reports an existing output file and touches neither file.
 add_test!(decompress_raw_keeps_existing_output, async {
     let mut fixture = Fixture::with_file("data", b"data\n");
     let data_path = fixture.path("data");
@@ -396,8 +380,8 @@ add_test!(decompress_raw_keeps_existing_output, async {
     fixture.assert_files(&["data", "data.raw"], &[b"data\n", &raw]);
 });
 
-// Test `xz -f` reports options that the encoder rejects without removing an existing output
-// file, like upstream xz, which creates the encoder before it opens the output file.
+// `xz -f` reports options the encoder rejects without removing an existing output file:
+// the encoder is created before the output is opened.
 add_test!(compress_invalid_options_keep_existing_output, async {
     let mut fixture = Fixture::with_files(&["data", "data.xz"], &[b"data\n", b"existing\n"]);
     let data_path = fixture.path("data");
@@ -416,7 +400,7 @@ add_test!(compress_invalid_options_keep_existing_output, async {
     fixture.assert_files(&["data", "data.xz"], &[b"data\n", b"existing\n"]);
 });
 
-// Test `-` as stdin in the middle of the file list.
+// A `-` between file operands compresses stdin to stdout and the files as usual.
 add_test!(dash_reads_stdin_in_middle, async {
     const FILE_1: &str = "file1.txt";
     const FILE_2: &str = "file2.txt";
@@ -431,8 +415,6 @@ add_test!(dash_reads_stdin_in_middle, async {
     let path_1 = fixture.path(FILE_1);
     let path_2 = fixture.path(FILE_2);
 
-    // `xz file - file2` should read stdin at '-' and write its output to stdout,
-    // while still processing the surrounding files normally.
     let output = fixture
         .run_with_stdin(
             BinaryType::cargo("xz"),
@@ -442,22 +424,19 @@ add_test!(dash_reads_stdin_in_middle, async {
         .await;
     assert!(output.status.success());
 
-    // Stdin chunk was compressed to stdout.
     let mut decoded = Vec::new();
     let mut reader = Cursor::new(output.stdout_raw);
     let res = decompress(&mut reader, &mut decoded, &DecompressionOptions::default());
     assert!(res.is_ok());
     assert!(decoded == stdin_data);
 
-    // File inputs were still compressed to their respective output files.
     assert!(fixture.file_exists(&format!("{FILE_1}.xz")));
     assert!(fixture.file_exists(&format!("{FILE_2}.xz")));
 
-    // Originals are kept due to `-k`.
     fixture.assert_files(&[FILE_1, FILE_2], &[data_1, data_2]);
 });
 
-// Test upstream behavior: `xz --list` does not accept stdin (`-`).
+// `xz --list` refuses `-` as standard input.
 add_test!(list_rejects_dash_stdin, async {
     let mut fixture = Fixture::with_file("dummy.txt", b"dummy");
 
@@ -472,7 +451,7 @@ add_test!(list_rejects_dash_stdin, async {
     assert!(output.stderr.contains("not support"));
 });
 
-// Test upstream behavior: `xz --list` does not accept stdin when no files are provided.
+// `xz --list` without files refuses to read standard input.
 add_test!(list_rejects_no_files_stdin, async {
     let mut fixture = Fixture::with_file("dummy.txt", b"dummy");
 
@@ -485,14 +464,8 @@ add_test!(list_rejects_no_files_stdin, async {
 
 /// Creates a file with a non-UTF-8 name inside the fixture directory.
 ///
-/// Returns `None` (after explaining why on stderr) when the filesystem refuses
-/// such names, so the caller can skip the test. APFS reports this as `EILSEQ`;
-/// some other filesystems with restricted name encodings (e.g. vfat) report
-/// `EINVAL` instead. Any other error fails the test.
-///
-/// Stable Rust has no runtime "ignore", so a skipped test is still reported as
-/// passing; the stderr note (visible with `--nocapture`) is the only sign that
-/// the check did not run on such a filesystem.
+/// Returns `None` with a note on stderr when the filesystem refuses such names (`EILSEQ` on
+/// APFS, `EINVAL` on e.g. vfat), so the caller can skip; the test then still shows as passed.
 #[cfg(unix)]
 fn create_non_utf8_file(fixture: &Fixture) -> Option<PathBuf> {
     let path = fixture
@@ -509,7 +482,7 @@ fn create_non_utf8_file(fixture: &Fixture) -> Option<PathBuf> {
     }
 }
 
-// Test that `xz --files` accepts non-UTF8 paths.
+// `xz --files` accepts non-UTF-8 paths.
 #[cfg(unix)]
 add_test!(files_accepts_non_utf8_paths, async {
     let mut fixture = Fixture::with_file("placeholder.txt", b"placeholder");
@@ -539,7 +512,7 @@ add_test!(files_accepts_non_utf8_paths, async {
     assert!(compressed_path.exists(), "compressed file was not created");
 });
 
-// Test that `xz --files0` accepts non-UTF8 paths.
+// `xz --files0` accepts non-UTF-8 paths.
 #[cfg(unix)]
 add_test!(files0_accepts_non_utf8_paths, async {
     let mut fixture = Fixture::with_file("placeholder.txt", b"placeholder");
@@ -567,10 +540,8 @@ add_test!(files0_accepts_non_utf8_paths, async {
     assert!(compressed_path.exists(), "compressed file was not created");
 });
 
-// Test upstream-like exit codes and continued processing across multiple files:
-// - one file succeeds
-// - one file produces a warning (skipped)
-// - one file produces a real error
+// With a successful file, a skipped one (warning) and a missing one (error), every file is
+// processed and the exit status is 1.
 add_test!(exit_codes_ok_warning_error, async {
     const OK_FILE: &str = "ok.txt";
     const WARNING_FILE: &str = "warning.txt.xz";
@@ -590,15 +561,13 @@ add_test!(exit_codes_ok_warning_error, async {
 
     assert_eq!(output.status.code(), Some(1));
 
-    // Successful file is still processed even if later files warn/error.
     assert!(fixture.file_exists(&format!("{OK_FILE}.xz")));
 
-    // Warning file is skipped (already has .xz suffix), so no .xz.xz is created.
     assert!(fixture.file_exists(WARNING_FILE));
     assert!(!fixture.file_exists(&format!("{WARNING_FILE}.xz")));
 });
 
-// Test that `xz -f` does not write through a symlink at the destination path.
+// `xz -f` replaces a symlink at the output path instead of writing through it.
 #[cfg(unix)]
 add_test!(force_does_not_overwrite_symlink_target, async {
     let mut fixture = Fixture::with_files(&["a", "victim"], &[b"input data", b"victim data"]);
@@ -618,7 +587,7 @@ add_test!(force_does_not_overwrite_symlink_target, async {
     fixture.assert_files(&["a"], &[b"input data"]);
 });
 
-// Test that `xz -f` does not destroy the input when the destination is a hard link to it.
+// `xz -f` doesn't destroy the input when the output path is a hard link to it.
 add_test!(force_with_destination_hard_linked_to_input, async {
     let data = SAMPLE_TEXT.as_bytes();
     let mut fixture = Fixture::with_file("b", data);
@@ -645,7 +614,7 @@ fn mkfifo(path: &str) {
     assert!(status.success(), "mkfifo failed");
 }
 
-// Test that a symlinked input is skipped unless --keep/--force/--stdout is given.
+// A symlinked input is skipped unless --keep, --force or --stdout is given.
 #[cfg(unix)]
 add_test!(input_symlink_is_skipped, async {
     let data = SAMPLE_TEXT.as_bytes();
@@ -673,7 +642,7 @@ add_test!(input_symlink_is_skipped, async {
     fixture.assert_files(&["target"], &[data]);
 });
 
-// Test that an input with more than one hard link is skipped unless --keep/--force is given.
+// An input with several hard links is skipped unless --keep or --force is given.
 add_test!(input_with_hard_links_is_skipped, async {
     let data = SAMPLE_TEXT.as_bytes();
     let mut fixture = Fixture::with_file("linked", data);
@@ -699,7 +668,7 @@ add_test!(input_with_hard_links_is_skipped, async {
     fixture.assert_files(&["other"], &[data]);
 });
 
-// Test that a directory is skipped without creating an output file.
+// A directory is skipped without creating an output file.
 add_test!(input_directory_is_skipped, async {
     let mut fixture = Fixture::with_file("placeholder", b"");
     std::fs::create_dir(fixture.path("dir")).unwrap();
@@ -720,7 +689,7 @@ add_test!(input_directory_is_skipped, async {
     assert!(!fixture.file_exists("dir.xz"));
 });
 
-// Test that a setuid input is skipped unless --keep/--force is given.
+// A setuid input is skipped unless --keep or --force is given.
 #[cfg(unix)]
 add_test!(input_setuid_is_skipped, async {
     use std::os::unix::fs::PermissionsExt;
@@ -751,7 +720,7 @@ add_test!(input_setuid_is_skipped, async {
     assert!(fixture.file_exists("setuid.xz"));
 });
 
-// Test that a FIFO is skipped without blocking when the output goes to a file or --list.
+// A FIFO is skipped without blocking when writing to a file or listing.
 #[cfg(unix)]
 add_test!(input_fifo_is_skipped_without_blocking, async {
     let mut fixture = Fixture::with_file("placeholder", b"");
@@ -772,7 +741,7 @@ add_test!(input_fifo_is_skipped_without_blocking, async {
     assert!(!fixture.file_exists("fifo.xz"));
 });
 
-// Test that a FIFO is read to the end with --stdout, waiting for a slow writer.
+// With --stdout a FIFO is read to the end, waiting for a slow writer.
 #[cfg(unix)]
 add_test!(stdout_reads_fifo_from_slow_writer, async {
     let data = generate_random_data(256 * 1024);
@@ -799,9 +768,8 @@ add_test!(stdout_reads_fifo_from_slow_writer, async {
     assert!(decoded == data);
 });
 
-// Test that decompressing a truncated file fails without leaving the partial output behind,
-// so that the input is kept and decompressing it again doesn't fail because the output
-// already exists.
+// Decompressing a truncated file removes the partial output and keeps the input, so a retry
+// fails the same way instead of on an existing output.
 add_test!(truncated_input_leaves_no_output, async {
     const FILE_NAME: &str = "truncated.txt";
 
@@ -833,8 +801,7 @@ add_test!(truncated_input_leaves_no_output, async {
     }
 });
 
-// Test that the input is not removed if it is replaced while it is compressed, which is only a
-// warning, like upstream.
+// An input replaced while it is compressed is not removed, with only a warning.
 #[cfg(unix)]
 add_test!(replaced_input_is_not_removed, async {
     const FILE_NAME: &str = "replaced";
@@ -843,9 +810,8 @@ add_test!(replaced_input_is_not_removed, async {
     let input = fixture.path(FILE_NAME);
     let moved = fixture.path("moved");
 
-    // The output is created once the input has been opened. Compressing the input takes
-    // much longer than replacing it then; if xz ever finished first, renaming the removed
-    // input would fail, so the test cannot pass by accident.
+    // Replace the input as soon as the output appears. Compression takes far longer; if xz
+    // ever won the race, renaming the removed input would fail rather than pass by accident.
     let replacer = {
         let input = input.clone();
         let output = PathBuf::from(fixture.compressed_path(FILE_NAME));
@@ -872,13 +838,12 @@ add_test!(replaced_input_is_not_removed, async {
     assert!(fixture.file_exists(&format!("{FILE_NAME}.xz")));
 });
 
-// Test that failing to remove the input is only a warning, like upstream.
+// Failing to remove the input is only a warning.
 #[cfg(target_os = "macos")]
 add_test!(failure_to_remove_input_is_a_warning, async {
     const FILE_NAME: &str = "immutable";
 
-    /// Sets the user immutable flag of a file while it is alive, so that the file can be
-    /// removed afterwards even if the test fails.
+    /// Keeps the user immutable flag set while alive, so cleanup works even if the test fails.
     struct Immutable(std::ffi::CString);
 
     impl Immutable {
@@ -915,9 +880,8 @@ add_test!(failure_to_remove_input_is_a_warning, async {
     assert!(fixture.file_exists(&format!("{FILE_NAME}.xz")));
 });
 
-// Test compressing stdin that is larger than the pipe buffers with one thread. The
-// single-threaded encoder writes compressed output while it is still reading its input, so
-// this deadlocks unless stdin is written while stdout is read.
+// Compressing stdin larger than the pipe buffers with one thread. The encoder writes while it
+// still reads, so this deadlocks unless stdin is fed while stdout is drained.
 add_test!(single_threaded_stdin_larger_than_pipe_buffer, async {
     let data = generate_random_data(4 * MB);
     let mut fixture = Fixture::with_file("dummy", b"");

@@ -1,7 +1,7 @@
-//! Output of `xz --list`, compared with that of upstream `xz` 5.8.
+//! Output of `xz --list`.
 //!
-//! The expected output is that of upstream `xz` in the C locale, where numbers have no
-//! thousands separators. If upstream `xz` is installed, the output is also compared with it.
+//! Runs in the C locale, so numbers have no thousands separators. If upstream `xz` is
+//! installed, its output is compared too.
 
 use crate::add_test;
 use crate::common::{Fixture, Vector};
@@ -12,9 +12,8 @@ fn fixture_with(names: &[&str]) -> Fixture {
     Fixture::with_vectors(&vectors)
 }
 
-/// Runs `xz` with `options` followed by the files `names` of `fixture` like upstream in the
-/// C locale, and returns its exit code, standard output and diagnostics with the directory
-/// of the fixture removed from the file names.
+/// Runs `xz` with `options` and the files `names` in the C locale, and returns its exit code,
+/// stdout and stderr with the fixture directory stripped from file names.
 async fn run_list(
     fixture: &mut Fixture,
     options: &[&str],
@@ -526,7 +525,7 @@ add_test!(list_masks_non_printable_characters_in_names, async {
     );
 });
 
-// Like upstream, --list is refused with formats other than .xz before any file is listed.
+// --list is refused with formats other than .xz before any file is listed.
 add_test!(list_refuses_formats_other_than_xz, async {
     let names = ["good-1-check-crc32.xz"];
     let mut fixture = fixture_with(&names);
@@ -588,9 +587,8 @@ add_test!(list_shows_totals_beyond_vli_max, async {
     );
 });
 
-// Like upstream since 5.8.4, a total that doesn't fit in 64 bits is a fatal error after the
-// file that makes it overflow has been listed: no more files are listed, and no totals are
-// written.
+// A total that overflows 64 bits is fatal right after the file that caused it: no more
+// files and no totals (upstream behaves so since 5.8.4).
 add_test!(list_fails_when_totals_overflow, async {
     let names = ["a.xz", "b.xz", "c.xz", "d.xz"];
     let mut fixture = Fixture::with_files(&names, &[&MAX_UNCOMPRESSED_SIZE_XZ[..]; 4]);
@@ -626,8 +624,8 @@ add_test!(list_fails_when_totals_overflow, async {
     );
 });
 
-// Like upstream since 5.8.4, listing the upstream test file whose Index claims a third of
-// the 64-bit range three times is an error rather than showing totals that wrapped around.
+// Listing three times a file whose Index claims a third of the 64-bit range fails instead
+// of showing wrapped-around totals.
 add_test!(list_fails_when_huge_index_totals_overflow, async {
     let name = "bad-1-index-huge-uncomp.xz";
     let mut fixture = fixture_with(&[name]);
@@ -644,9 +642,8 @@ add_test!(list_fails_when_huge_index_totals_overflow, async {
     assert_eq!(stdout, file.repeat(3));
 });
 
-// Like upstream, the memory usage limit applies to the Indexes of all Streams together, so
-// a file of many Streams can need more memory than the limit although each of its Indexes
-// fits in it.
+// The memory limit applies to the Indexes of all Streams together, so a file of many
+// Streams can exceed it although each Index fits.
 add_test!(list_applies_memlimit_to_indexes_of_all_streams, async {
     let stream = Vector::bundled("good-1-check-crc64.xz");
     let streams = stream.data().repeat(100);

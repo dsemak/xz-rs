@@ -8,7 +8,7 @@ const LOREM_PREFIX: &[u8] = b"Lorem ipsum dolor sit amet, cons";
 const TIFF_PREFIX: &[u8] = b"II*\0";
 const ARM64_PREFIX: &[u8] = b"\x00\x00\x00\x94\xff\xff\xff\x97";
 
-// Test good `.xz` vectors with exact known output.
+// Good `.xz` vectors decode to their known output.
 add_test!(good_xz_vectors_decode_expected_output, async {
     let exact_vectors = vec![
         Vector::bundled("good-0-empty.xz"),
@@ -63,7 +63,7 @@ add_test!(good_xz_vectors_decode_expected_output, async {
     }
 });
 
-// Test complex `.xz` vectors that exercise filter chains and larger outputs.
+// `.xz` vectors with filter chains and larger outputs decode correctly.
 add_test!(good_xz_vectors_decode_complex_payloads, async {
     let lorem_vectors = [
         Vector::bundled("good-1-3delta-lzma2.xz"),
@@ -159,7 +159,7 @@ add_test!(good_xz_vectors_decode_complex_payloads, async {
     assert!(output.stdout_raw.starts_with(TIFF_PREFIX));
 });
 
-// Test corrupt `.xz` vectors are rejected during integrity checks.
+// Corrupt `.xz` vectors fail the integrity test.
 add_test!(bad_xz_vectors_are_rejected, async {
     let bad_vectors = [
         Vector::bundled("bad-0-backward_size.xz"),
@@ -226,8 +226,8 @@ add_test!(bad_xz_vectors_are_rejected, async {
     }
 });
 
-// The Indexes of the test files added in XZ Utils 5.8.4 are rejected like upstream, after
-// the data before them has been written, whether decompressing, testing or listing.
+// The bad Indexes of the XZ Utils 5.8.4 test files are rejected after the data before them
+// is written, whether decompressing, testing or listing.
 add_test!(bad_index_vectors_are_rejected, async {
     let cases: [(&str, &[&str], &str); 5] = [
         ("bad-0-index-1.xz", &["-dc"], ""),
@@ -255,7 +255,7 @@ add_test!(bad_index_vectors_are_rejected, async {
     }
 });
 
-// Test `xz -l` rejects the index uncompressed-size overflow vector.
+// `xz -l` rejects an Index whose uncompressed size overflows.
 add_test!(bad_xz_index_uncomp_overflow_rejected_in_list_mode, async {
     let vector = Vector::bundled("bad-3-index-uncomp-overflow.xz");
     let mut fixture = Fixture::with_vector(&vector);
@@ -265,7 +265,7 @@ add_test!(bad_xz_index_uncomp_overflow_rejected_in_list_mode, async {
     assert!(!output.stderr.is_empty());
 });
 
-// Test unsupported `.xz` vectors that must fail cleanly.
+// Unsupported `.xz` vectors fail cleanly.
 add_test!(unsupported_xz_vectors_fail_cleanly, async {
     let rejected_vectors = [
         Vector::bundled("unsupported-block_header.xz"),
@@ -295,7 +295,7 @@ add_test!(unsupported_xz_vectors_fail_cleanly, async {
     }
 });
 
-// Test unsupported integrity check `.xz` vectors warn with exit code 2.
+// An unsupported integrity check is a warning with exit status 2.
 add_test!(unsupported_xz_integrity_check_warns, async {
     let vector = Vector::bundled("unsupported-check.xz");
     let mut fixture = Fixture::with_vector(&vector);
@@ -312,7 +312,7 @@ add_test!(unsupported_xz_integrity_check_warns, async {
     );
 });
 
-// Test `-qQ` suppresses unsupported-check warning while decoding successfully.
+// `-qQ` silences the unsupported-check warning and exits with status 0.
 add_test!(
     unsupported_xz_integrity_check_q_q_succeeds_without_warning,
     async {
@@ -328,8 +328,7 @@ add_test!(
     }
 );
 
-// Test that `-Q` alone keeps the unsupported-check warning from affecting the exit status
-// but still reports it, like upstream.
+// `-Q` alone still prints the unsupported-check warning but keeps the exit status 0.
 add_test!(unsupported_xz_integrity_check_no_warn_still_warns, async {
     let vector = Vector::bundled("unsupported-check.xz");
     let mut fixture = Fixture::with_vector(&vector);
@@ -348,12 +347,12 @@ add_test!(unsupported_xz_integrity_check_no_warn_still_warns, async {
     );
 });
 
-/// Warning that upstream `xz` reports for every Stream whose integrity check isn't supported.
+/// Warning printed for every Stream whose integrity check isn't supported.
 const UNSUPPORTED_CHECK_WARNING: &str =
     "(stdin): Unsupported type of integrity check; not verifying file integrity";
 
-// Test that `xz -dc` and `xz -t` warn about every concatenated Stream whose integrity check
-// isn't supported, not only about the first Stream, like upstream.
+// `xz -dc` and `xz -t` warn about every concatenated Stream with an unsupported check, not
+// just the first.
 add_test!(unsupported_check_warns_for_every_stream, async {
     let supported = Vector::bundled("good-1-check-crc32.xz");
     let unsupported = Vector::bundled("unsupported-check.xz");
@@ -386,8 +385,8 @@ add_test!(unsupported_check_warns_for_every_stream, async {
     }
 });
 
-// Test that the warning about a Stream whose integrity check isn't supported is still
-// reported, before the error, when a later Stream is corrupt, like upstream.
+// The unsupported-check warning is still printed, before the error, when a later Stream is
+// corrupt.
 add_test!(unsupported_check_warning_precedes_later_error, async {
     let unsupported = Vector::bundled("unsupported-check.xz");
     let corrupt = Vector::bundled("bad-1-check-crc32.xz");
@@ -408,11 +407,9 @@ add_test!(unsupported_check_warning_precedes_later_error, async {
     }
 });
 
-// Test that the warning about a Stream whose integrity check isn't supported is printed as
-// soon as its Stream Header is reached, like upstream: after the data of the files before,
-// but before the data decompressed after it, with stdout and stderr going to the same pipe.
-// Like upstream, the data of the Streams before it in the same file, which is small enough,
-// is still buffered then.
+// The unsupported-check warning is printed as soon as its Stream Header is reached: after
+// the output of earlier files but before later output, with stdout and stderr on one pipe.
+// Small output of earlier Streams in the same file is still buffered at that point.
 #[cfg(unix)]
 add_test!(unsupported_check_warning_precedes_later_output, async {
     let supported = Vector::bundled("good-1-check-crc32.xz");
@@ -473,9 +470,8 @@ add_test!(unsupported_check_warning_precedes_later_output, async {
     );
 });
 
-// Test that failing to print the warning about a Stream whose integrity check isn't
-// supported doesn't stop processing the files, but makes the exit status an error like
-// upstream. Writing to stderr fails because it is a file larger than the file size limit.
+// Failing to print the unsupported-check warning doesn't stop processing but makes the exit
+// status 1. Stderr is a file already past the file size limit, so writing to it fails.
 #[cfg(unix)]
 add_test!(unsupported_check_warning_print_failure_is_an_error, async {
     let supported = Vector::bundled("good-1-check-crc32.xz");
@@ -508,8 +504,7 @@ add_test!(unsupported_check_warning_print_failure_is_an_error, async {
     }
 });
 
-// Test that `--single-stream` warns only about the first Stream and that `--ignore-check`
-// doesn't warn at all, like upstream.
+// `--single-stream` warns only about the first Stream and `--ignore-check` not at all.
 add_test!(unsupported_check_warning_follows_decoded_streams, async {
     let supported = Vector::bundled("good-1-check-crc32.xz");
     let unsupported = Vector::bundled("unsupported-check.xz");
@@ -542,7 +537,7 @@ add_test!(unsupported_check_warning_follows_decoded_streams, async {
     assert_eq!(output.stdout_raw, HELLO_WORLD.repeat(2));
 });
 
-// Test bad `.lzma` vectors are rejected by `xz -dc`.
+// `xz -dc` rejects bad `.lzma` vectors.
 add_test!(bad_lzma_vectors_are_rejected_by_xz, async {
     let bad_vectors = [
         Vector::bundled("bad-unknown_size-without_eopm.lzma"),
@@ -562,7 +557,7 @@ add_test!(bad_lzma_vectors_are_rejected_by_xz, async {
     }
 });
 
-// Test core `.lz` vectors that `xz` auto-detects and decodes successfully.
+// `xz` auto-detects and decodes good `.lz` vectors.
 add_test!(good_lzip_vectors_decode_expected_output, async {
     let good_vectors = [
         Vector::bundled("good-1-v0.lz"),
@@ -587,7 +582,7 @@ add_test!(good_lzip_vectors_decode_expected_output, async {
     }
 });
 
-// Test `.lz` v0 with trailing bytes must still decode.
+// A version 0 `.lz` file with trailing bytes still decodes.
 add_test!(lzip_v0_trailing_bytes_are_ignored, async {
     let vector = Vector::bundled("good-1-v0-trailing-1.lz");
     let mut fixture = Fixture::with_vector(&vector);
@@ -598,7 +593,7 @@ add_test!(lzip_v0_trailing_bytes_are_ignored, async {
     assert_eq!(output.stdout_raw.as_slice(), HELLO_WORLD);
 });
 
-// Test corrupt and unsupported `.lz` vectors are rejected.
+// Corrupt and unsupported `.lz` vectors are rejected.
 add_test!(bad_and_unsupported_lzip_vectors_are_rejected, async {
     let rejected_vectors = [
         Vector::bundled("bad-1-v0-uncomp-size.lz"),
@@ -631,7 +626,7 @@ add_test!(bad_and_unsupported_lzip_vectors_are_rejected, async {
     }
 });
 
-// Test `xz -d` auto-decodes upstream `.lz` lzip files.
+// `xz -d --suffix=.lz` decodes an lzip file to a file.
 add_test!(lzip_lz_format_via_xz, async {
     const EXPECTED: &[u8] = b"Hello\nWorld!\n";
 

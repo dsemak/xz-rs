@@ -21,9 +21,9 @@ async fn block_sizes(fixture: &mut Fixture, compressed: &[u8]) -> Vec<u64> {
         .collect()
 }
 
-// Test that the Blocks end where `--block-size` and `--block-list` say, in single-threaded
-// and multi-threaded mode and with the last value of a repeated option, and that the output
-// is identical to upstream. `-T+1` selects the multi-threaded encoder with one thread.
+// Blocks end where `--block-size` and `--block-list` say, in single- and multi-threaded mode,
+// the last of repeated options wins, and the output matches upstream byte for byte. `-T+1`
+// selects the multi-threaded encoder with one thread.
 add_test!(block_size_and_list_set_block_boundaries, async {
     let data = generate_random_data(20_000);
     let cases: &[(&[&str], &[u64])] = &[
@@ -78,10 +78,9 @@ add_test!(block_size_and_list_set_block_boundaries, async {
     }
 });
 
-// Test that invalid values of `--block-size` and `--block-list` are reported like upstream
-// does, as is a filter chain number in `--block-list` that isn't set with `--filters1` to
-// `--filters9`, and a Block size too large for the multi-threaded encoder, which `-T+1`
-// selects with one thread.
+// Invalid `--block-size` and `--block-list` values are rejected, as are a `--block-list` chain
+// number without a matching `--filtersN` and a Block size too large for the multi-threaded
+// encoder.
 add_test!(block_options_report_invalid_values, async {
     let cases: &[(&[&str], &str)] = &[
         (
@@ -141,8 +140,8 @@ add_test!(block_options_report_invalid_values, async {
     }
 });
 
-// Test that `--block-list` is ignored with a warning unless compressing to `.xz`, which then
-// doesn't check its filter chain numbers, and that `--block-size` is ignored silently.
+// Outside `.xz` compression, `--block-list` is ignored with a warning (its chain numbers
+// unchecked) and `--block-size` is ignored silently.
 add_test!(block_list_ignored_unless_compressing_to_xz, async {
     const WARNING: &str = "xz: --block-list is ignored unless compressing to the .xz format";
 
@@ -172,8 +171,8 @@ add_test!(block_list_ignored_unless_compressing_to_xz, async {
     }
 });
 
-// Test that `--flush-timeout` switches to single-threaded mode like upstream, with a warning
-// unless a single thread was asked for, and that it is refused with filters that can't flush.
+// `--flush-timeout` switches to single-threaded mode, warning unless -T1 was given, and is
+// refused with filters that can't flush.
 add_test!(flush_timeout_uses_single_threaded_mode, async {
     const WARNING: &str = "xz: Switching to single-threaded mode due to --flush-timeout";
 
@@ -207,7 +206,7 @@ add_test!(flush_timeout_uses_single_threaded_mode, async {
         );
     }
 
-    // An invalid filter chain is reported without the warning, as upstream reports it first.
+    // An invalid filter chain is reported before the warning would be, so it never appears.
     for args in [
         &["-c", "-T+1", "--filters=bogus", "--flush-timeout=100"][..],
         &["-c", "-T+1", "--lzma1=preset=1", "--flush-timeout=100"],
@@ -224,9 +223,8 @@ add_test!(flush_timeout_uses_single_threaded_mode, async {
     }
 });
 
-// Test that with `--flush-timeout`, the data read so far is compressed and written out once no
-// more input has arrived for the timeout, so that it can be decompressed while the input is
-// still open.
+// With `--flush-timeout`, pending data is flushed once input stalls for the timeout, so it
+// can be decompressed while the input is still open.
 #[cfg(unix)]
 add_test!(flush_timeout_flushes_pending_output, async {
     use std::io::{Read, Write};

@@ -1,24 +1,20 @@
-//! The progress indicator of `xz --verbose` when compressing, decompressing and testing,
-//! compared with that of upstream `xz` 5.8.
+//! The progress indicator of `xz --verbose` when compressing, decompressing and testing.
 //!
-//! Standard error is not a terminal, so like upstream, only the final statistics of each file
-//! are shown, after the name of the file. The files are small enough to be processed within
-//! a second, after which upstream would also show the elapsed time. The number of threads
-//! is given explicitly, so that the statistics don't depend on the number of processors.
+//! Standard error is not a terminal, so only the final statistics of each file are shown.
+//! The files are small enough to be processed within a second, so no elapsed time is shown.
+//! The thread count is explicit so that the statistics don't depend on the machine.
 
 use crate::add_test;
 #[cfg(unix)]
 use crate::common::{find_upstream_binary, generated_random, strip_program_names, BinaryType};
 use crate::common::{Fixture, Vector};
 
-/// Data of the file `hello`, which upstream `xz -T1` compresses to 72 bytes.
+/// Data of the file `hello`, which `xz -T1` compresses to 72 bytes.
 const HELLO: &[u8] = b"Hello\nWorld!\n";
 
-/// Creates a fixture with the bundled test vectors `good-1-check-crc32.xz` and
-/// `unsupported-check.xz` (68 bytes of `.xz` data decompressing to 13 bytes each, the latter
-/// with an integrity check that isn't supported) and `good-0-empty.xz` (32 bytes of `.xz`
-/// data decompressing to nothing), together with the file `hello` holding [`HELLO`], `bad.xz` in
-/// no known format and `trunc.xz`, which is `good-1-check-crc32.xz` without its last byte.
+/// Creates a fixture with `good-1-check-crc32.xz` and `unsupported-check.xz` (68 B -> 13 B
+/// each), `good-0-empty.xz` (32 B -> 0 B), `hello` holding [`HELLO`], `bad.xz` in no known
+/// format and `trunc.xz`, which is `good-1-check-crc32.xz` without its last byte.
 fn fixture() -> Fixture {
     let vectors = [
         Vector::bundled("good-1-check-crc32.xz"),
@@ -34,9 +30,8 @@ fn fixture() -> Fixture {
     fixture
 }
 
-/// Runs `xz` with `options` followed by the files `names` of `fixture` like upstream in the
-/// C locale with `stdin` as standard input, and returns its exit code and diagnostics with
-/// the directory of the fixture removed from the file names.
+/// Runs `xz` with `options` and the files `names` in the C locale, and returns its exit code
+/// and diagnostics with the fixture directory stripped from file names.
 async fn run_xz(
     fixture: &mut Fixture,
     options: &[&str],
@@ -56,8 +51,8 @@ async fn run_xz(
     (output.status.code(), output.stderr.replace(&dir, ""))
 }
 
-// Like upstream, testing with --verbose shows the sizes and the ratio of each file, where a
-// ratio above 9.999 or of nothing is shown as "> 9.999", and nothing more with -vv or -Q.
+// Testing with --verbose shows the sizes and ratio of each file ("> 9.999" for a ratio above
+// that or of empty output), and nothing more with -vv or -Q.
 add_test!(verbose_test_shows_final_statistics, async {
     let mut fixture = fixture();
     let names = ["good-1-check-crc32.xz", "good-0-empty.xz"];
@@ -109,9 +104,8 @@ add_test!(verbose_test_shows_final_statistics, async {
     assert_eq!(stderr, "xz: bad.xz: File format not recognized\n");
 });
 
-// Like upstream, a warning about a Stream whose integrity check isn't supported that is
-// reached after data has been processed follows the statistics so far, which are shown
-// again once the file has been processed.
+// A warning about an unsupported check in a later Stream is preceded by the statistics so
+// far, and the final statistics follow once the file is done.
 add_test!(
     verbose_shows_statistics_before_later_unsupported_check,
     async {
@@ -141,9 +135,8 @@ add_test!(
     }
 );
 
-// Like upstream, the statistics of data processed before an error are shown before the
-// error and again after it, with the completion percentage of the file, in the order of the
-// files.
+// Statistics of the data processed before an error are shown both before and after the
+// error message, with the completion percentage.
 add_test!(verbose_shows_statistics_around_errors, async {
     let mut fixture = fixture();
     let names = ["trunc.xz", "missing.xz", "good-1-check-crc32.xz"];
@@ -161,12 +154,10 @@ add_test!(verbose_shows_statistics_around_errors, async {
     );
 });
 
-// Like upstream, the statistics of the multi-threaded decoder after an error count the
-// input and output that its threads have processed, as with one thread, rather than the
-// input passed to the decoder and the output it has returned. Both Blocks of `multi.xz`
-// have their sizes in their headers, so they are decoded by threads, and the second one is
-// corrupt, so the progress of the threads when decoding fails doesn't depend on timing.
-// The expected sizes are those of the output of the vendored liblzma encoder.
+// After an error, the multi-threaded decoder reports what its threads have processed, the
+// same as with one thread. Both Blocks of `multi.xz` are decoded by threads and the second
+// one is corrupt, so the reported progress doesn't depend on timing. The expected sizes
+// are those of the bundled liblzma encoder.
 add_test!(
     verbose_statistics_of_multithreaded_decoder_after_error,
     async {
@@ -215,16 +206,11 @@ add_test!(
     }
 );
 
-// Like upstream, which prints the memory needed after the error "Memory usage limit
-// reached" as a message of its own, the statistics so far are shown before each line, as
-// they are before every message while a file is processed. The first Stream of `m09.xz`
-// needs less memory than the limit, the second one more.
+// Both lines of the memory limit error are preceded by the statistics so far. Only the
+// second Stream of `m09.xz` exceeds the limit.
 //
-// Upstream 5.8.4 shows the compressed size of the statistics instead of the memory needed
-// on the second line ("5332 B MiB of memory is required"), as `progress_sizes()` overwrites
-// the static buffer of `message_mem_needed()` that holds the formatted number. That bug
-// isn't copied: the memory needed is shown as without `--verbose`. So upstream may show
-// either line, in case a later version fixes the bug.
+// Upstream 5.8.4 has a bug that prints "5332 B MiB of memory is required"; it isn't copied,
+// but upstream is allowed either line.
 #[cfg(unix)]
 add_test!(verbose_shows_statistics_before_each_line_of_error, async {
     let mut fixture = fixture();
@@ -270,13 +256,9 @@ add_test!(verbose_shows_statistics_before_each_line_of_error, async {
     }
 });
 
-/// Runs the `xz` at `program` with `options` followed by the file `name` of `fixture` in
-/// the C locale like [`run_xz`], with standard output written to the file `out` of
-/// `fixture`, and with the size of the files it writes limited to `limit` bytes and `SIGXFSZ`
-/// ignored, so that writing more fails with `EFBIG`.
-///
-/// Returns the exit code and the diagnostics with the directory of the fixture and the
-/// program name removed.
+/// Runs `program` like [`run_xz`] with standard output going to the file `out` and the file
+/// size limited to `limit` bytes (with `SIGXFSZ` ignored), so that writing more fails with
+/// `EFBIG`. Returns the exit code and the diagnostics without directory and program names.
 #[cfg(unix)]
 async fn run_with_file_size_limit(
     program: &str,
@@ -299,8 +281,7 @@ async fn run_with_file_size_limit(
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
     // SAFETY: signal(), getrlimit() and setrlimit() are async-signal-safe, and `rlimit` is
-    // valid for writing. Only the soft limit is set, since lowering the hard limit isn't
-    // needed.
+    // valid for writing.
     unsafe {
         command.pre_exec(move || {
             let mut rlimit = libc::rlimit {
@@ -328,11 +309,8 @@ async fn run_with_file_size_limit(
     )
 }
 
-// Like upstream, the statistics shown before and after an error writing the output count the
-// output until the write that failed and the input processed to produce it, not output that
-// a buffer would have held when it was lost. Writing fails once the output reaches the file
-// size limit. Like upstream, the encoder and the decoder write their output in chunks of
-// 8 KiB, whether to a file or to standard output.
+// After a write error, the statistics count the output up to the failed write and the input
+// used to produce it. Output is written in 8 KiB chunks, to files and stdout alike.
 #[cfg(unix)]
 add_test!(
     verbose_statistics_after_write_error_count_output_written,
@@ -391,10 +369,8 @@ add_test!(
     }
 );
 
-// Like upstream, the decoder writes its output only once it fills a buffer of 8 KiB, rather
-// than after each step of the decoder, so that the output it has produced when writing fails
-// is the output written before and the 8 KiB that failed to be written. The file size limit
-// is a multiple of 8 KiB, so that the write that fails is the first one past it.
+// The decoder writes only full 8 KiB buffers, so after a write error the statistics count
+// exactly the buffers written plus the one that failed. The limit is a multiple of 8 KiB.
 #[cfg(unix)]
 add_test!(
     verbose_statistics_after_write_error_count_full_output_buffers,
@@ -425,8 +401,8 @@ add_test!(
     }
 );
 
-// Like upstream, compressing shows the compressed size first too, data in an unknown format
-// copied with -dcf is counted as such, and standard input is named "(stdin)".
+// Compressing also shows the compressed size first, data passed through by -dcf is counted
+// as is, and standard input is named "(stdin)".
 add_test!(verbose_shows_statistics_of_each_operation, async {
     let mut fixture = fixture();
     let (code, stderr) = run_xz(&mut fixture, &["-zcv", "-T1"], &["hello"], b"").await;
@@ -443,8 +419,7 @@ add_test!(verbose_shows_statistics_of_each_operation, async {
     assert_eq!(stderr, "(stdin): 68 B / 13 B = 5.231\n");
 });
 
-// Like upstream, nothing more than the statistics is shown when the output is written to a
-// file and the input is removed. Upstream isn't run too, as the input is gone by then.
+// Only the statistics are shown when writing to a file and removing the input.
 add_test!(verbose_shows_only_statistics_when_removing_input, async {
     let mut fixture = Fixture::with_file("hello", HELLO);
     let dir = format!("{}/", fixture.root_dir_path().display());
@@ -483,7 +458,7 @@ add_test!(verbose_shows_only_statistics_when_removing_input, async {
     );
 });
 
-// Like upstream, --robot is refused before any file is processed unless listing.
+// --robot is refused before any file is processed unless listing.
 add_test!(robot_is_refused_unless_listing, async {
     let mut fixture = fixture();
     for options in [

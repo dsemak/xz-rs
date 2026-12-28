@@ -3,7 +3,7 @@ use std::fs;
 use crate::add_test;
 use crate::common::{generated_random, BinaryType, Fixture, SAMPLE_TEXT};
 
-// Test .xz format compatibility
+// A file compressed to `.xz` decompresses back to the original.
 add_test!(xz_format, async {
     const FILE_NAME: &str = "test.txt";
 
@@ -13,20 +13,18 @@ add_test!(xz_format, async {
     let file_path = fixture.path(FILE_NAME);
     let compressed_path = fixture.compressed_path(FILE_NAME);
 
-    // Compress to .xz format
     let output = fixture.run_cargo("xz", &["-k", &file_path]).await;
     assert!(output.status.success());
 
     fixture.remove_file(FILE_NAME);
 
-    // Decompress .xz file
     let output = fixture.run_cargo("xz", &["-d", &compressed_path]).await;
     assert!(output.status.success());
 
     fixture.assert_files(&[FILE_NAME], &[data]);
 });
 
-// Test file without extension
+// A file name without an extension round-trips.
 add_test!(no_extension, async {
     const FILE_NAME: &str = "README";
 
@@ -36,20 +34,18 @@ add_test!(no_extension, async {
     let file_path = fixture.path(FILE_NAME);
     let compressed_path = fixture.compressed_path(FILE_NAME);
 
-    // Compress file without extension
     let output = fixture.run_cargo("xz", &["-k", &file_path]).await;
     assert!(output.status.success());
 
     fixture.remove_file(FILE_NAME);
 
-    // Decompress
     let output = fixture.run_cargo("xz", &["-d", &compressed_path]).await;
     assert!(output.status.success());
 
     fixture.assert_files(&[FILE_NAME], &[data]);
 });
 
-// Test file with multiple dots
+// A file name with several dots round-trips.
 add_test!(multiple_dots, async {
     const FILE_NAME: &str = "archive.tar.backup.txt";
 
@@ -59,20 +55,18 @@ add_test!(multiple_dots, async {
     let file_path = fixture.path(FILE_NAME);
     let compressed_path = fixture.compressed_path(FILE_NAME);
 
-    // Compress file with multiple dots
     let output = fixture.run_cargo("xz", &["-k", &file_path]).await;
     assert!(output.status.success());
 
     fixture.remove_file(FILE_NAME);
 
-    // Decompress
     let output = fixture.run_cargo("xz", &["-d", &compressed_path]).await;
     assert!(output.status.success());
 
     fixture.assert_files(&[FILE_NAME], &[data]);
 });
 
-// Test different file types
+// Files with common extensions round-trip.
 add_test!(various_extensions, async {
     const FILES: [&str; 5] = [
         "document.txt",
@@ -90,13 +84,11 @@ add_test!(various_extensions, async {
         let file_path = fixture.path(file_name);
         let compressed_path = fixture.compressed_path(file_name);
 
-        // Compress
         let output = fixture.run_cargo("xz", &["-k", &file_path]).await;
         assert!(output.status.success(), "Failed for {file_name}");
 
         fixture.remove_file(file_name);
 
-        // Decompress
         let output = fixture.run_cargo("xz", &["-d", &compressed_path]).await;
         assert!(output.status.success(), "Failed for {file_name}");
 
@@ -104,7 +96,7 @@ add_test!(various_extensions, async {
     }
 });
 
-// Test file with leading dots (hidden files)
+// A hidden file (leading dot) round-trips.
 add_test!(hidden_file, async {
     const FILE_NAME: &str = ".hidden";
 
@@ -125,7 +117,7 @@ add_test!(hidden_file, async {
     fixture.assert_files(&[FILE_NAME], &[data]);
 });
 
-// Test file with special characters in name
+// A file name with `-`, `_` and dots round-trips.
 add_test!(special_chars_in_name, async {
     const FILE_NAME: &str = "file-with_special.chars.txt";
 
@@ -146,7 +138,7 @@ add_test!(special_chars_in_name, async {
     fixture.assert_files(&[FILE_NAME], &[data]);
 });
 
-// Test .tar.xz handling (common combination)
+// `archive.tar` becomes `archive.tar.xz` and back.
 add_test!(tar_xz_format, async {
     const FILE_NAME: &str = "archive.tar";
 
@@ -156,21 +148,19 @@ add_test!(tar_xz_format, async {
     let file_path = fixture.path(FILE_NAME);
     let compressed_path = fixture.compressed_path(FILE_NAME);
 
-    // Compress .tar to .tar.xz
     let output = fixture.run_cargo("xz", &["-k", &file_path]).await;
     assert!(output.status.success());
     assert!(fixture.file_exists("archive.tar.xz"));
 
     fixture.remove_file(FILE_NAME);
 
-    // Decompress .tar.xz back to .tar
     let output = fixture.run_cargo("xz", &["-d", &compressed_path]).await;
     assert!(output.status.success());
 
     fixture.assert_files(&[FILE_NAME], &[data]);
 });
 
-// Test `xz --format=lzma` creates `.lzma` output and is decodable.
+// `xz --format=lzma` writes a `.lzma` file that `xz -d` decodes.
 add_test!(lzma_format_via_xz, async {
     const FILE_NAME: &str = "test.txt";
 
@@ -180,7 +170,6 @@ add_test!(lzma_format_via_xz, async {
     let file_path = fixture.path(FILE_NAME);
     let lzma_path = fixture.lzma_path(FILE_NAME);
 
-    // Compress to .lzma using xz
     let output = fixture
         .run_cargo("xz", &["--format=lzma", "-k", &file_path])
         .await;
@@ -189,14 +178,13 @@ add_test!(lzma_format_via_xz, async {
 
     fixture.remove_file(FILE_NAME);
 
-    // Decompress .lzma back using xz auto decoder
     let output = fixture.run_cargo("xz", &["-d", &lzma_path]).await;
     assert!(output.status.success(), "xz -d failed: {}", output.stderr);
 
     fixture.assert_files(&[FILE_NAME], &[data]);
 });
 
-// Test `.xz` mode accepts `--lzma2` together with a custom suffix.
+// `.xz` mode accepts `--lzma2` together with a custom suffix.
 add_test!(xz_format_with_lzma2_suffix_roundtrip, async {
     const FILE_NAME: &str = "lzma2_suffix.txt";
     const XZ_FILE: &str = "lzma2_suffix.txt.foo";
@@ -227,7 +215,7 @@ add_test!(xz_format_with_lzma2_suffix_roundtrip, async {
     assert!(!fixture.file_exists(XZ_FILE));
 });
 
-// Test raw mode accepts an explicit suffix in file mode for compression and decompression.
+// Raw mode works on files when a suffix is given.
 add_test!(raw_format_with_suffix_roundtrip, async {
     const FILE_NAME: &str = "raw_suffix.txt";
     const RAW_FILE: &str = "raw_suffix.txt.foo";
@@ -274,7 +262,7 @@ add_test!(raw_format_with_suffix_roundtrip, async {
     assert!(!fixture.file_exists(RAW_FILE));
 });
 
-// Test raw mode still rejects file mode when no suffix is available for renaming.
+// Raw mode refuses to work on files when there is no suffix to use.
 add_test!(raw_format_without_suffix_rejected_in_file_mode, async {
     const FILE_NAME: &str = "raw_no_suffix.txt";
     const RAW_FILE: &str = "raw_no_suffix.txt.foo";
@@ -320,7 +308,7 @@ add_test!(raw_format_without_suffix_rejected_in_file_mode, async {
     assert!(!fixture.file_exists(FILE_NAME));
 });
 
-// Test raw mode detects implicit stdout when reading from stdin.
+// Raw mode writes to stdout when reading stdin.
 add_test!(raw_format_stdin_writes_to_stdout, async {
     let mut fixture = Fixture::with_file("stdin-anchor.txt", b"anchor");
 
@@ -335,8 +323,7 @@ add_test!(raw_format_stdin_writes_to_stdout, async {
     assert!(!output.stdout_raw.is_empty());
 });
 
-// Test that, like upstream, raw mode without --suffix is not refused when only standard input
-// is named, as its output is written to stdout.
+// Raw mode needs no --suffix when only standard input is named, as output goes to stdout.
 add_test!(raw_format_stdin_operands_do_not_require_suffix, async {
     let mut fixture = Fixture::with_file("stdin-anchor.txt", b"anchor");
 
@@ -352,7 +339,7 @@ add_test!(raw_format_stdin_operands_do_not_require_suffix, async {
     assert!(!output.stdout_raw.is_empty());
 });
 
-// Test raw mode reports empty input as truncated, from stdin and from files, like upstream.
+// Raw mode reports empty input as truncated, from stdin and from files.
 add_test!(raw_format_empty_input_is_unexpected_end, async {
     const FILE_NAME: &str = "empty.raw";
 
@@ -384,8 +371,8 @@ add_test!(raw_format_empty_input_is_unexpected_end, async {
     assert!(output.stdout_raw.is_empty());
 });
 
-// Test input after a raw or `.lzma` stream is corrupt data, and is ignored with
-// `--single-stream`, like upstream: neither format can be concatenated.
+// Neither raw nor `.lzma` streams can be concatenated, so trailing input is corrupt data,
+// ignored with `--single-stream`.
 add_test!(raw_and_lzma_formats_reject_trailing_input, async {
     let mut fixture = Fixture::with_file("stdin-anchor.txt", b"anchor");
 
@@ -429,9 +416,8 @@ add_test!(raw_and_lzma_formats_reject_trailing_input, async {
     }
 });
 
-// Test the output decoded before an error is written, like upstream, also when the decoder
-// detects the error in the same step: a complete stream followed by a corrupt `.xz` Stream
-// or by a second `.lzma` stream (which can't be concatenated), from stdin and from a file.
+// Output decoded before an error is written, even when the error is found in the same
+// decoder step: a stream followed by a corrupt `.xz` Stream or a second `.lzma` stream.
 add_test!(output_before_corrupt_stream_is_written, async {
     const FILE_NAME: &str = "corrupt";
     let mut fixture = Fixture::with_file(FILE_NAME, b"");
@@ -449,8 +435,7 @@ add_test!(output_before_corrupt_stream_is_written, async {
         let stream = compressed.stdout_raw;
         let mut second_stream = stream.clone();
         if format == "--format=xz" {
-            // Corrupt the CRC32 of the Stream Header, which follows the magic bytes and the
-            // Stream Flags.
+            // Corrupt the Stream Header CRC32.
             second_stream[8] ^= 0x01;
         }
         inputs.push([stream, second_stream].concat());
@@ -476,8 +461,8 @@ add_test!(output_before_corrupt_stream_is_written, async {
     }
 });
 
-// Test that decompressing a Stream corrupted in the middle writes the data decoded before
-// the corruption was detected, and the same data as upstream when it's installed.
+// A Stream corrupted in the middle yields the data decoded before the corruption, the same
+// as upstream when it is installed.
 add_test!(output_before_corruption_is_written, async {
     const FILE_NAME: &str = "random.bin";
     const CORRUPT_NAME: &str = "corrupt.xz";
@@ -505,8 +490,8 @@ add_test!(output_before_corruption_is_written, async {
             format!("xz: {corrupt_path}: Compressed data is corrupt\n"),
             "byte {index}"
         );
-        // The data hardly compresses, so the data before the corrupt byte is about as
-        // long as the compressed data before it.
+        // The data barely compresses, so about as much output as input precedes the
+        // corrupt byte.
         let intact = index * 9 / 10;
         assert!(output.stdout_raw.len() >= intact, "byte {index}");
         assert!(
@@ -516,7 +501,7 @@ add_test!(output_before_corruption_is_written, async {
     }
 });
 
-// Test `-dc` rejects input that isn't compressed, from stdin and from files, like upstream.
+// `-dc` rejects uncompressed input, from stdin and from files.
 add_test!(
     decompress_stdout_rejects_unknown_input_without_force,
     async {
@@ -548,7 +533,7 @@ add_test!(
     }
 );
 
-// Test `-dcf` copies unrecognized stdin and files verbatim between decompressed files.
+// `-dcf` copies unrecognized stdin and files verbatim between decompressed files.
 add_test!(decompress_stdout_force_copies_unknown_input, async {
     const PLAIN: &str = "plain.txt";
     const EMPTY: &str = "empty";
@@ -598,7 +583,7 @@ add_test!(decompress_stdout_force_copies_unknown_input, async {
     fixture.assert_files(&[PLAIN, EMPTY], &[b"plain\n", b""]);
 });
 
-// Test `-dcf` copies input that isn't in the format selected with `--format` unchanged.
+// `-dcf` copies input that isn't in the `--format` format unchanged.
 add_test!(decompress_stdout_force_copies_other_formats, async {
     const FILE_NAME: &str = "data.txt";
 
@@ -639,7 +624,7 @@ add_test!(decompress_stdout_force_copies_other_formats, async {
     );
 });
 
-// Test `--force` doesn't copy unrecognized input when testing or decompressing to a file.
+// `--force` doesn't copy unrecognized input when testing or decompressing to a file.
 add_test!(force_without_stdout_rejects_unknown_input, async {
     const FILE_NAME: &str = "plain.xz";
 
@@ -668,7 +653,7 @@ add_test!(force_without_stdout_rejects_unknown_input, async {
     assert!(!fixture.file_exists("plain"));
 });
 
-// Test raw mode rejects --files without a suffix because it cannot derive output names.
+// Raw mode rejects --files without a suffix, as it can't derive output names.
 add_test!(raw_format_files_requires_suffix, async {
     const FILE_NAME: &str = "raw_files_input.txt";
     const LIST_FILE: &str = "raw_files_list.txt";
@@ -694,7 +679,7 @@ add_test!(raw_format_files_requires_suffix, async {
     assert!(!fixture.file_exists("raw_files_input.txt.foo"));
 });
 
-// Test raw mode accepts --files when an explicit suffix is provided.
+// Raw mode accepts --files with an explicit suffix.
 add_test!(raw_format_files_accepts_suffix, async {
     const FILE_NAME: &str = "raw_files_suffix_input.txt";
     const LIST_FILE: &str = "raw_files_suffix_list.txt";
@@ -724,7 +709,7 @@ add_test!(raw_format_files_accepts_suffix, async {
     assert!(fixture.file_exists(RAW_FILE));
 });
 
-// Test raw mode rejects --files0 without a suffix because it cannot derive output names.
+// Raw mode rejects --files0 without a suffix, as it can't derive output names.
 add_test!(raw_format_files0_requires_suffix, async {
     const FILE_NAME: &str = "raw_files0_input.txt";
     const LIST_FILE: &str = "raw_files0_list.bin";
@@ -753,7 +738,7 @@ add_test!(raw_format_files0_requires_suffix, async {
     assert!(!fixture.file_exists("raw_files0_input.txt.foo"));
 });
 
-// Test raw mode accepts --files0 when an explicit suffix is provided.
+// Raw mode accepts --files0 with an explicit suffix.
 add_test!(raw_format_files0_accepts_suffix, async {
     const FILE_NAME: &str = "raw_files0_suffix_input.txt";
     const LIST_FILE: &str = "raw_files0_suffix_list.bin";
@@ -786,7 +771,7 @@ add_test!(raw_format_files0_accepts_suffix, async {
     assert!(fixture.file_exists(RAW_FILE));
 });
 
-// Test file already with .xz extension
+// A `.xz` file isn't compressed again, even with -f.
 add_test!(already_xz_extension, async {
     const FILE_NAME: &str = "file.xz";
 
@@ -795,7 +780,6 @@ add_test!(already_xz_extension, async {
 
     let file_path = fixture.path(FILE_NAME);
 
-    // Compress file that already has .xz extension
     let output = fixture.run_cargo("xz", &["-f", "-k", &file_path]).await;
     assert!(!output.status.success());
     assert!(output
@@ -804,7 +788,7 @@ add_test!(already_xz_extension, async {
     assert!(!fixture.file_exists("file.xz.xz"));
 });
 
-// Test Unicode filename
+// A non-ASCII file name round-trips.
 add_test!(unicode_filename, async {
     const FILE_NAME: &str = "тест.txt";
 

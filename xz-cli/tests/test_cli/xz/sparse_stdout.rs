@@ -1,10 +1,8 @@
-//! Tests of the sparse output written to standard output that is a regular file.
+//! Sparse output when standard output is a regular file.
 //!
-//! Like upstream `xz`, decompressed data is written to such a standard output by seeking over
-//! blocks of zeros, also when the file is opened for appending, but not when writing doesn't
-//! start at the end of the file. If the upstream binary of the reference release is installed,
-//! it is run the same way, and it must write the same output, sparsely if ours does. Whether
-//! the output is sparse is checked only if the file system creates holes.
+//! Decompressed zeros are skipped by seeking, also in append mode, but not when writing doesn't
+//! start at the end of the file. If upstream `xz` is installed, it must write the same output,
+//! sparsely if ours does. Sparseness is checked only on file systems that create holes.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{Seek, SeekFrom, Write};
@@ -101,13 +99,9 @@ fn supports_holes(dir: &Path) -> bool {
     holes
 }
 
-/// Performs `run` with our binary and, if it is installed, the upstream one in `dir`, writing
-/// the standard output to the file `out` that `open` opens, and returns what our binary has
-/// written after checking that upstream has written the same. The file is removed after each
-/// run.
-///
-/// `check` checks the output of each run and the file it has written to, which is still
-/// open.
+/// Performs `run` in `dir` with our binary and, if installed, upstream, with stdout going to
+/// the file `out` opened by `open`. `check` inspects each run while the file is still open.
+/// Returns what our binary wrote after checking that upstream wrote the same.
 fn run_compared(
     run: &Run<'_>,
     dir: &Path,
@@ -116,8 +110,6 @@ fn run_compared(
 ) -> Written {
     let holes = supports_holes(dir);
     let path = dir.join("out");
-    // The system binary is the one in `PATH` that `find_upstream_binary` has found to be the
-    // reference release.
     let upstream = find_upstream_binary(run.name)
         .is_some()
         .then(|| BinaryType::system(run.name));
@@ -166,9 +158,8 @@ fn status_flags(file: &File) -> libc::c_int {
     flags
 }
 
-// Test that decompressing to standard output that is a new regular file writes it sparsely,
-// also from standard input, with `xzcat` and for several files, unless sparse output is
-// disabled.
+// Decompressing to stdout that is a new regular file writes it sparsely (from stdin, with
+// `xzcat`, for several files), unless sparse output is disabled.
 #[test]
 fn decompressing_to_regular_stdout_is_sparse() {
     let data = sparse_data();
@@ -199,9 +190,8 @@ fn decompressing_to_regular_stdout_is_sparse() {
     }
 }
 
-// Test that the output is written sparsely at the end of a file opened for appending, even
-// if its position is elsewhere, and that like upstream, `O_APPEND` is turned off only while
-// the output is written.
+// Output is written sparsely at the end of a file opened for appending, wherever its
+// position is, and `O_APPEND` is turned off only while writing.
 #[test]
 fn appending_to_stdout_is_sparse() {
     let data = sparse_data();
@@ -235,8 +225,8 @@ fn appending_to_stdout_is_sparse() {
     assert_ne!(written.sparse, Some(false), "output isn't sparse");
 }
 
-// Test that the output isn't written sparsely if writing doesn't start at the end of the
-// file, so that the data that it overwrites isn't left where the output has zeros.
+// Output isn't sparse when writing doesn't start at the end of the file, so overwritten data
+// isn't left where the output has zeros.
 #[test]
 fn stdout_before_end_of_file_is_not_sparse() {
     let data = sparse_data();
@@ -261,16 +251,15 @@ fn stdout_before_end_of_file_is_not_sparse() {
     assert!(written.contents == expected, "wrong output");
 }
 
-// Test that if decompressing fails, the zeros decoded into the last incomplete block are
-// written like upstream does, so that the output is the same as without sparse output.
+// When decompression fails, zeros decoded into the last incomplete block are still written,
+// so the output matches non-sparse output.
 #[test]
 fn failed_decompression_writes_decoded_zeros() {
     let mut data = SAMPLE_TEXT.as_bytes().to_vec();
     data.resize(data.len() + ZEROS, 0);
     let dir = compressed_file(&data);
 
-    // Cut the compressed data of the zeros so that decoding stops within them, before the
-    // last block of the output.
+    // Truncate so that decoding stops inside the zeros, before the last output block.
     let compressed = fs::read(dir.path().join("data.xz")).unwrap();
     fs::write(
         dir.path().join("truncated.xz"),

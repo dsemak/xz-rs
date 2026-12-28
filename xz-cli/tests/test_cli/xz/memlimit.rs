@@ -10,8 +10,8 @@ const ADJUSTED_LZMA2_50_MIB: &str = "xz: Adjusted LZMA2 dictionary size from 64 
 const SINGLE_THREADED_50_MIB: &str = "xz: Switching to single-threaded mode to not exceed the \
                                       memory usage limit of 50 MiB\n";
 
-// Test that `--no-adjust` makes compression fail before reading any input if the memory usage
-// limit cannot be met without changing the compressed output, like upstream.
+// With `--no-adjust`, compression fails before reading input if the memory limit can't be
+// met without changing the output.
 add_test!(no_adjust_fails_if_limit_is_too_low, async {
     let mut fixture = Fixture::with_file("input", b"");
 
@@ -59,8 +59,7 @@ add_test!(no_adjust_fails_if_limit_is_too_low, async {
     );
 });
 
-// Test that the settings are checked before any file is processed, so no output file is
-// created.
+// Settings are checked before any file is processed, so no output file is created.
 add_test!(too_low_limit_fails_before_processing_files, async {
     const FILE_NAME: &str = "input.txt";
 
@@ -81,7 +80,7 @@ add_test!(too_low_limit_fails_before_processing_files, async {
     fixture.assert_files(&[FILE_NAME], &[&data]);
 });
 
-// Test that a limit below one MiB is shown in bytes like upstream.
+// A limit below one MiB is shown in bytes.
 add_test!(limit_below_one_mib_is_shown_in_bytes, async {
     let mut fixture = Fixture::with_file("input", b"");
 
@@ -100,14 +99,14 @@ add_test!(limit_below_one_mib_is_shown_in_bytes, async {
     );
 });
 
-// Test that the LZMA2 dictionary size is reduced to meet the limit like upstream, producing
-// the same output as the reduced dictionary size given explicitly.
+// The LZMA2 dictionary is shrunk to meet the limit, giving the same output as that
+// dictionary size given explicitly.
 add_test!(dictionary_size_is_adjusted_to_limit, async {
     let data = generated_text();
     let mut fixture = Fixture::with_file("input", b"");
 
-    // Like upstream, the automatic number of threads selects the multi-threaded encoder on
-    // any host, even with one processor, so switching to the single-threaded one is reported.
+    // The automatic thread count selects the multi-threaded encoder even on one processor,
+    // so the switch to the single-threaded one is reported.
     let adjusted = fixture
         .run_cargo_like_upstream("xz", &["-9", "--memlimit-compress=50MiB", "-c"], &data)
         .await;
@@ -144,8 +143,8 @@ add_test!(dictionary_size_is_adjusted_to_limit, async {
     assert!(decompressed.stdout_raw == data);
 });
 
-// Test that `--quiet` suppresses the warnings about adjusting the settings, which don't affect
-// the exit status either way.
+// `--quiet` suppresses the warnings about adjusted settings, which never affect the exit
+// status.
 add_test!(quiet_suppresses_adjustment_warnings, async {
     let mut fixture = Fixture::with_file("input", b"");
 
@@ -169,8 +168,7 @@ async fn compress_with(fixture: &mut Fixture, args: &[&str], data: &[u8]) -> Vec
     output.stdout_raw
 }
 
-// Test that reaching the memory usage limit for decompression is reported with the memory
-// that is required, like upstream.
+// Hitting the decompression memory limit reports how much memory is required.
 add_test!(decompression_limit_reports_required_memory, async {
     let mut fixture = Fixture::with_file("input", b"");
     let compressed = compress_with(&mut fixture, &["--format=lzma", "-9", "-c"], b"data").await;
@@ -195,8 +193,8 @@ add_test!(decompression_limit_reports_required_memory, async {
     }
 });
 
-// Test that the multi-threaded decoder fails at the memory usage limit for decompression
-// instead of only using fewer threads, like upstream.
+// The multi-threaded decoder fails at the decompression limit instead of just using fewer
+// threads.
 add_test!(multi_threaded_decompression_enforces_limit, async {
     let mut fixture = Fixture::with_file("input", b"");
     let compressed = compress_with(&mut fixture, &["-T1", "-c"], b"data").await;
@@ -228,9 +226,8 @@ add_test!(multi_threaded_decompression_enforces_limit, async {
     assert_eq!(output.stdout_raw, b"data");
 });
 
-// Test that automatic format detection decodes `.xz` input with the multi-threaded decoder,
-// like upstream, which reports only the memory it used before failing, whatever the number
-// of threads and the limit for multi-threaded decompression are.
+// Format auto-detection decodes `.xz` with the multi-threaded decoder, which reports only
+// the memory used before failing, whatever the thread count and multi-threaded limit.
 add_test!(auto_format_decodes_xz_with_multi_threaded_decoder, async {
     let mut fixture = Fixture::with_file("input", b"");
 
@@ -293,9 +290,8 @@ add_test!(auto_format_decodes_xz_with_multi_threaded_decoder, async {
     }
 });
 
-// Test that automatic format detection decodes `.lzma` and `.lz` input with the decoder of
-// the format, which reports the memory that the dictionary needs, whatever the number of
-// threads is, like upstream. This guards the choice of the decoder of each detected format.
+// Format auto-detection decodes `.lzma` and `.lz` with their own decoders, which report the
+// memory the dictionary needs regardless of the thread count.
 add_test!(
     auto_format_decodes_lzma_and_lzip_with_their_decoders,
     async {
@@ -323,13 +319,12 @@ add_test!(
     }
 );
 
-// Test that decompression has no memory usage limit by default, like upstream.
+// Decompression has no memory limit by default.
 add_test!(decompression_has_no_limit_by_default, async {
     let mut fixture = Fixture::with_file("input", b"");
     let mut compressed = compress_with(&mut fixture, &["--format=lzma", "-0", "-c"], b"data").await;
-    // Declare a 384 MiB dictionary, the smallest size above the 256 MiB default limit of
-    // `xz-core` that the `.lzma` decoder accepts. The decoder needs to allocate (but not to
-    // use) it to decode the data.
+    // Declare a 384 MiB dictionary: the smallest the `.lzma` decoder accepts above the
+    // 256 MiB default limit of `xz-core`. It is allocated but not used.
     compressed[1..5].copy_from_slice(&(384u32 << 20).to_le_bytes());
 
     let output = fixture
@@ -339,8 +334,8 @@ add_test!(decompression_has_no_limit_by_default, async {
     assert_eq!(output.stdout_raw, b"data");
 });
 
-// Test that the memory usage limit for multi-threaded decompression only limits the number
-// of threads, while `--memlimit` limits multi-threaded decompression too, like upstream.
+// The multi-threaded decompression limit only reduces the thread count, while `--memlimit`
+// applies to multi-threaded decompression too.
 add_test!(mt_decompression_limit_does_not_fail_decompression, async {
     let mut fixture = Fixture::with_file("input", b"");
     let compressed = compress_with(&mut fixture, &["-T1", "-c"], b"data").await;
@@ -372,8 +367,7 @@ add_test!(mt_decompression_limit_does_not_fail_decompression, async {
     assert!(output.stdout_raw.is_empty());
 });
 
-// Test that the memory usage of the raw decoder is checked against the limit for
-// decompression before any file is processed, like upstream.
+// The raw decoder's memory usage is checked against the limit before any file is processed.
 add_test!(
     raw_decompression_limit_is_checked_before_processing_files,
     async {
@@ -433,8 +427,8 @@ add_test!(
     }
 );
 
-// Test that memory usage limits are accepted as a percentage of the physical memory, as
-// `max`, and with every spelling of the multiplier suffixes that upstream accepts.
+// Memory limits accept a percentage of physical memory, `max`, and every spelling of the
+// multiplier suffixes.
 add_test!(limits_accept_upstream_syntax, async {
     let mut fixture = Fixture::with_file("input", b"");
     let data = generated_text();
@@ -485,9 +479,8 @@ add_test!(limits_accept_upstream_syntax, async {
     }
 });
 
-// Test that a limit given as a percentage of the physical memory takes effect: like
-// upstream, a small percentage makes `-9e` reduce the dictionary size to the limit, which the
-// warning reports in mebibytes.
+// A percentage limit takes effect: a small one makes `-9e` shrink the dictionary, and the
+// warning reports the limit in MiB.
 add_test!(percentage_limit_adjusts_settings_like_upstream, async {
     let mut fixture = Fixture::with_file("input", b"");
 
@@ -499,8 +492,7 @@ add_test!(percentage_limit_adjusts_settings_like_upstream, async {
     }
 });
 
-// Test that invalid memory usage limits and numbers of threads are reported like upstream,
-// with the exit status 1, before anything is processed.
+// Invalid memory limits and thread counts fail with status 1 before anything is processed.
 add_test!(invalid_limits_are_reported_like_upstream, async {
     const SUFFIXES: &str = "xz: Valid suffixes are 'KiB' (2^10), 'MiB' (2^20), and 'GiB' (2^30).\n";
 
@@ -559,8 +551,7 @@ add_test!(invalid_limits_are_reported_like_upstream, async {
     }
 });
 
-// Test that the number of threads accepts a leading `+`, `max` and multiplier suffixes like
-// upstream.
+// The thread count accepts a leading `+`, `max` and multiplier suffixes.
 add_test!(threads_accept_upstream_syntax, async {
     let mut fixture = Fixture::with_file("input", b"");
     let data = generated_text();
@@ -577,8 +568,7 @@ add_test!(threads_accept_upstream_syntax, async {
     }
 });
 
-// Test that `-T+1` uses the multi-threaded encoder with one thread like upstream, which makes
-// the output differ from that of `-T1`.
+// `-T+1` uses the multi-threaded encoder with one thread, so its output differs from `-T1`.
 add_test!(threads_plus_one_uses_multithreaded_encoder, async {
     let mut fixture = Fixture::with_file("input", b"");
     let data = generated_text();
@@ -620,8 +610,8 @@ add_test!(threads_plus_one_uses_multithreaded_encoder, async {
     assert!(output.stdout_raw.is_empty());
 });
 
-// Test that `--memlimit` and the options that set one memory usage limit are applied in
-// command line order, so that the last option that sets a limit wins, like upstream.
+// `--memlimit` and the single-limit options apply in command-line order, so the last one
+// setting a limit wins.
 add_test!(last_memlimit_option_wins, async {
     let data = generated_text();
     let mut fixture = Fixture::with_file("input", b"");
@@ -641,7 +631,7 @@ add_test!(last_memlimit_option_wins, async {
     for (args, limit) in [
         (&["-M", "50MiB", "--memlimit-compress=1MiB"][..], "1 MiB"),
         (&["--memlimit=50MiB", "-M", "1MiB"], "1 MiB"),
-        // Upstream reports a limit below 1 KiB in bytes.
+        // A limit below 1 KiB is shown in bytes.
         (&["--memlimit-compress=max", "-M", "1"], "1 B"),
     ] {
         let output = fixture
@@ -710,8 +700,7 @@ add_test!(last_memlimit_option_wins, async {
     );
 });
 
-// Test that every value of a memory usage limit option given more than once must be valid,
-// like upstream.
+// Every value of a repeated memory limit option must be valid.
 add_test!(repeated_memlimit_options_are_all_checked, async {
     let mut fixture = Fixture::with_file("input", b"");
 
@@ -731,8 +720,7 @@ add_test!(repeated_memlimit_options_are_all_checked, async {
     }
 });
 
-// Test that the last of more than one `-T` wins, like upstream, so that `-T+1` uses the
-// multi-threaded encoder only if no `-T` follows it.
+// The last `-T` wins, so `-T+1` selects the multi-threaded encoder only if no `-T` follows.
 add_test!(last_threads_option_wins, async {
     let data = generated_text();
     let mut fixture = Fixture::with_file("input", b"");
@@ -773,7 +761,7 @@ enum MemoryResource {
 
 #[cfg(all(unix, not(target_os = "openbsd")))]
 impl MemoryResource {
-    /// The resource limits that upstream `xz` takes into account.
+    /// The resource limits that `xz` takes into account.
     const ALL: [Self; 2] = [Self::Data, Self::AddressSpace];
 
     /// Returns the current limits of this resource for the test process.
@@ -798,11 +786,9 @@ impl MemoryResource {
     }
 }
 
-/// Resolves the soft limits `limits`, in bytes, into limits for all of
-/// [`MemoryResource::ALL`]: a resource that `limits` leaves out gets its hard limit as the
-/// soft limit, so that a lower soft limit inherited by the test process doesn't apply.
-///
-/// Returns `None` if a limit doesn't fit in `rlim_t`.
+/// Builds limits for all of [`MemoryResource::ALL`] from the soft limits `limits` (in bytes).
+/// Resources not in `limits` get their hard limit as the soft limit, so a lower inherited soft
+/// limit doesn't interfere. Returns `None` if a limit doesn't fit in `rlim_t`.
 #[cfg(all(unix, not(target_os = "openbsd")))]
 fn resolve_soft_limits(
     limits: &[(MemoryResource, u64)],
@@ -862,9 +848,8 @@ fn robot_info_memory_with_limits(
     Some(String::from_utf8(output.stdout).unwrap())
 }
 
-// Like upstream since 5.8.2, the default memory usage limit of multi-threaded coding, shown
-// for `--memlimit-mt-decompress` and `-T0`, stays 64 MiB below the soft limits of the data
-// segment and the address space, but is at least one byte.
+// The default multi-threaded memory limit stays 64 MiB below the soft limits of the data
+// segment and the address space, but is at least one byte (upstream since 5.8.2).
 #[cfg(all(unix, not(target_os = "openbsd")))]
 add_test!(default_mt_memlimit_fits_resource_limits, async {
     const MIB: u64 = 1 << 20;
